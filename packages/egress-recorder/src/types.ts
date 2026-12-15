@@ -1,10 +1,35 @@
-import type { MediaKind, MediaSource, RecordingStopReason } from '@scriptechn/meet-protocol';
+import type { RecordingStopReason } from '@scriptechn/meet-protocol';
 
 export interface RecorderLogger {
   debug?(message: string, meta?: Record<string, unknown>): void;
   info(message: string, meta?: Record<string, unknown>): void;
   warn(message: string, meta?: Record<string, unknown>): void;
   error(message: string, meta?: Record<string, unknown>): void;
+}
+
+export type RecorderTrackKind = 'mic' | 'webcam' | 'screen';
+
+export type WireStopReason =
+  | 'user'
+  | 'room_closed'
+  | 'media_node_lost'
+  | 'recorder_lost'
+  | 'room_server_lost'
+  | 'disk_full'
+  | 'max_duration'
+  | 'retention';
+
+export interface RecorderPeerInfo {
+  peerId: string;
+  userId?: string;
+  name?: string;
+  picture?: string;
+  userType?: string;
+}
+
+export interface RecorderPolicy {
+  name: string;
+  version: number;
 }
 
 export interface RecorderEndpoint {
@@ -59,27 +84,33 @@ export interface RecorderEgressConfig {
   clientId: string;
   /** Shared secret sent in Socket.IO handshake query (NEVER logged) */
   secret: string;
-  /** Direct recorder URL (e.g. 'http://localhost:4000') for simple/dev deployments */
+  /** Direct recorder URL (e.g. 'http://127.0.0.1:3100') for simple/dev deployments */
   recorderUrl?: string;
   /** Optional static recorder ID when using `recorderUrl` (defaults to 'direct') */
   recorderId?: string;
-  /** Redis connection URL for recorder discovery & `recording-events` channel (NEVER logged) */
+  /** Redis connection URL for recorder discovery & `<db>:recording-events` channel (NEVER logged) */
   redisUrl?: string;
+  /** Optional Redis DB index for `<db>:recording-events` scoping (parsed from `redisUrl` or defaults to 0) */
+  redisDb?: number;
   /** Optional pre-connected Redis command client */
   redis?: RecorderRedisCommandClientLike;
   /** Optional pre-connected Redis subscriber client */
   subRedis?: RecorderRedisSubClientLike;
   /** Redis hash key holding active recorder instances (defaults to 'recorders:') */
   recordersHashKey?: string;
-  /** Redis pub/sub channel for finalized recording artifacts (defaults to 'recording-events') */
+  /** Explicit Redis pub/sub channel override (defaults to listening on `<db>:recording-events` and `recording-events`) */
   recordingEventsChannel?: string;
-  /** Enable SRTP on PlainTransports (default false, matching mediasoup-recorder 1.1.x; future-proofed) */
+  /** Optional SFU RTCP listen/announced IP override sent in `capture.trackConnected` */
+  sfuRtcpIp?: string;
+  /** Layout policy passed in `capture.start` (defaults to `{ name: 'auto', version: 1 }`) */
+  policy?: RecorderPolicy;
+  /** Enable SRTP on PlainTransports (default false, matching mediasoup-recorder 1.x) */
   enableSrtp?: boolean;
-  /** Enable RTCP-mux on PlainTransports (default false) */
+  /** Enable RTCP-mux on PlainTransports (default false; mediasoup-recorder 1.x requires rtcpMux: false) */
   rtcpMux?: boolean;
-  /** Socket.IO connection timeout in ms (default 8000ms) */
+  /** Socket.IO connection + `recorderReady` timeout in ms (default 8000ms) */
   connectTimeoutMs?: number;
-  /** Socket.IO ack timeout in ms (default 8000ms) */
+  /** Socket.IO request ack timeout in ms (default 8000ms) */
   ackTimeoutMs?: number;
   /** Optional injectable Socket.IO factory (defaults to `socket.io-client`) */
   socketFactory?: RecorderSocketFactory;
@@ -88,64 +119,90 @@ export interface RecorderEgressConfig {
 
 export interface CaptureStartPayload {
   recordingId: string;
-  roomId: string;
   startedAt: number;
-  prefix: string;
+  prefix?: string;
+  accountId?: string;
+  scopeId?: string;
+  callId?: string;
+  sessionId?: string;
   title?: string;
   startedByName?: string;
-  audioOnly?: boolean;
+  policy?: RecorderPolicy;
   metadata?: Record<string, unknown>;
-  peers: Array<{
-    peerId: string;
-    participantId: string;
-    displayName: string;
-    role?: string;
-  }>;
+  peers?: RecorderPeerInfo[];
 }
 
 export interface CaptureStartAck {
   ok?: boolean;
+  load?: number;
   error?: string;
-  rtpCapabilities?: Record<string, unknown>;
 }
 
 export interface AllocateTrackPayload {
   recordingId: string;
+  trackId: string;
   peerId: string;
-  producerId: string;
-  kind: MediaKind;
-  source: MediaSource;
-  enableSrtp?: boolean;
-  srtpParameters?: Record<string, unknown>;
+  kind: RecorderTrackKind;
+  codec: string;
+  clockRate: number;
+  rtpParameters: Record<string, unknown>;
 }
 
 export interface AllocateTrackAck {
-  ok?: boolean;
-  error?: string;
-  trackId: string;
   ip: string;
   port: number;
-  rtcpPort?: number;
-  srtpParameters?: Record<string, unknown>;
-  rtpCapabilities?: Record<string, unknown>;
+  rtcpPort: number;
+  load?: number;
 }
 
 export interface TrackConnectedPayload {
   recordingId: string;
   trackId: string;
-  peerId: string;
-  producerId: string;
-  consumerId: string;
-  kind: MediaKind;
-  source: MediaSource;
-  rtpParameters: Record<string, unknown>;
+  consumerId?: string;
+  rtcp: {
+    ip: string;
+    port: number;
+  };
+}
+
+export interface ReleaseTrackPayload {
+  recordingId: string;
+  trackId: string;
+}
+
+export interface CaptureEventPayload {
+  recordingId: string;
+  event: {
+    type: string;
+    at?: number;
+    [key: string]: unknown;
+  };
+}
+
+export interface CaptureStopPayload {
+  recordingId: string;
+  reason: WireStopReason;
+}
+
+export interface RecorderRequestEnvelope<TData = Record<string, unknown>> {
+  method: string;
+  data: TData;
+}
+
+export interface RecorderNotificationEnvelope<TData = Record<string, unknown>> {
+  method: string;
+  data?: TData;
+}
+
+export interface RecorderReadyPayload {
+  load?: number;
 }
 
 export interface NeedKeyFramePayload {
   recordingId?: string;
+  trackId?: string;
   consumerId?: string;
   producerId?: string;
-  trackId?: string;
 }
 
 export interface CaptureEndedPayload {
@@ -153,9 +210,10 @@ export interface CaptureEndedPayload {
   roomId?: string;
   prefix?: string;
   status?: string;
-  reason?: RecordingStopReason | string;
-  stopReason?: RecordingStopReason | string;
+  reason?: WireStopReason | RecordingStopReason | string;
+  stopReason?: WireStopReason | RecordingStopReason | string;
   failReason?: string;
+  failDetail?: string;
   artifacts?: string[];
   manifestKey?: string;
   eventsKey?: string;
@@ -165,4 +223,5 @@ export interface CaptureEndedPayload {
   durationMs?: number;
   startedAt?: number;
   completedAt?: number;
+  at?: number;
 }

@@ -2,16 +2,17 @@
 # @scriptechn/meet-sdk — 1-Command Production Deployment Stack
 #
 # Core services (always started):
-#   - caddy        : Automatic Let's Encrypt HTTPS + /meet-ws + MinIO S3 proxy
+#   - caddy        : Automatic Let's Encrypt HTTPS + /meet-ws + SeaweedFS S3 proxy
 #   - redis        : Ephemeral password-protected room state & RPC bus (AOF off)
-#   - minio        : S3-compatible object storage for attachments & recordings
-#   - minio-init   : One-shot bucket & CORS initializer (`telemed-meet`)
+#   - seaweedfs    : S3-compatible object storage (SeaweedFS 4.57, gateway :8333)
+#   - s3-init      : One-shot idempotent S3 bucket initializer (`telemed-meet`)
 #   - api          : Stateless Telemedicine NestJS API + built Web UI (`--scale api=N`)
 #   - media-worker : Real C++ mediasoup SFU (`network_mode: host`, graceful drain)
 #
 # Optional profiles:
 #   - turn         : coturn HMAC-authenticated STUN/TURN/TURNS relay (`--profile turn`)
-#   - recording    : scriptechn/mediasoup-recorder egress (`--profile recording`)
+#   - recording    : scriptechn/mediasoup-recorder:1 + self-hosted faster-whisper (`--profile recording`)
+#   - whisper      : Self-hosted OpenAI-compatible Whisper STT server (`--profile whisper`)
 #
 # Usage:
 #   cp deploy/.env.example deploy/.env
@@ -69,51 +70,57 @@ services:
     networks:
       - meet_net
 
-  minio:
-    image: minio/minio:latest
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.57
     restart: unless-stopped
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-meetadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-minio-password}
-      MINIO_API_CORS_ALLOW_ORIGIN: ${S3_CORS_ALLOWED_ORIGINS:-https://meet.example.com}
-    # Bind strictly to localhost so host-networked recorder can stream directly to MinIO
-    # while browsers & mobile clients upload via Caddy HTTPS (`S3_PUBLIC_DOMAIN`)
+    command:
+      - server
+      - -dir=/data
+      - -ip=seaweedfs
+      - -master.port=9333
+      - -volume.port=8080
+      - -filer
+      - -filer.port=8888
+      - -s3
+      - -s3.port=8333
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -s3.allowedOrigins=${S3_CORS_ALLOWED_ORIGINS:-*}
+    configs:
+      - source: seaweedfs_s3_config
+        target: /etc/seaweedfs/s3.json
+    # Bind S3 gateway strictly to localhost so host-networked recorder uploads directly
+    # to 127.0.0.1:8333 while browsers & mobile clients upload via Caddy HTTPS (`S3_PUBLIC_DOMAIN`)
     ports:
-      - "127.0.0.1:9000:9000"
-      - "127.0.0.1:9001:9001"
+      - "127.0.0.1:${S3_HOST_PORT:-8333}:8333"
     volumes:
-      - minio_data:/data
+      - seaweedfs_data:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9333/cluster/status >/dev/null && nc -z 127.0.0.1 8333"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 6
+      start_period: 10s
     networks:
       - meet_net
 
-  minio-init:
-    image: minio/mc:latest
+  s3-init:
+    image: chrislusf/seaweedfs:4.57
     restart: "no"
     depends_on:
-      minio:
+      seaweedfs:
         condition: service_healthy
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-meetadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-minio-password}
       S3_BUCKET: ${S3_BUCKET:-telemed-meet}
-      S3_CORS_ALLOWED_ORIGINS: ${S3_CORS_ALLOWED_ORIGINS:-https://meet.example.com}
     entrypoint:
       - /bin/sh
       - -ec
       - |
-        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
-        mc mb --ignore-existing "local/$$S3_BUCKET"
-        # Keep clinical attachments & recordings strictly private (presigned URLs only)
-        mc anonymous set none "local/$$S3_BUCKET"
-        # Ensure browser/mobile direct presigned PUT & GET CORS origin is configured
-        mc admin config set local api cors_allow_origin="$$S3_CORS_ALLOWED_ORIGINS" || true
-        echo "MinIO bucket '$$S3_BUCKET' ready with CORS origin '$$S3_CORS_ALLOWED_ORIGINS'."
+        if echo "s3.bucket.list" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 | grep -qx "$$S3_BUCKET"; then
+          echo "SeaweedFS S3 bucket '$$S3_BUCKET' already exists."
+        else
+          echo "s3.bucket.create -name $$S3_BUCKET" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888
+          echo "SeaweedFS S3 bucket '$$S3_BUCKET' created."
+        fi
     networks:
       - meet_net
 
@@ -143,10 +150,11 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:-change-me-redis-password}@redis:6379
       S3_BUCKET: ${S3_BUCKET:-telemed-meet}
       S3_REGION: ${S3_REGION:-us-east-1}
-      S3_ENDPOINT: ${S3_ENDPOINT:-https://s3.example.com}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweedfs:8333}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-https://s3.example.com}
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-meetadmin}
-      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-change-me-minio-password}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-change-me-s3-secret-key}
       S3_KEY_PREFIX: ${S3_KEY_PREFIX:-}
       S3_KMS_KEY_ID: ${S3_KMS_KEY_ID:-}
       TURN_SECRET: ${TURN_SECRET:-}
@@ -155,12 +163,19 @@ services:
       TURN_CREDENTIAL_TTL_SECONDS: ${TURN_CREDENTIAL_TTL_SECONDS:-3600}
       RECORDER_CLIENT_ID: ${RECORDER_CLIENT_ID:-}
       RECORDER_SECRET: ${RECORDER_SECRET:-}
-      RECORDER_URL: ${RECORDER_URL:-}
+      RECORDER_URL: ${RECORDER_URL:-http://host.docker.internal:3100}
+      WHISPER_BASE_URL: ${WHISPER_BASE_URL:-}
+      WHISPER_MODEL: ${WHISPER_MODEL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      DEEPGRAM_MODEL: ${DEEPGRAM_MODEL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_API_BASE_URL: ${LLM_API_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-}
     depends_on:
       redis:
         condition: service_healthy
-      minio-init:
+      s3-init:
         condition: service_completed_successfully
     healthcheck:
       test:
@@ -222,29 +237,90 @@ services:
     network_mode: host
     stop_grace_period: 45s
     environment:
-      REDIS_URL: redis://:${REDIS_PASSWORD:-change-me-redis-password}@127.0.0.1:${REDIS_HOST_PORT:-6379}
-      RECORDER_HOST: 127.0.0.1
-      RECORDER_PORT: ${RECORDER_PORT:-4000}
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: ${REDIS_HOST_PORT:-6379}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-change-me-redis-password}
+      REDIS_DB: ${REDIS_DB:-0}
+      RECORDER_ANNOUNCED_IP: ${RECORDER_ANNOUNCED_IP:-127.0.0.1}
+      RECORDER_HOST: ${RECORDER_HOST:-127.0.0.1}
+      RECORDER_LISTEN_HOST: 0.0.0.0
+      RECORDER_PORT: ${RECORDER_PORT:-3100}
       RECORDER_SECRET: ${RECORDER_SECRET:-}
+      RECORDER_RTC_MIN_PORT: ${RECORDER_RTC_MIN_PORT:-41000}
+      RECORDER_RTC_MAX_PORT: ${RECORDER_RTC_MAX_PORT:-41999}
+      RECORDER_MIN_FREE_BYTES: ${RECORDER_MIN_FREE_BYTES:-2147483648}
+      RECORDER_ROLE: ${RECORDER_ROLE:-both}
+      RECORDER_SPOOL_DIR: /spool
+      S3_ENDPOINT: http://127.0.0.1:${S3_HOST_PORT:-8333}
       S3_BUCKET: ${S3_BUCKET:-telemed-meet}
       S3_REGION: ${S3_REGION:-us-east-1}
-      S3_ENDPOINT: http://127.0.0.1:9000
-      S3_FORCE_PATH_STYLE: "true"
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-meetadmin}
-      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-change-me-minio-password}
-      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-meetadmin}
-      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-change-me-minio-password}
-      AWS_REGION: ${S3_REGION:-us-east-1}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-change-me-s3-secret-key}
+      S3_FORCE_PATH_STYLE: "true"
+    volumes:
+      - recorder_spool:/spool
+    healthcheck:
+      test: ["CMD", "recorder", "health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     depends_on:
       redis:
         condition: service_healthy
-      minio-init:
+      s3-init:
         condition: service_completed_successfully
+
+  whisper:
+    image: fedirz/faster-whisper-server:latest-cpu
+    profiles: ["recording", "whisper"]
+    restart: unless-stopped
+    expose:
+      - "8000"
+    environment:
+      WHISPER__MODEL: ${WHISPER_MODEL:-Systran/faster-whisper-tiny}
+      WHISPER__INFERENCE_DEVICE: ${WHISPER_INFERENCE_DEVICE:-cpu}
+      WHISPER__COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+    volumes:
+      - whisper_cache:/root/.cache/huggingface
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 5
+    networks:
+      - meet_net
+
+configs:
+  seaweedfs_s3_config:
+    content: |
+      {
+        "identities": [
+          {
+            "name": "meet-admin",
+            "credentials": [
+              {
+                "accessKey": "${S3_ACCESS_KEY_ID:-meetadmin}",
+                "secretKey": "${S3_SECRET_ACCESS_KEY:-change-me-s3-secret-key}"
+              }
+            ],
+            "actions": [
+              "Admin",
+              "Read",
+              "Write",
+              "List",
+              "Tagging"
+            ]
+          }
+        ]
+      }
 
 volumes:
   caddy_data:
   caddy_config:
-  minio_data:
+  seaweedfs_data:
+  recorder_spool:
+  whisper_cache:
 
 networks:
   meet_net:

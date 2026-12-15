@@ -1,18 +1,22 @@
 import type { SttProvider, SttTrackInput } from '@scriptechn/meet-protocol';
 
 export interface OpenAIWhisperSttConfig {
-  /** API key sent as Bearer token (or Azure `api-key` when `useAzureApiKeyHeader: true`). NEVER logged. */
-  apiKey: string;
-  /** Model name (defaults to 'whisper-1') */
+  /**
+   * Optional API key sent as `Authorization: Bearer <apiKey>` (or Azure `api-key`
+   * when `useAzureApiKeyHeader: true`). Omit or leave empty for unauthenticated
+   * self-hosted Whisper servers (e.g. `faster-whisper-server` / `speaches`). NEVER logged.
+   */
+  apiKey?: string;
+  /** Model name (defaults to 'whisper-1'; supports 'Systran/faster-whisper-tiny', 'gpt-4o-transcribe', etc.) */
   model?: string;
   /**
    * Base URL for OpenAI-compatible transcription API.
-   * Defaults to 'https://api.openai.com'.
-   * Supports Azure OpenAI (e.g. 'https://{resource}.openai.azure.com/openai/deployments/{deployment}')
-   * or self-hosted Whisper servers (e.g. 'http://whisper.internal:8000').
+   * Defaults to 'https://api.openai.com/v1'.
+   * Supports self-hosted Whisper servers (e.g. 'http://whisper:8000/v1' or 'http://whisper:8000')
+   * and Azure OpenAI (e.g. 'https://{resource}.openai.azure.com/openai/deployments/{deployment}').
    */
   baseUrl?: string;
-  /** Explicit full transcription path override (defaults to '/v1/audio/transcriptions', or '/audio/transcriptions' for Azure deployment baseUrls) */
+  /** Explicit path override (defaults to '/audio/transcriptions' when baseUrl ends in '/v1' or Azure deployment, else '/v1/audio/transcriptions') */
   path?: string;
   /** Optional query string (e.g. Azure 'api-version=2024-06-01') */
   apiVersion?: string;
@@ -42,13 +46,42 @@ interface WhisperVerboseResponse {
   segments?: WhisperVerboseSegment[];
 }
 
-function extensionForMime(mimeType: string): string {
-  const lower = mimeType.toLowerCase();
-  if (lower.includes('ogg')) return 'ogg';
-  if (lower.includes('wav')) return 'wav';
-  if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
-  if (lower.includes('mp4') || lower.includes('m4a')) return 'm4a';
-  return 'webm';
+function normalizeAudioFormat(mimeType: string): { ext: string; normalizedMime: string } {
+  const lower = (mimeType || '').toLowerCase().trim();
+  if (lower.includes('webm')) {
+    return { ext: 'webm', normalizedMime: 'audio/webm' };
+  }
+  if (lower.includes('ogg')) {
+    return { ext: 'ogg', normalizedMime: 'audio/ogg' };
+  }
+  if (lower.includes('opus')) {
+    return { ext: 'opus', normalizedMime: 'audio/opus' };
+  }
+  if (lower.includes('wav')) {
+    return { ext: 'wav', normalizedMime: 'audio/wav' };
+  }
+  if (lower.includes('mpeg') || lower.includes('mp3')) {
+    return { ext: 'mp3', normalizedMime: 'audio/mpeg' };
+  }
+  if (lower.includes('mp4') || lower.includes('m4a')) {
+    return { ext: 'm4a', normalizedMime: 'audio/mp4' };
+  }
+  return { ext: 'webm', normalizedMime: 'audio/webm' };
+}
+
+function resolveTranscriptionsEndpoint(config: OpenAIWhisperSttConfig): string {
+  const base = (config.baseUrl ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const defaultPath =
+    base.endsWith('/v1') || base.includes('/openai/deployments/')
+      ? '/audio/transcriptions'
+      : '/v1/audio/transcriptions';
+  const rawPath = config.path ?? defaultPath;
+  const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  const url = new URL(`${base}${path}`);
+  if (config.apiVersion) {
+    url.searchParams.set('api-version', config.apiVersion);
+  }
+  return url.toString();
 }
 
 function logprobToConfidence(avgLogprob?: number): number | undefined {
@@ -57,9 +90,10 @@ function logprobToConfidence(avgLogprob?: number): number | undefined {
 }
 
 /**
- * OpenAI Whisper (`/v1/audio/transcriptions` with `verbose_json` segment timestamps)
- * `SttProvider`. Also supports Azure OpenAI and local OpenAI-compatible Whisper servers
- * via custom `baseUrl`.
+ * OpenAI-compatible Whisper (`/v1/audio/transcriptions`) `SttProvider`.
+ * Works with OpenAI Cloud (`whisper-1`, `gpt-4o-transcribe`), Azure OpenAI,
+ * and self-hosted OpenAI-compatible Whisper servers (`faster-whisper-server` / `speaches`)
+ * via custom `baseUrl` and optional `apiKey`.
  */
 export class OpenAIWhisperSttProvider implements SttProvider {
   readonly name = 'openai-whisper';
@@ -73,30 +107,15 @@ export class OpenAIWhisperSttProvider implements SttProvider {
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
 
-  constructor(config: OpenAIWhisperSttConfig) {
-    if (!config.apiKey?.trim()) {
-      throw new Error('OpenAIWhisperSttProvider requires an apiKey');
-    }
-    this.apiKey = config.apiKey;
-    this.model = config.model ?? 'whisper-1';
+  constructor(config: OpenAIWhisperSttConfig = {}) {
+    this.apiKey = config.apiKey?.trim() ?? '';
+    this.model = config.model?.trim() || 'whisper-1';
     this.useAzureApiKeyHeader = Boolean(config.useAzureApiKeyHeader);
     this.prompt = config.prompt;
     this.extraHeaders = { ...(config.headers ?? {}) };
     this.timeoutMs = config.timeoutMs ?? 120_000;
     this.fetchImpl = config.fetchImpl ?? fetch;
-
-    const base = (config.baseUrl ?? 'https://api.openai.com').replace(/\/+$/, '');
-    const defaultPath = base.includes('/openai/deployments/')
-      ? '/audio/transcriptions'
-      : '/v1/audio/transcriptions';
-    const path = (config.path ?? defaultPath).startsWith('/')
-      ? (config.path ?? defaultPath)
-      : `/${config.path}`;
-    const url = new URL(`${base}${path}`);
-    if (config.apiVersion) {
-      url.searchParams.set('api-version', config.apiVersion);
-    }
-    this.endpointUrl = url.toString();
+    this.endpointUrl = resolveTranscriptionsEndpoint(config);
   }
 
   async transcribeTrack(input: SttTrackInput): Promise<
@@ -108,16 +127,24 @@ export class OpenAIWhisperSttProvider implements SttProvider {
       language?: string;
     }>
   > {
-    const ext = extensionForMime(input.mimeType);
+    const { ext, normalizedMime } = normalizeAudioFormat(input.mimeType);
+    const safePeer = input.peerId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'track';
     const bytesCopy = new Uint8Array(input.audioBytes.byteLength);
     bytesCopy.set(input.audioBytes);
-    const blob = new Blob([bytesCopy], { type: input.mimeType });
+    const blob = new Blob([bytesCopy], { type: normalizedMime });
 
     const form = new FormData();
-    form.append('file', blob, `${input.peerId}.${ext}`);
+    form.append('file', blob, `${safePeer}.${ext}`);
     form.append('model', this.model);
-    form.append('response_format', 'verbose_json');
-    form.append('timestamp_granularities[]', 'segment');
+
+    const supportsVerboseJson = !this.model.toLowerCase().startsWith('gpt-4o');
+    if (supportsVerboseJson) {
+      form.append('response_format', 'verbose_json');
+      form.append('timestamp_granularities[]', 'segment');
+    } else {
+      form.append('response_format', 'json');
+    }
+
     if (input.languageHint) {
       form.append('language', input.languageHint);
     }
@@ -127,10 +154,14 @@ export class OpenAIWhisperSttProvider implements SttProvider {
 
     const headers: Record<string, string> = {
       ...this.extraHeaders,
-      ...(this.useAzureApiKeyHeader
-        ? { 'api-key': this.apiKey }
-        : { Authorization: `Bearer ${this.apiKey}` }),
     };
+    if (this.apiKey) {
+      if (this.useAzureApiKeyHeader) {
+        headers['api-key'] = this.apiKey;
+      } else {
+        headers.Authorization = `Bearer ${this.apiKey}`;
+      }
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -192,7 +223,7 @@ export class OpenAIWhisperSttProvider implements SttProvider {
 }
 
 export function createOpenAIWhisperSttProvider(
-  config: OpenAIWhisperSttConfig,
+  config: OpenAIWhisperSttConfig = {},
 ): OpenAIWhisperSttProvider {
   return new OpenAIWhisperSttProvider(config);
 }

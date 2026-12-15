@@ -19,11 +19,16 @@ import {
   type WireEventFrame,
   type WireResponseFrame,
 } from '@scriptechn/meet-protocol';
-import { AppModule } from '../src/app.module.js';
+import { AppModule, createConfiguredSttProvider } from '../src/app.module.js';
 import { LocalStorageService } from '../src/storage.service.js';
 import { VisitsService } from '../src/visits.service.js';
 import { configureStaticWebUi } from '../src/web-static.js';
-import type { MintedVisitToken, PrescriptionRecord, SoapNoteSummary } from '../src/types.js';
+import type {
+  MintedVisitToken,
+  PrescriptionRecord,
+  SoapNoteSummary,
+  VisitSummaryResponse,
+} from '../src/types.js';
 
 interface TestWsClient {
   ws: WebSocket;
@@ -585,6 +590,221 @@ describe('Telemedicine NestJS API (apps/example-nestjs-api)', () => {
     } finally {
       await app.close();
       rmSync(tmpDist, { recursive: true, force: true });
+    }
+  });
+
+  test('wires STT provider priority (Deepgram > OpenAI/Self-Hosted Whisper > Mock), tracks recording lifecycle + presigned artifact URLs, and refines SOAP notes with LLM /chat/completions', async () => {
+    // 1. Verify STT provider selection priority
+    expect(
+      createConfiguredSttProvider({
+        DEEPGRAM_API_KEY: 'dg-key',
+        OPENAI_API_KEY: 'sk-key',
+        WHISPER_BASE_URL: 'http://whisper:8000/v1',
+      }).name,
+    ).toBe('deepgram');
+    expect(
+      createConfiguredSttProvider({
+        WHISPER_BASE_URL: 'http://whisper:8000/v1',
+      }).name,
+    ).toBe('openai-whisper');
+    expect(
+      createConfiguredSttProvider({
+        OPENAI_API_KEY: 'sk-key',
+      }).name,
+    ).toBe('openai-whisper');
+    expect(createConfiguredSttProvider({}).name).toBe('mock');
+
+    const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+      logger: false,
+      rawBody: true,
+    });
+    await app.listen(0, '127.0.0.1');
+
+    const address = app.getHttpServer().address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const storageService = app.get(LocalStorageService);
+    storageService.setBaseUrl(baseUrl);
+    const visitsService = app.get(VisitsService);
+    const visitId = 'visit-rec-lifecycle-1';
+
+    const origLlmKey = process.env.LLM_API_KEY;
+    const origLlmBase = process.env.LLM_API_BASE_URL;
+    const origLlmModel = process.env.LLM_MODEL;
+
+    try {
+      // 2. Idle visit with no summary still returns 404
+      const idleRes = await fetch(`${baseUrl}/api/visits/${visitId}/summary`);
+      expect(idleRes.status).toBe(404);
+
+      // 3. Recording started -> 200 with status='recording', summary=null
+      visitsService.onRecordingStarted(visitId, 'rec-live-1', `meet/${visitId}/recordings/rec-live-1`);
+      const recRes = await fetch(`${baseUrl}/api/visits/${visitId}/summary`);
+      expect(recRes.status).toBe(200);
+      const recBody = (await recRes.json()) as VisitSummaryResponse;
+      expect(recBody.status).toBe('recording');
+      expect(recBody.summary).toBeNull();
+      expect(recBody.recordings).toHaveLength(1);
+
+      // 4. Composing -> 200 with status='composing'
+      visitsService.onRecordingComposing({ recordingId: 'rec-live-1', roomId: visitId });
+      const compRes = await fetch(`${baseUrl}/api/visits/${visitId}/summary`);
+      expect(compRes.status).toBe(200);
+      expect(((await compRes.json()) as VisitSummaryResponse).status).toBe('composing');
+
+      // 5. Recording complete -> stores S3 keys and returns fresh presigned download URLs while status='transcribing'
+      const prefix = `meet/${visitId}/recordings/rec-live-1`;
+      await storageService.getAdapter().putObject({
+        key: `${prefix}/composite.mp4`,
+        body: new Uint8Array([0, 0, 0, 24]),
+        contentType: 'video/mp4',
+      });
+      await storageService.getAdapter().putObject({
+        key: `${prefix}/audio.m4a`,
+        body: new Uint8Array([0, 0, 0, 20]),
+        contentType: 'audio/mp4',
+      });
+
+      visitsService.onRecordingComplete({
+        recordingId: 'rec-live-1',
+        roomId: visitId,
+        status: 'ready',
+        prefix,
+        artifacts: [
+          `${prefix}/composite.mp4`,
+          `${prefix}/audio.m4a`,
+          `${prefix}/thumbnail.jpg`,
+          `${prefix}/manifest.json`,
+        ],
+        compositeKey: `${prefix}/composite.mp4`,
+        mixedAudioKey: `${prefix}/audio.m4a`,
+        thumbnailKey: `${prefix}/thumbnail.jpg`,
+        manifestKey: `${prefix}/manifest.json`,
+        durationMs: 95_000,
+        startedAt: Date.now() - 95_000,
+        completedAt: Date.now(),
+      });
+
+      const transcribingRes = await fetch(`${baseUrl}/api/visits/${visitId}/summary`);
+      expect(transcribingRes.status).toBe(200);
+      const transcribingBody = (await transcribingRes.json()) as VisitSummaryResponse;
+      expect(transcribingBody.status).toBe('transcribing');
+      expect(transcribingBody.summary).toBeNull();
+      expect(transcribingBody.recordings[0]?.compositeUrl).toContain('/api/storage/object?');
+      expect(transcribingBody.recordings[0]?.audioUrl).toContain('/api/storage/object?');
+      expect(transcribingBody.recordings[0]?.thumbnailUrl).toContain('/api/storage/object?');
+      expect(transcribingBody.recordings[0]?.manifestUrl).toContain('/api/storage/object?');
+
+      // Verify presigned composite download URL actually downloads the stored bytes!
+      const downloadRes = await fetch(transcribingBody.recordings[0]!.compositeUrl!);
+      expect(downloadRes.status).toBe(200);
+
+      // 6. Transcript ready WITH external LLM configured -> calls /chat/completions and stores refined SOAP + segments
+      let capturedLlmUrl = '';
+      let capturedLlmAuth = '';
+      let capturedLlmModel = '';
+      visitsService.setLlmFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedLlmUrl = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        capturedLlmAuth = headers.Authorization ?? '';
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+        capturedLlmModel = body.model ?? '';
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    subjective: 'Patient reports morning BP 126/80 and resolution of headaches.',
+                    objective: '95s telehealth consult; recent HbA1c 5.9%, eGFR 92 mL/min.',
+                    assessment: 'Well-controlled hypertension on current Lisinopril regimen.',
+                    plan: 'Continue Lisinopril 10mg daily; recheck home BP log in 4 weeks.',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch);
+
+      process.env.LLM_API_KEY = 'sk-test-llm';
+      process.env.LLM_API_BASE_URL = 'https://llm.internal/v1';
+      process.env.LLM_MODEL = 'gpt-4o-mini';
+
+      const refined = await visitsService.handleTranscriptReady({
+        recordingId: 'rec-live-1',
+        roomId: visitId,
+        generatedAt: Date.now(),
+        provider: 'openai-whisper',
+        language: 'en',
+        storageKey: `${prefix}/transcript.json`,
+        segments: [
+          {
+            id: 'seg-1',
+            peerId: 'p-pat',
+            participantId: 'pat-1',
+            displayName: 'Alex Rivera',
+            role: 'patient',
+            startMs: 500,
+            endMs: 4200,
+            text: 'Morning blood pressure is 126 over 80 and headaches are gone.',
+          },
+          {
+            id: 'seg-2',
+            peerId: 'p-doc',
+            participantId: 'doc-1',
+            displayName: 'Dr. Sarah Chen',
+            role: 'doctor',
+            startMs: 4800,
+            endMs: 9200,
+            text: 'Excellent control. Continue Lisinopril 10mg daily and recheck in four weeks.',
+          },
+        ],
+        fullText:
+          '[00:00:00] Alex Rivera (patient): Morning blood pressure is 126 over 80 and headaches are gone.\n[00:00:04] Dr. Sarah Chen (doctor): Excellent control. Continue Lisinopril 10mg daily and recheck in four weeks.',
+      });
+
+      expect(capturedLlmUrl).toBe('https://llm.internal/v1/chat/completions');
+      expect(capturedLlmAuth).toBe('Bearer sk-test-llm');
+      expect(capturedLlmModel).toBe('gpt-4o-mini');
+      expect(refined.summarizerModel).toBe('gpt-4o-mini');
+
+      const readyRes = await fetch(`${baseUrl}/api/visits/${visitId}/summary`);
+      expect(readyRes.status).toBe(200);
+      const readyBody = (await readyRes.json()) as VisitSummaryResponse;
+      expect(readyBody.status).toBe('ready');
+      expect(readyBody.summary?.subjective).toContain('126/80');
+      expect(readyBody.summary?.plan).toContain('4 weeks');
+      expect(readyBody.segments).toHaveLength(2);
+      expect(readyBody.transcript?.segments).toHaveLength(2);
+      expect(readyBody.recordings[0]?.status).toBe('ready');
+      expect(readyBody.recordings[0]?.kind).toBe('video');
+      expect(readyBody.recordings[0]?.url).toContain('/api/storage/object?');
+      expect(readyBody.recordings[0]?.downloadUrl).toContain('/api/storage/object?');
+      expect(readyBody.recordings[0]?.transcriptUrl).toContain('/api/storage/object?');
+
+      // 7. Failed recording tracking on a separate visit
+      const failedVisitId = 'visit-rec-failed-1';
+      visitsService.onRecordingFailed({
+        recordingId: 'rec-fail-1',
+        roomId: failedVisitId,
+        failReason: 'compose_failed: ffmpeg exited with code 1',
+      });
+      const failRes = await fetch(`${baseUrl}/api/visits/${failedVisitId}/summary`);
+      expect(failRes.status).toBe(200);
+      const failBody = (await failRes.json()) as VisitSummaryResponse;
+      expect(failBody.status).toBe('failed');
+      expect(failBody.summary).toBeNull();
+      expect(failBody.failReason).toContain('compose_failed');
+    } finally {
+      visitsService.setLlmFetch(undefined);
+      if (origLlmKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = origLlmKey;
+      if (origLlmBase === undefined) delete process.env.LLM_API_BASE_URL;
+      else process.env.LLM_API_BASE_URL = origLlmBase;
+      if (origLlmModel === undefined) delete process.env.LLM_MODEL;
+      else process.env.LLM_MODEL = origLlmModel;
+      await app.close();
     }
   });
 });

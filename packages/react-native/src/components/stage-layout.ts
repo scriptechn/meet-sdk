@@ -1,3 +1,6 @@
+/** Stage presentation preference: automatic default, equal gallery grid, or focused speaker. */
+export type MobileStageLayoutMode = 'auto' | 'gallery' | 'speaker';
+
 /** Percentage-based frame inside the stage. `start` mirrors automatically in RTL layouts. */
 export type StageFrame = {
   readonly start: `${number}%`;
@@ -51,6 +54,62 @@ export function computeScreenShareFrames(
         : frame(index * cell, heroShare, cell, 100 - heroShare),
     ),
   };
+}
+
+/**
+ * Resolves `'auto'` into the concrete stage view: Speaker/Focus for 1:1 calls or active screen
+ * shares, and Gallery grid for 3+ participant calls.
+ */
+export function resolveEffectiveLayoutMode(
+  mode: MobileStageLayoutMode,
+  remoteCount: number,
+  hasScreenShare = false,
+): 'gallery' | 'speaker' {
+  if (mode === 'gallery') return 'gallery';
+  if (mode === 'speaker') return 'speaker';
+  if (hasScreenShare || remoteCount <= 1) return 'speaker';
+  return 'gallery';
+}
+
+/**
+ * Picks the hero participant for Speaker/Focus mode:
+ * 1. Explicitly pinned participant (including self) when still present.
+ * 2. Active remote speaker when speaking.
+ * 3. First remote participant, else local participant.
+ */
+export function pickSpeakerHero<T extends { readonly peerId: string }>(
+  remotePeers: readonly T[],
+  localPeer: T | null,
+  pinnedPeerId: string | null,
+  activeSpeakerPeerId: string | null,
+): T | null {
+  const all = localPeer ? [...remotePeers, localPeer] : remotePeers;
+  if (pinnedPeerId) {
+    const pinned = all.find((peer) => peer.peerId === pinnedPeerId);
+    if (pinned) return pinned;
+  }
+  if (activeSpeakerPeerId) {
+    const speaker = remotePeers.find((peer) => peer.peerId === activeSpeakerPeerId);
+    if (speaker) return speaker;
+  }
+  return remotePeers[0] ?? localPeer ?? null;
+}
+
+/**
+ * Computes percentage-based horizontal frames for a floating participant strip in portrait
+ * Speaker/Focus mode, centered with a light outer margin.
+ */
+export function computePortraitStripFrames(
+  count: number,
+): readonly { readonly start: `${number}%`; readonly width: `${number}%` }[] {
+  if (count <= 0) return [];
+  const margin = 3;
+  const usable = 100 - margin * 2;
+  const cellWidth = usable / count;
+  return Array.from({ length: count }, (_, index) => ({
+    start: pct(margin + index * cellWidth),
+    width: pct(cellWidth),
+  }));
 }
 
 /**

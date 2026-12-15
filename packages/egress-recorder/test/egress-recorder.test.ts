@@ -4,57 +4,81 @@ import type { MediaPlaneDriver, RecordingArtifact } from '@scriptechn/meet-proto
 import {
   DEFAULT_RECORDERS_HASH_KEY,
   DEFAULT_RECORDING_EVENTS_CHANNEL,
+  LEGACY_RECORDING_EVENTS_CHANNEL,
+  buildRecorderRtpCapabilities,
   createRecorderEgressDriver,
+  mapToRecorderStopReason,
+  mapToRecorderTrackKind,
   type RecorderRedisCommandClientLike,
   type RecorderRedisSubClientLike,
   type RecorderSocketFactory,
   type RecorderSocketLike,
 } from '../src/index.js';
 
-interface RecordedEmit {
-  event: string;
-  payload: Record<string, unknown>;
+interface RecordedRequest {
+  method: string;
+  data: Record<string, unknown>;
 }
 
+/**
+ * Faithful mock of `ghcr.io/scriptechn/mediasoup-recorder:1` Socket.IO v5 control server:
+ * - Emits `notification { method: 'recorderReady', data: { load } }` on connect
+ * - Accepts `request { method, data }` with 2-argument ack `(serverError, response)`
+ * - Emits `notification { method: 'needKeyFrame' | 'captureEnded', data }`
+ */
 class MockRecorderSocket extends EventEmitter implements RecorderSocketLike {
   connected = true;
   disconnected = false;
-  readonly emitted: RecordedEmit[] = [];
-  private trackSeq = 0;
+  readonly requests: RecordedRequest[] = [];
+  private portSeq = 0;
+
+  constructor(options?: { rejectAuth?: boolean; serverErrorFor?: Record<string, string> }) {
+    super();
+    this.serverErrorFor = options?.serverErrorFor ?? {};
+    queueMicrotask(() => {
+      if (this.disconnected) return;
+      if (options?.rejectAuth) {
+        this.connected = false;
+        super.emit('disconnect', 'io server disconnect');
+        return;
+      }
+      super.emit('notification', { method: 'recorderReady', data: { load: 0.1 } });
+    });
+  }
+
+  private readonly serverErrorFor: Record<string, string>;
 
   override emit(event: string | symbol, ...args: unknown[]): boolean {
-    if (typeof event === 'string') {
-      const maybeAck = args[args.length - 1];
-      const payload = (args[0] ?? {}) as Record<string, unknown>;
-      if (event.startsWith('capture.')) {
-        this.emitted.push({ event, payload });
-        if (typeof maybeAck === 'function') {
-          if (event === 'capture.start') {
-            maybeAck({
-              ok: true,
-              rtpCapabilities: { codecs: [{ mimeType: 'audio/opus' }, { mimeType: 'video/VP8' }] },
-            });
-          } else if (event === 'capture.allocateTrack') {
-            this.trackSeq += 1;
-            maybeAck({
-              ok: true,
-              trackId: `trk-${this.trackSeq}`,
-              ip: '10.9.0.20',
-              port: 60000 + this.trackSeq * 2,
-              rtcpPort: 60001 + this.trackSeq * 2,
-            });
-          } else {
-            maybeAck({ ok: true });
-          }
+    if (event === 'request') {
+      const envelope = (args[0] ?? {}) as { method?: string; data?: Record<string, unknown> };
+      const ack = args[args.length - 1];
+      const method = String(envelope.method ?? '');
+      const data = (envelope.data ?? {}) as Record<string, unknown>;
+      this.requests.push({ method, data });
+
+      if (typeof ack === 'function') {
+        const forcedError = this.serverErrorFor[method];
+        if (forcedError) {
+          ack(forcedError, null);
+        } else if (method === 'capture.allocateTrack') {
+          this.portSeq += 1;
+          ack(null, {
+            ip: '127.0.0.1',
+            port: 41000 + this.portSeq * 2,
+            rtcpPort: 41001 + this.portSeq * 2,
+            load: 0.2,
+          });
+        } else {
+          ack(null, { ok: true, load: 0.15 });
         }
-        return true;
       }
+      return true;
     }
     return super.emit(event, ...args);
   }
 
-  triggerServerEvent(event: string, payload: unknown): void {
-    super.emit(event, payload);
+  triggerNotification(method: string, data: Record<string, unknown>): void {
+    super.emit('notification', { method, data });
   }
 
   disconnect(): void {
@@ -69,12 +93,18 @@ function createMockMediaDriver(): {
   closedTransports: string[];
   closedConsumers: string[];
   keyFrameConsumers: string[];
+  preferredLayerCalls: Array<{ consumerId: string; spatialLayer: number; temporalLayer?: number }>;
 } {
   let seq = 0;
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
   const closedTransports: string[] = [];
   const closedConsumers: string[] = [];
   const keyFrameConsumers: string[] = [];
+  const preferredLayerCalls: Array<{
+    consumerId: string;
+    spatialLayer: number;
+    temporalLayer?: number;
+  }> = [];
 
   const record = (method: string, params: Record<string, unknown>) => {
     calls.push({ method, params });
@@ -91,7 +121,41 @@ function createMockMediaDriver(): {
     async closeRouter() {},
     async getRouterRtpCapabilities(p) {
       record('getRouterRtpCapabilities', p);
-      return { codecs: [] };
+      return {
+        codecs: [
+          {
+            kind: 'audio',
+            mimeType: 'audio/opus',
+            clockRate: 48000,
+            channels: 2,
+            preferredPayloadType: 100,
+            rtcpFeedback: [{ type: 'transport-cc' }, { type: 'nack' }],
+          },
+          {
+            kind: 'video',
+            mimeType: 'video/VP8',
+            clockRate: 90000,
+            preferredPayloadType: 101,
+            rtcpFeedback: [
+              { type: 'transport-cc' },
+              { type: 'goog-remb' },
+              { type: 'nack' },
+              { type: 'nack', parameter: 'pli' },
+            ],
+          },
+          {
+            kind: 'video',
+            mimeType: 'video/rtx',
+            clockRate: 90000,
+            preferredPayloadType: 102,
+            parameters: { apt: 101 },
+          },
+        ],
+        headerExtensions: [
+          { kind: 'video', uri: 'urn:3gpp:video-orientation', preferredId: 4 },
+          { kind: 'video', uri: 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01', preferredId: 5 },
+        ],
+      };
     },
     async createWebRtcTransport() {
       throw new Error('not used');
@@ -113,12 +177,23 @@ function createMockMediaDriver(): {
     async consume(p) {
       record('consume', p);
       seq += 1;
+      const isAudio = p.producerId.includes('audio');
       return {
         id: `cons-${seq}`,
         producerId: p.producerId,
-        kind: p.producerId.includes('audio') ? 'audio' : 'video',
-        rtpParameters: { codecs: [{ mimeType: 'audio/opus' }], encodings: [{ ssrc: 100 + seq }] },
-        type: 'simple',
+        kind: isAudio ? 'audio' : 'video',
+        rtpParameters: isAudio
+          ? {
+              codecs: [{ mimeType: 'audio/opus', payloadType: 100, clockRate: 48000, channels: 2 }],
+              encodings: [{ ssrc: 1000 + seq }],
+              headerExtensions: [],
+            }
+          : {
+              codecs: [{ mimeType: 'video/VP8', payloadType: 101, clockRate: 90000 }],
+              encodings: [{ ssrc: 2000 + seq }],
+              headerExtensions: [{ uri: 'urn:3gpp:video-orientation', id: 4 }],
+            },
+        type: isAudio ? 'simple' : 'simulcast',
         producerPaused: false,
       };
     },
@@ -130,7 +205,14 @@ function createMockMediaDriver(): {
     async resumeConsumer(p) {
       record('resumeConsumer', p);
     },
-    async setConsumerPreferredLayers() {},
+    async setConsumerPreferredLayers(p) {
+      record('setConsumerPreferredLayers', p);
+      preferredLayerCalls.push({
+        consumerId: p.consumerId,
+        spatialLayer: p.spatialLayer,
+        temporalLayer: p.temporalLayer,
+      });
+    },
     async setConsumerPriority() {},
     async requestConsumerKeyFrame(p) {
       record('requestConsumerKeyFrame', p);
@@ -141,12 +223,9 @@ function createMockMediaDriver(): {
       seq += 1;
       return {
         id: `ptr-${seq}`,
-        ip: '10.0.0.10',
-        port: 41000 + seq * 2,
-        rtcpPort: 41001 + seq * 2,
-        ...(p.enableSrtp
-          ? { srtpParameters: { cryptoSuite: 'AES_CM_128_HMAC_SHA1_80', keyBase64: 'KEY' } }
-          : {}),
+        ip: '127.0.0.1',
+        port: 40100 + seq * 2,
+        rtcpPort: 40101 + seq * 2,
       };
     },
     async connectPlainTransport(p) {
@@ -158,12 +237,70 @@ function createMockMediaDriver(): {
     async close() {},
   };
 
-  return { driver, calls, closedTransports, closedConsumers, keyFrameConsumers };
+  return {
+    driver,
+    calls,
+    closedTransports,
+    closedConsumers,
+    keyFrameConsumers,
+    preferredLayerCalls,
+  };
 }
 
-describe('RecorderEgressDriver', () => {
-  test('discovers lowest-load recorder from Redis, runs full capture lifecycle, handles audioOnly, needKeyFrame, mid-call attach/detach, and captureEnded', async () => {
-    const connectCalls: Array<{ url: string; clientId: string; secret: string }> = [];
+describe('RecorderEgressDriver (mediasoup-recorder:1 protocol)', () => {
+  test('buildRecorderRtpCapabilities strips RTX and BWE feedback and keeps only video-orientation extension', () => {
+    const caps = buildRecorderRtpCapabilities({
+      codecs: [
+        {
+          kind: 'audio',
+          mimeType: 'audio/opus',
+          clockRate: 48000,
+          channels: 2,
+          rtcpFeedback: [{ type: 'transport-cc' }],
+        },
+        {
+          kind: 'video',
+          mimeType: 'video/VP8',
+          clockRate: 90000,
+          rtcpFeedback: [{ type: 'transport-cc' }, { type: 'goog-remb' }],
+        },
+        {
+          kind: 'video',
+          mimeType: 'video/rtx',
+          clockRate: 90000,
+          parameters: { apt: 101 },
+        },
+      ],
+      headerExtensions: [
+        { kind: 'video', uri: 'urn:3gpp:video-orientation', preferredId: 4 },
+        { kind: 'audio', uri: 'urn:ietf:params:rtp-hdrext:ssrc-audio-level', preferredId: 1 },
+      ],
+    });
+
+    const codecs = caps.codecs as Array<{ mimeType: string; rtcpFeedback: unknown[] }>;
+    expect(codecs.map((c) => c.mimeType)).toEqual(['audio/opus', 'video/VP8']);
+    expect(codecs[0]?.rtcpFeedback).toEqual([{ type: 'nack' }]);
+    expect(codecs[1]?.rtcpFeedback).toEqual([
+      { type: 'nack' },
+      { type: 'nack', parameter: 'pli' },
+      { type: 'ccm', parameter: 'fir' },
+    ]);
+    expect(caps.headerExtensions).toEqual([
+      { kind: 'video', uri: 'urn:3gpp:video-orientation', preferredId: 4 },
+    ]);
+  });
+
+  test('maps track kinds and stop reasons to exact mediasoup-recorder:1 wire enums', () => {
+    expect(mapToRecorderTrackKind('audio', 'mic')).toBe('mic');
+    expect(mapToRecorderTrackKind('video', 'webcam')).toBe('webcam');
+    expect(mapToRecorderTrackKind('video', 'screen')).toBe('screen');
+    expect(mapToRecorderStopReason('server_lost')).toBe('room_server_lost');
+    expect(mapToRecorderStopReason('consent_denied')).toBe('user');
+    expect(mapToRecorderStopReason('media_node_lost')).toBe('media_node_lost');
+  });
+
+  test('speaks real mediasoup-recorder:1 protocol: recorderReady, request envelopes, PlainTransport wiring, needKeyFrame, releaseTrack, and 0:recording-events audio.m4a normalization', async () => {
+    const connectCalls: Array<{ url: string; clientId: string; secret: string; reconnection: boolean }> = [];
     const createdSockets: MockRecorderSocket[] = [];
 
     const socketFactory: RecorderSocketFactory = (url, options) => {
@@ -171,6 +308,7 @@ describe('RecorderEgressDriver', () => {
         url,
         clientId: options.query.clientId,
         secret: options.query.secret,
+        reconnection: options.reconnection,
       });
       const sock = new MockRecorderSocket();
       createdSockets.push(sock);
@@ -181,15 +319,18 @@ describe('RecorderEgressDriver', () => {
       async hgetall(key) {
         expect(key).toBe(DEFAULT_RECORDERS_HASH_KEY);
         return {
-          'rec-busy': JSON.stringify({ id: 'rec-busy', host: 'rec1.local', port: 4000, tls: false, load: 0.9 }),
-          'rec-idle': JSON.stringify({ id: 'rec-idle', host: 'rec2.local', port: 4443, tls: true, load: 0.15 }),
+          'rec-busy': JSON.stringify({ id: 'rec-busy', host: 'rec1.local', port: 3100, tls: false, load: 0.9 }),
+          'rec-idle': JSON.stringify({ id: 'rec-idle', host: 'rec2.local', port: 3100, tls: true, load: 0.15 }),
         };
       },
     };
 
+    const subscribedChannels: string[] = [];
     const subHandlers = new Set<(ch: string, msg: string) => void>();
     const redisSub: RecorderRedisSubClientLike = {
-      async subscribe() {},
+      async subscribe(...channels) {
+        subscribedChannels.push(...channels);
+      },
       async unsubscribe() {},
       on(_evt, listener) {
         subHandlers.add(listener);
@@ -207,22 +348,28 @@ describe('RecorderEgressDriver', () => {
       socketFactory,
     });
 
+    // Must subscribe to BOTH `0:recording-events` (real mediasoup-recorder:1) and `recording-events`
+    expect(subscribedChannels).toEqual([
+      DEFAULT_RECORDING_EVENTS_CHANNEL,
+      LEGACY_RECORDING_EVENTS_CHANNEL,
+    ]);
+
     const artifacts: RecordingArtifact[] = [];
     const unsubArtifacts = egress.onArtifactEvent((a) => artifacts.push(a));
 
     const media = createMockMediaDriver();
 
-    // Start an audioOnly recording with both audio + video producers
+    // Start a full audio+video recording
     const { recorderId } = await egress.startRecording(
       {
         recordingId: 'rec-100',
         roomId: 'room-clinic',
         mediaNodeId: 'media-node-1',
         routerId: 'router-1',
-        prefix: 'recordings/room-clinic/rec-100',
+        prefix: 'meet/room-clinic/recordings/rec-100',
         title: 'Patient Follow-Up',
         startedByName: 'Dr. Sarah',
-        audioOnly: true,
+        audioOnly: false,
         metadata: { encounterId: 'enc-77' },
         peers: [
           { peerId: 'p-doc', participantId: 'u-doc', displayName: 'Dr. Sarah', role: 'doctor' },
@@ -231,103 +378,154 @@ describe('RecorderEgressDriver', () => {
         producers: [
           { producerId: 'prod-audio-doc', peerId: 'p-doc', kind: 'audio', source: 'mic' },
           { producerId: 'prod-video-doc', peerId: 'p-doc', kind: 'video', source: 'webcam' },
-          { producerId: 'prod-screen-doc', peerId: 'p-doc', kind: 'video', source: 'screen' },
         ],
       },
       media.driver,
     );
 
-    // Picked lowest-load recorder with TLS
+    // Picked lowest-load recorder with TLS and reconnection=false
     expect(recorderId).toBe('rec-idle');
     expect(connectCalls).toEqual([
       {
-        url: 'https://rec2.local:4443',
+        url: 'https://rec2.local:3100',
         clientId: 'meet-server-1',
         secret: 'top-secret-recorder-key',
+        reconnection: false,
       },
     ]);
 
     const sock = createdSockets[0]!;
-    // audioOnly=true must have skipped webcam + screen and ONLY attached mic!
-    const allocateEvents = sock.emitted.filter((e) => e.event === 'capture.allocateTrack');
-    expect(allocateEvents).toHaveLength(1);
-    expect(allocateEvents[0]?.payload.producerId).toBe('prod-audio-doc');
-    expect(allocateEvents[0]?.payload.enableSrtp).toBe(false);
 
-    // Exact mediasoup sequence: createPlainTransport -> consume(paused:true) -> connectPlainTransport -> resumeConsumer
+    // Verify `capture.start` payload matches mediasoup-recorder:1 PeerInfo & CaptureStart schema
+    const startReq = sock.requests.find((r) => r.method === 'capture.start');
+    expect(startReq?.data.recordingId).toBe('rec-100');
+    expect(startReq?.data.scopeId).toBe('room-clinic');
+    expect(startReq?.data.prefix).toBe('meet/room-clinic/recordings/rec-100');
+    expect(startReq?.data.policy).toEqual({ name: 'auto', version: 1 });
+    expect(startReq?.data.peers).toEqual([
+      { peerId: 'p-doc', userId: 'u-doc', name: 'Dr. Sarah', userType: 'doctor' },
+      { peerId: 'p-pat', userId: 'u-pat', name: 'John Doe', userType: 'patient' },
+    ]);
+
+    // Verify `capture.allocateTrack` uses exact mediasoup-recorder:1 schema (`kind: 'mic' | 'webcam'`, `codec`, `clockRate`, `rtpParameters`)
+    const allocReqs = sock.requests.filter((r) => r.method === 'capture.allocateTrack');
+    expect(allocReqs).toHaveLength(2);
+    expect(allocReqs[0]?.data).toMatchObject({
+      recordingId: 'rec-100',
+      trackId: 'prod-audio-doc',
+      peerId: 'p-doc',
+      kind: 'mic',
+      codec: 'audio/opus',
+      clockRate: 48000,
+    });
+    expect(allocReqs[1]?.data).toMatchObject({
+      recordingId: 'rec-100',
+      trackId: 'prod-video-doc',
+      peerId: 'p-doc',
+      kind: 'webcam',
+      codec: 'video/VP8',
+      clockRate: 90000,
+    });
+
+    // Verify `capture.trackConnected` includes SFU RTCP target `{ ip, port }`
+    const connectedReqs = sock.requests.filter((r) => r.method === 'capture.trackConnected');
+    expect(connectedReqs).toHaveLength(2);
+    expect(connectedReqs[0]?.data).toMatchObject({
+      recordingId: 'rec-100',
+      trackId: 'prod-audio-doc',
+      rtcp: { ip: '127.0.0.1' },
+    });
+    expect(typeof (connectedReqs[0]?.data.rtcp as { port: number }).port).toBe('number');
+
+    // Verify exact mediasoup sequence:
+    // getRouterRtpCapabilities ->
+    // audio: createPlainTransport(rtcpMux:false, comedia:false) -> consume(paused:true) -> connectPlainTransport -> resumeConsumer
+    // video: createPlainTransport -> consume(paused:true) -> setConsumerPreferredLayers -> connectPlainTransport -> resumeConsumer -> requestConsumerKeyFrame
     expect(media.calls.map((c) => c.method)).toEqual([
+      'getRouterRtpCapabilities',
       'createPlainTransport',
       'consume',
       'connectPlainTransport',
       'resumeConsumer',
+      'createPlainTransport',
+      'consume',
+      'setConsumerPreferredLayers',
+      'connectPlainTransport',
+      'resumeConsumer',
+      'requestConsumerKeyFrame',
     ]);
-    expect(media.calls[1]?.params.paused).toBe(true);
+    expect(media.calls[1]?.params).toMatchObject({ rtcpMux: false, comedia: false });
+    expect(media.calls[2]?.params.paused).toBe(true);
+    expect(media.preferredLayerCalls).toHaveLength(1);
+    expect(media.preferredLayerCalls[0]).toMatchObject({ spatialLayer: 2, temporalLayer: 2 });
 
-    // Mid-call attach: webcam skipped under audioOnly, patient mic attached
-    await egress.attachProducer({
+    // `needKeyFrame` notification triggers `requestConsumerKeyFrame`
+    const initialKeyframes = media.keyFrameConsumers.length;
+    sock.triggerNotification('needKeyFrame', {
       recordingId: 'rec-100',
-      producerId: 'prod-video-pat',
-      peerId: 'p-pat',
-      kind: 'video',
-      source: 'webcam',
+      trackId: 'prod-video-doc',
     });
-    await egress.attachProducer({
-      recordingId: 'rec-100',
-      producerId: 'prod-audio-pat',
-      peerId: 'p-pat',
-      kind: 'audio',
-      source: 'mic',
+    expect(media.keyFrameConsumers.length).toBe(initialKeyframes + 1);
+
+    // Emit mid-call room event via `capture.event` nested `{ recordingId, event: { type, at, ... } }`
+    await egress.emitEvent('rec-100', {
+      type: 'peer.joined',
+      peerId: 'p-pat-2',
+      participantId: 'u-pat-2',
+      displayName: 'Jane Roe',
+      role: 'patient',
     });
-    expect(sock.emitted.filter((e) => e.event === 'capture.allocateTrack')).toHaveLength(2);
+    const customEventReq = sock.requests.find(
+      (r) => r.method === 'capture.event' && (r.data.event as { type?: string })?.type === 'peer.joined',
+    );
+    expect(customEventReq?.data.recordingId).toBe('rec-100');
+    expect(customEventReq?.data.event).toMatchObject({
+      type: 'peer.joined',
+      peerId: 'p-pat-2',
+      userId: 'u-pat-2',
+      name: 'Jane Roe',
+      userType: 'patient',
+    });
+    expect(typeof (customEventReq?.data.event as { at?: number })?.at).toBe('number');
 
-    // needKeyFrame by trackId calls mediaDriver.requestConsumerKeyFrame
-    sock.triggerServerEvent('needKeyFrame', { recordingId: 'rec-100', trackId: 'trk-2' });
-    expect(media.keyFrameConsumers).toHaveLength(1);
-
-    // Emit mid-call mute event
-    await egress.emitEvent('rec-100', { type: 'peer.muted', peerId: 'p-pat' });
-    const customEvent = sock.emitted.find((e) => e.event === 'capture.event');
-    expect(customEvent?.payload.type).toBe('peer.muted');
-
-    // Detach patient producer
-    await egress.detachProducer({ recordingId: 'rec-100', producerId: 'prod-audio-pat' });
+    // Detach video producer -> closes consumer + transport, sends `capture.releaseTrack`
+    await egress.detachProducer({ recordingId: 'rec-100', producerId: 'prod-video-doc' });
     expect(media.closedConsumers).toHaveLength(1);
     expect(media.closedTransports).toHaveLength(1);
-
-    // captureEnded cleans up remaining track and emits artifact
-    sock.triggerServerEvent('captureEnded', {
+    const releaseReq = sock.requests.find((r) => r.method === 'capture.releaseTrack');
+    expect(releaseReq?.data).toEqual({
       recordingId: 'rec-100',
-      status: 'captured',
-      artifacts: [
-        'recordings/room-clinic/rec-100/manifest.json',
-        'recordings/room-clinic/rec-100/events.jsonl',
-      ],
-      durationMs: 120_000,
+      trackId: 'prod-video-doc',
     });
-    // Allow microtasks from async cleanup
+
+    // `captureEnded` notification cleans up remaining track & socket
+    sock.triggerNotification('captureEnded', {
+      recordingId: 'rec-100',
+      reason: 'max_duration',
+    });
     await new Promise((r) => setTimeout(r, 10));
 
     expect(media.closedConsumers).toHaveLength(2);
     expect(media.closedTransports).toHaveLength(2);
     expect(sock.disconnected).toBe(true);
     expect(artifacts).toHaveLength(1);
-    expect(artifacts[0]?.status).toBe('captured');
-    expect(artifacts[0]?.manifestKey).toBe('recordings/room-clinic/rec-100/manifest.json');
+    expect(artifacts[0]?.stopReason).toBe('max_duration');
 
-    // Redis `recording-events` message (e.g. compositor finished!) emits normalized artifact
+    // Real `mediasoup-recorder:1` Redis status event on `0:recording-events` with RELATIVE artifact paths + `audio.m4a`!
     for (const h of subHandlers) {
       h(
         DEFAULT_RECORDING_EVENTS_CHANNEL,
         JSON.stringify({
           recordingId: 'rec-100',
-          roomId: 'room-clinic',
           status: 'ready',
-          prefix: 'recordings/room-clinic/rec-100',
+          at: 1_789_420_300_000,
           artifacts: [
-            'recordings/room-clinic/rec-100/manifest.json',
-            'recordings/room-clinic/rec-100/events.jsonl',
-            'recordings/room-clinic/rec-100/composite.mp4',
-            'recordings/room-clinic/rec-100/mixed.ogg',
+            'tracks/p-doc/prod-audio-doc.webm',
+            'events.jsonl',
+            'manifest.json',
+            'composite.mp4',
+            'thumbnail.jpg',
+            'audio.m4a',
           ],
           durationMs: 120_000,
         }),
@@ -336,11 +534,86 @@ describe('RecorderEgressDriver', () => {
 
     expect(artifacts).toHaveLength(2);
     expect(artifacts[1]?.status).toBe('ready');
-    expect(artifacts[1]?.compositeKey).toBe('recordings/room-clinic/rec-100/composite.mp4');
-    expect(artifacts[1]?.mixedAudioKey).toBe('recordings/room-clinic/rec-100/mixed.ogg');
+    expect(artifacts[1]?.roomId).toBe('room-clinic');
+    expect(artifacts[1]?.prefix).toBe('meet/room-clinic/recordings/rec-100');
+    expect(artifacts[1]?.manifestKey).toBe('meet/room-clinic/recordings/rec-100/manifest.json');
+    expect(artifacts[1]?.eventsKey).toBe('meet/room-clinic/recordings/rec-100/events.jsonl');
+    expect(artifacts[1]?.compositeKey).toBe('meet/room-clinic/recordings/rec-100/composite.mp4');
+    expect(artifacts[1]?.mixedAudioKey).toBe('meet/room-clinic/recordings/rec-100/audio.m4a');
+    expect(artifacts[1]?.thumbnailKey).toBe('meet/room-clinic/recordings/rec-100/thumbnail.jpg');
+    expect(artifacts[1]?.completedAt).toBe(1_789_420_300_000);
 
     unsubArtifacts();
     await egress.close();
+  });
+
+  test('audioOnly=true skips webcam and screen producers and rejects bad recorder secret immediately', async () => {
+    const sockets: MockRecorderSocket[] = [];
+    const media = createMockMediaDriver();
+
+    // 1. Bad secret causes immediate disconnect before recorderReady
+    const badEgress = createRecorderEgressDriver({
+      clientId: 'ctrl',
+      secret: 'wrong-secret',
+      recorderUrl: 'http://127.0.0.1:3100',
+      socketFactory: () => new MockRecorderSocket({ rejectAuth: true }),
+    });
+
+    await expect(
+      badEgress.startRecording(
+        {
+          recordingId: 'rec-bad',
+          roomId: 'room-1',
+          mediaNodeId: 'n1',
+          routerId: 'r1',
+          peers: [],
+          producers: [],
+        },
+        media.driver,
+      ),
+    ).rejects.toThrow('recorderReady');
+    await badEgress.close();
+
+    // 2. audioOnly skips webcam + screen
+    const egress = createRecorderEgressDriver({
+      clientId: 'ctrl',
+      secret: 'good-secret',
+      recorderUrl: 'http://127.0.0.1:3100',
+      socketFactory: () => {
+        const s = new MockRecorderSocket();
+        sockets.push(s);
+        return s;
+      },
+    });
+
+    await egress.startRecording(
+      {
+        recordingId: 'rec-audio-only',
+        roomId: 'room-audio',
+        mediaNodeId: 'n1',
+        routerId: 'r1',
+        audioOnly: true,
+        peers: [{ peerId: 'p1', participantId: 'u1', displayName: 'Alice' }],
+        producers: [
+          { producerId: 'prod-audio-1', peerId: 'p1', kind: 'audio', source: 'mic' },
+          { producerId: 'prod-video-1', peerId: 'p1', kind: 'video', source: 'webcam' },
+          { producerId: 'prod-screen-1', peerId: 'p1', kind: 'video', source: 'screen' },
+        ],
+      },
+      media.driver,
+    );
+
+    const allocs = sockets[0]!.requests.filter((r) => r.method === 'capture.allocateTrack');
+    expect(allocs).toHaveLength(1);
+    expect(allocs[0]?.data.kind).toBe('mic');
+
+    // close() maps server_lost -> room_server_lost
+    await egress.close();
+    const stopReq = sockets[0]!.requests.find((r) => r.method === 'capture.stop');
+    expect(stopReq?.data).toEqual({
+      recordingId: 'rec-audio-only',
+      reason: 'room_server_lost',
+    });
   });
 
   test('handleMediaNodeLost cleanly aborts only recordings on the lost node', async () => {
@@ -350,7 +623,7 @@ describe('RecorderEgressDriver', () => {
     const egress = createRecorderEgressDriver({
       clientId: 'meet-ctrl',
       secret: 'secret-value',
-      recorderUrl: 'http://localhost:4100',
+      recorderUrl: 'http://localhost:3100',
       recorderId: 'dev-rec',
       socketFactory: () => {
         const s = new MockRecorderSocket();
@@ -391,12 +664,12 @@ describe('RecorderEgressDriver', () => {
     const sockA = sockets.get('s-1')!;
     const sockB = sockets.get('s-2')!;
 
-    const stopOnA = sockA.emitted.find((e) => e.event === 'capture.stop');
-    expect(stopOnA?.payload).toEqual({ recordingId: 'rec-node-a', reason: 'media_node_lost' });
+    const stopOnA = sockA.requests.find((r) => r.method === 'capture.stop');
+    expect(stopOnA?.data).toEqual({ recordingId: 'rec-node-a', reason: 'media_node_lost' });
     expect(sockA.disconnected).toBe(true);
 
     // Recording on healthy node-B must remain untouched
-    expect(sockB.emitted.find((e) => e.event === 'capture.stop')).toBeUndefined();
+    expect(sockB.requests.find((r) => r.method === 'capture.stop')).toBeUndefined();
     expect(sockB.disconnected).toBe(false);
 
     await egress.close();

@@ -1,4 +1,14 @@
+import type { TranscriptSegment } from '@scriptechn/meet-protocol';
+
 export type TelemedRole = 'doctor' | 'patient';
+
+export type VisitRecordingStatus =
+  | 'idle'
+  | 'recording'
+  | 'composing'
+  | 'transcribing'
+  | 'ready'
+  | 'failed';
 
 export interface PatientAllergy {
   readonly substance: string;
@@ -82,11 +92,46 @@ export interface PrescriptionRecord {
   readonly issuedAt: number;
 }
 
+export interface VisitRecordingRecord {
+  readonly recordingId: string;
+  readonly visitId: string;
+  readonly status: Exclude<VisitRecordingStatus, 'idle'>;
+  readonly prefix: string;
+  readonly startedAt: number;
+  readonly completedAt?: number;
+  readonly durationMs?: number;
+  readonly failReason?: string;
+  readonly compositeKey?: string;
+  readonly mixedAudioKey?: string;
+  readonly thumbnailKey?: string;
+  readonly manifestKey?: string;
+  readonly eventsKey?: string;
+  readonly transcriptKey?: string;
+}
+
+export interface VisitRecordingWithUrls extends VisitRecordingRecord {
+  readonly id: string;
+  readonly label: string;
+  readonly fileName: string;
+  readonly key?: string;
+  readonly kind: 'video' | 'audio' | 'composite';
+  readonly mimeType?: string;
+  readonly url?: string;
+  readonly downloadUrl?: string;
+  readonly compositeUrl?: string;
+  readonly audioUrl?: string;
+  readonly thumbnailUrl?: string;
+  readonly manifestUrl?: string;
+  readonly transcriptUrl?: string;
+  readonly urlsExpiresAt?: number;
+}
+
 export interface SoapNoteSummary {
   readonly visitId: string;
   readonly recordingId: string;
   readonly generatedAt: number;
   readonly provider: string;
+  readonly summarizerModel?: string;
   readonly language?: string;
   readonly segmentCount: number;
   readonly subjective: string;
@@ -94,4 +139,23 @@ export interface SoapNoteSummary {
   readonly assessment: string;
   readonly plan: string;
   readonly transcriptFullText: string;
+  readonly segments?: readonly TranscriptSegment[];
+}
+
+export interface VisitSummaryTranscript {
+  readonly recordingId?: string;
+  readonly provider?: string;
+  readonly language?: string;
+  readonly generatedAt?: number;
+  readonly segments: readonly TranscriptSegment[];
+  readonly fullText?: string;
+}
+
+export interface VisitSummaryResponse {
+  readonly status: VisitRecordingStatus;
+  readonly summary: SoapNoteSummary | null;
+  readonly recordings: readonly VisitRecordingWithUrls[];
+  readonly segments: readonly TranscriptSegment[];
+  readonly transcript: VisitSummaryTranscript | null;
+  readonly failReason?: string;
 }

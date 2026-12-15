@@ -423,4 +423,245 @@ describe('Built-in STT Providers', () => {
       },
     ]);
   });
+
+  test('OpenAIWhisperSttProvider supports self-hosted Whisper baseUrl with /v1 suffix, optional apiKey, and .webm/.opus/.ogg/.m4a formats', async () => {
+    const requests: Array<{
+      url: string;
+      headers: Record<string, string>;
+      fileName: string;
+      fileType: string;
+      model: string;
+      responseFormat: string;
+    }> = [];
+
+    const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const form = init?.body as FormData;
+      const file = form.get('file') as File;
+      requests.push({
+        url: String(input),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        fileName: file.name,
+        fileType: file.type,
+        model: String(form.get('model')),
+        responseFormat: String(form.get('response_format')),
+      });
+      return new Response(
+        JSON.stringify({
+          language: 'en',
+          segments: [{ start: 0.2, end: 1.8, text: 'Self hosted whisper output.' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const provider = new OpenAIWhisperSttProvider({
+      baseUrl: 'http://whisper:8000/v1',
+      model: 'Systran/faster-whisper-tiny',
+      fetchImpl: fakeFetch,
+    });
+
+    const cases = [
+      { mimeType: 'audio/webm', expectedExt: 'webm', expectedMime: 'audio/webm' },
+      { mimeType: 'audio/opus', expectedExt: 'opus', expectedMime: 'audio/opus' },
+      { mimeType: 'audio/ogg', expectedExt: 'ogg', expectedMime: 'audio/ogg' },
+      { mimeType: 'audio/mp4', expectedExt: 'm4a', expectedMime: 'audio/mp4' },
+    ];
+
+    for (const c of cases) {
+      const segs = await provider.transcribeTrack({
+        recordingId: 'rec-wh',
+        roomId: 'room-wh',
+        peerId: 'peer-1',
+        participantId: 'u-1',
+        displayName: 'Patient',
+        trackOffsetMs: 0,
+        mimeType: c.mimeType,
+        audioBytes: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]),
+      });
+      expect(segs).toHaveLength(1);
+      expect(segs[0]?.text).toBe('Self hosted whisper output.');
+    }
+
+    expect(requests).toHaveLength(4);
+    for (let i = 0; i < cases.length; i += 1) {
+      expect(requests[i]?.url).toBe('http://whisper:8000/v1/audio/transcriptions');
+      expect(requests[i]?.headers.Authorization).toBeUndefined();
+      expect(requests[i]?.model).toBe('Systran/faster-whisper-tiny');
+      expect(requests[i]?.responseFormat).toBe('verbose_json');
+      expect(requests[i]?.fileName).toBe(`peer-1.${cases[i]!.expectedExt}`);
+      expect(requests[i]?.fileType).toBe(cases[i]!.expectedMime);
+    }
+  });
+
+  test('parses real scriptechn/mediasoup-recorder:1 manifest.json (kind=mic, startT, userId/name/userType) and events.jsonl (t/at) with custom baseUrl Whisper STT', async () => {
+    const storage = createTestMemoryStorage();
+    const prefix = 'meet/visit-101/recordings/rec-real-v1';
+    const startedAt = 1_789_420_000_000;
+
+    // Exact manifest.json format produced by ghcr.io/scriptechn/mediasoup-recorder:1
+    await storage.putObject({
+      key: `${prefix}/manifest.json`,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        version: 1,
+        recordingId: 'rec-real-v1',
+        prefix,
+        scopeId: 'visit-101',
+        startedAt,
+        stoppedAt: startedAt + 60_000,
+        durationMs: 60_000,
+        peers: [
+          { peerId: 'p-doc', userId: 'doc-1', name: 'Dr. Sarah Chen', picture: null, userType: 'doctor' },
+          { peerId: 'p-pat', userId: 'pat-1', name: 'Alex Rivera', picture: null, userType: 'patient' },
+        ],
+        tracks: [
+          {
+            trackId: 'c-doc-mic',
+            peerId: 'p-doc',
+            kind: 'mic',
+            codec: 'audio/opus',
+            clockRate: 48000,
+            file: 'tracks/p-doc/c-doc-mic.webm',
+            startT: 250,
+            endT: 59_000,
+            bytes: 12000,
+          },
+          {
+            trackId: 'c-doc-cam',
+            peerId: 'p-doc',
+            kind: 'webcam',
+            codec: 'video/VP8',
+            clockRate: 90000,
+            file: 'tracks/p-doc/c-doc-cam.webm',
+            startT: 300,
+            endT: 59_000,
+            bytes: 450000,
+          },
+          {
+            trackId: 'c-pat-mic',
+            peerId: 'p-pat',
+            kind: 'mic',
+            codec: 'audio/opus',
+            clockRate: 48000,
+            file: 'tracks/p-pat/c-pat-mic.webm',
+            startT: 8_000,
+            endT: 59_500,
+            bytes: 11000,
+          },
+          {
+            trackId: 'c-pat-empty',
+            peerId: 'p-pat',
+            kind: 'mic',
+            codec: 'audio/opus',
+            clockRate: 48000,
+            file: 'tracks/p-pat/c-pat-empty.webm',
+            startT: 12_000,
+            endT: 12_000,
+            bytes: 0,
+          },
+        ],
+        composite: { file: 'composite.mp4', durationMs: 60_000 },
+        thumbnail: { file: 'thumbnail.jpg', atT: 0 },
+        audioMix: { file: 'audio.m4a' },
+      }),
+    });
+
+    await storage.putObject({
+      key: `${prefix}/events.jsonl`,
+      contentType: 'application/x-ndjson',
+      body: [
+        JSON.stringify({ t: 0, at: startedAt, type: 'recording.started', recordingId: 'rec-real-v1' }),
+        JSON.stringify({ t: 10, at: startedAt + 10, type: 'peer.joined', peerId: 'p-doc', userId: 'doc-1', name: 'Dr. Sarah Chen', userType: 'doctor' }),
+        JSON.stringify({ t: 20, at: startedAt + 20, type: 'track.allocated', trackId: 'c-doc-mic', peerId: 'p-doc', kind: 'mic', codec: 'audio/opus', file: 'tracks/p-doc/c-doc-mic.webm' }),
+        JSON.stringify({ t: 250, at: startedAt + 250, type: 'track.started', trackId: 'c-doc-mic', consumerId: 'cons-1' }),
+      ].join('\n'),
+    });
+
+    await storage.putObject({
+      key: `${prefix}/tracks/p-doc/c-doc-mic.webm`,
+      contentType: 'audio/webm',
+      body: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x10]),
+    });
+    await storage.putObject({
+      key: `${prefix}/tracks/p-pat/c-pat-mic.webm`,
+      contentType: 'audio/webm',
+      body: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x20]),
+    });
+    await storage.putObject({
+      key: `${prefix}/tracks/p-pat/c-pat-empty.webm`,
+      contentType: 'audio/webm',
+      body: new Uint8Array(0),
+    });
+
+    const calledFiles: string[] = [];
+    const fakeFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const form = init?.body as FormData;
+      const file = form.get('file') as File;
+      calledFiles.push(file.name);
+      const isDoc = file.name.startsWith('p-doc');
+      return new Response(
+        JSON.stringify({
+          language: 'en',
+          segments: isDoc
+            ? [{ start: 1.0, end: 3.5, text: 'How have your headaches been this week?' }]
+            : [{ start: 1.5, end: 4.0, text: 'Much milder since starting the new dosage.' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const whisper = new OpenAIWhisperSttProvider({
+      baseUrl: 'http://whisper:8000/v1',
+      model: 'Systran/faster-whisper-tiny',
+      fetchImpl: fakeFetch,
+    });
+
+    const pipeline = createTranscriptionPipeline({ sttProvider: whisper });
+    const doc = await pipeline.transcribeRecording({
+      artifact: {
+        recordingId: 'rec-real-v1',
+        roomId: 'visit-101',
+        status: 'ready',
+        prefix,
+        manifestKey: `${prefix}/manifest.json`,
+        eventsKey: `${prefix}/events.jsonl`,
+        compositeKey: `${prefix}/composite.mp4`,
+        mixedAudioKey: `${prefix}/audio.m4a`,
+        thumbnailKey: `${prefix}/thumbnail.jpg`,
+        artifacts: [
+          `${prefix}/tracks/p-doc/c-doc-mic.webm`,
+          `${prefix}/tracks/p-doc/c-doc-cam.webm`,
+          `${prefix}/tracks/p-pat/c-pat-mic.webm`,
+          `${prefix}/manifest.json`,
+          `${prefix}/events.jsonl`,
+          `${prefix}/composite.mp4`,
+          `${prefix}/audio.m4a`,
+          `${prefix}/thumbnail.jpg`,
+        ],
+        startedAt,
+      },
+      storage,
+    });
+
+    // Webcam and 0-byte track were skipped; only the 2 non-empty mic tracks hit Whisper
+    expect(calledFiles.sort()).toEqual(['p-doc.webm', 'p-pat.webm']);
+    expect(doc.segments).toHaveLength(2);
+    expect(doc.segments[0]).toMatchObject({
+      displayName: 'Dr. Sarah Chen',
+      participantId: 'doc-1',
+      role: 'doctor',
+      startMs: 1250, // 250ms startT + 1000ms segment start
+      endMs: 3750,
+      text: 'How have your headaches been this week?',
+    });
+    expect(doc.segments[1]).toMatchObject({
+      displayName: 'Alex Rivera',
+      participantId: 'pat-1',
+      role: 'patient',
+      startMs: 9500, // 8000ms startT + 1500ms segment start
+      endMs: 12000,
+      text: 'Much milder since starting the new dosage.',
+    });
+    await pipeline.close();
+  });
 });

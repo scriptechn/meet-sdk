@@ -142,6 +142,11 @@ export interface MeetingTopBarProps extends SlotErrorProps {
   readonly encrypted: boolean;
   readonly currentRoute?: AudioRoute;
   readonly onOpenAudio: () => void;
+  /** Active effective stage layout (`'gallery'` or `'speaker'`). */
+  readonly effectiveLayout?: 'gallery' | 'speaker';
+  /** Shows the Gallery / Speaker toggle button when 2+ participants are in the call. */
+  readonly showLayoutToggle?: boolean;
+  readonly onToggleLayout?: () => void;
 }
 
 export function MeetingTopBar({
@@ -151,6 +156,9 @@ export function MeetingTopBar({
   encrypted,
   currentRoute,
   onOpenAudio,
+  effectiveLayout = 'speaker',
+  showLayoutToggle = false,
+  onToggleLayout,
   pluginErrorFallback,
   onPluginError,
 }: MeetingTopBarProps): ReactNode {
@@ -213,6 +221,18 @@ export function MeetingTopBar({
       <View style={styles.slotRow} testID="slot-header-end">
         {needsOwnRecPill && <RecordingPill testID="mobile-recording-fallback-pill" />}
         <PluginSlot slotId="header.end" fallback={pluginErrorFallback} onError={onPluginError} />
+        {showLayoutToggle && onToggleLayout && (
+          <ControlButton
+            icon={effectiveLayout === 'gallery' ? 'focus' : 'grid'}
+            label={
+              effectiveLayout === 'gallery' ? labels.switchToSpeaker : labels.switchToGallery
+            }
+            accessibilityState={{ selected: effectiveLayout === 'gallery' }}
+            size={38}
+            onPress={onToggleLayout}
+            testID="mobile-header-layout-toggle"
+          />
+        )}
         <ControlButton
           icon={audioRouteIcon(currentRoute?.kind)}
           label={

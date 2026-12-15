@@ -1,13 +1,19 @@
 import { describe, expect, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
-import { MeetProtocolError, type MediaNodeHeartbeat } from '@scriptechn/meet-protocol';
+import {
+  MeetProtocolError,
+  type MediaAudioLevelsEvent,
+  type MediaNodeHeartbeat,
+} from '@scriptechn/meet-protocol';
 import {
   DEFAULT_MEDIA_CODECS,
   VIDEO_ORIENTATION_HEADER_EXTENSION_URI,
   createEmbeddedMediaDriver,
   createRemoteMediaDriver,
   mediaNodeKey,
+  normalizeAudioVolume,
   startMediaWorker,
+  type AudioLevelObserverLike,
   type ConsumerLike,
   type MediasoupEngineFactory,
   type PlainTransportLike,
@@ -20,6 +26,17 @@ import {
   type WorkerLike,
 } from '../src/index.js';
 
+interface MockAudioLevelObserverHandle {
+  readonly routerId: string;
+  readonly options?: { maxEntries?: number; threshold?: number; interval?: number };
+  readonly observer: AudioLevelObserverLike;
+  readonly emitter: EventEmitter;
+  readonly addedProducerIds: string[];
+  readonly getProducer: (producerId: string) => ProducerLike | undefined;
+  emitVolumes: (entries: Array<{ producerId: string; volume: number }>) => void;
+  emitSilence: () => void;
+}
+
 /**
  * Lightweight, spec-faithful mock mediasoup engine factory for fast deterministic tests.
  * Tracks listener counts on every emitter to prove zero listener leaks.
@@ -30,6 +47,7 @@ function createMockMediasoupFactory(): {
   keyFrameRequests: string[];
   preferredLayersCalls: Array<{ consumerId: string; spatialLayer: number; temporalLayer?: number }>;
   priorityCalls: Array<{ consumerId: string; priority: number }>;
+  audioLevelObservers: MockAudioLevelObserverHandle[];
   allEmitters: EventEmitter[];
 } {
   let seq = 0;
@@ -42,6 +60,7 @@ function createMockMediasoupFactory(): {
     temporalLayer?: number;
   }> = [];
   const priorityCalls: Array<{ consumerId: string; priority: number }> = [];
+  const audioLevelObservers: MockAudioLevelObserverHandle[] = [];
   const allEmitters: EventEmitter[] = [];
 
   const trackEmitter = <T extends EventEmitter>(e: T): T => {
@@ -184,8 +203,9 @@ function createMockMediasoupFactory(): {
             return consumer;
           };
 
+          const routerId = nextId('rtr');
           const router: RouterLike = Object.assign(routerEmitter, {
-            id: nextId('rtr'),
+            id: routerId,
             get closed() {
               return routerClosed;
             },
@@ -193,6 +213,58 @@ function createMockMediasoupFactory(): {
             observer: routerObserver,
             canConsume({ producerId }: { producerId: string }) {
               return routerProducers.has(producerId);
+            },
+            async createAudioLevelObserver(observerOpts?: {
+              maxEntries?: number;
+              threshold?: number;
+              interval?: number;
+            }) {
+              const obsEmitter = trackEmitter(new EventEmitter());
+              const obsObserver = trackEmitter(new EventEmitter());
+              let obsClosed = false;
+              const addedProducerIds: string[] = [];
+              const audioLevelObserver: AudioLevelObserverLike = Object.assign(obsEmitter, {
+                id: nextId('alo'),
+                closed: false,
+                observer: obsObserver,
+                async addProducer({ producerId }: { producerId: string }) {
+                  addedProducerIds.push(producerId);
+                },
+                async removeProducer({ producerId }: { producerId: string }) {
+                  const idx = addedProducerIds.indexOf(producerId);
+                  if (idx >= 0) addedProducerIds.splice(idx, 1);
+                },
+                close() {
+                  if (obsClosed) return;
+                  obsClosed = true;
+                  obsObserver.emit('close');
+                },
+              });
+              Object.defineProperty(audioLevelObserver, 'closed', {
+                get: () => obsClosed,
+                enumerable: true,
+              });
+              audioLevelObservers.push({
+                routerId,
+                options: observerOpts,
+                observer: audioLevelObserver,
+                emitter: obsEmitter,
+                addedProducerIds,
+                getProducer: (pid) => routerProducers.get(pid),
+                emitVolumes: (entries) => {
+                  const resolved = entries
+                    .map((e) => {
+                      const prod = routerProducers.get(e.producerId);
+                      return prod ? { producer: prod, volume: e.volume } : null;
+                    })
+                    .filter((x): x is { producer: ProducerLike; volume: number } => x !== null);
+                  obsEmitter.emit('volumes', resolved);
+                },
+                emitSilence: () => {
+                  obsEmitter.emit('silence');
+                },
+              });
+              return audioLevelObserver;
             },
             async createWebRtcTransport() {
               const tEmitter = trackEmitter(new EventEmitter());
@@ -304,6 +376,7 @@ function createMockMediasoupFactory(): {
     keyFrameRequests,
     preferredLayersCalls,
     priorityCalls,
+    audioLevelObservers,
     allEmitters,
   };
 }
@@ -575,6 +648,128 @@ describe('EmbeddedMediaDriver', () => {
     await driver.closeRouter({ nodeId, routerId });
     await driver.close();
   });
+
+  test('AudioLevelObserver attaches audio producers, emits normalized levels + activeSpeaker, deduplicates silence, and cleans up with 0 leaks', async () => {
+    const mock = createMockMediasoupFactory();
+    const driver = createEmbeddedMediaDriver({
+      nodeId: 'embedded-audio-levels',
+      numWorkers: 1,
+      engineFactory: mock.factory,
+    });
+
+    const received: MediaAudioLevelsEvent[] = [];
+    const unsubscribe = driver.onAudioLevels((ev) => received.push(ev));
+
+    const { nodeId, routerId } = await driver.createRouter({ roomId: 'room-audio' });
+    expect(mock.audioLevelObservers).toHaveLength(1);
+    const alo = mock.audioLevelObservers[0]!;
+    expect(alo.options).toEqual({ maxEntries: 6, threshold: -50, interval: 200 });
+
+    const trA = await driver.createWebRtcTransport({
+      nodeId,
+      routerId,
+      peerId: 'peer-a',
+      direction: 'send',
+    });
+    const trB = await driver.createWebRtcTransport({
+      nodeId,
+      routerId,
+      peerId: 'peer-b',
+      direction: 'send',
+    });
+
+    // Audio producers are attached; video producers are NOT attached
+    const audioA = await driver.produce({
+      nodeId,
+      transportId: trA.id,
+      kind: 'audio',
+      source: 'mic',
+      rtpParameters: {},
+    });
+    const videoA = await driver.produce({
+      nodeId,
+      transportId: trA.id,
+      kind: 'video',
+      source: 'webcam',
+      rtpParameters: {},
+    });
+    const audioB = await driver.produce({
+      nodeId,
+      transportId: trB.id,
+      kind: 'audio',
+      source: 'mic',
+      rtpParameters: {},
+      appData: { peerId: 'peer-b' },
+    });
+
+    expect(alo.addedProducerIds).toEqual([audioA.producerId, audioB.producerId]);
+    expect(alo.addedProducerIds).not.toContain(videoA.producerId);
+
+    // Initial silence before anyone spoke -> skipped!
+    alo.emitSilence();
+    expect(received).toHaveLength(0);
+
+    // Emit volumes for both speakers (peer-a louder than peer-b)
+    alo.emitVolumes([
+      { producerId: audioA.producerId, volume: -20 },
+      { producerId: audioB.producerId, volume: -35 },
+    ]);
+    expect(received).toHaveLength(1);
+    expect(received[0]).toEqual({
+      roomId: 'room-audio',
+      activeSpeakerPeerId: 'peer-a',
+      volume: -20,
+      levels: {
+        'peer-a': normalizeAudioVolume(-20),
+        'peer-b': normalizeAudioVolume(-35),
+      },
+    });
+    expect(received[0]!.levels['peer-a']).toBe(0.78);
+    expect(received[0]!.levels['peer-b']).toBe(0.44);
+
+    // Transition speaking -> silence emits ONCE, consecutive silences are deduplicated!
+    alo.emitSilence();
+    alo.emitSilence();
+    alo.emitSilence();
+    expect(received).toHaveLength(2);
+    expect(received[1]).toEqual({
+      roomId: 'room-audio',
+      activeSpeakerPeerId: null,
+      levels: {},
+    });
+
+    // Speaking resumes cleanly after silence
+    alo.emitVolumes([{ producerId: audioB.producerId, volume: -10 }]);
+    expect(received).toHaveLength(3);
+    expect(received[2]).toEqual({
+      roomId: 'room-audio',
+      activeSpeakerPeerId: 'peer-b',
+      volume: -10,
+      levels: { 'peer-b': 1 },
+    });
+
+    // Close router -> closes AudioLevelObserver and drops all listeners cleanly
+    await driver.closeRouter({ nodeId, routerId });
+    expect(alo.observer.closed).toBe(true);
+    expect(alo.emitter.listenerCount('volumes')).toBe(0);
+    expect(alo.emitter.listenerCount('silence')).toBe(0);
+
+    unsubscribe();
+    await driver.close();
+    expect(driver.getStats()).toEqual({
+      workers: 0,
+      routers: 0,
+      transports: 0,
+      producers: 0,
+      consumers: 0,
+      activeListeners: 0,
+    });
+    const totalEmitterListeners = mock.allEmitters.reduce(
+      (sum, e) => sum + e.eventNames().reduce((s, name) => s + e.listenerCount(name), 0),
+      0,
+    );
+    expect(totalEmitterListeners).toBe(0);
+  });
 });
 
 describe('RemoteMediaDriver <-> MediaWorkerNode Redis RPC', () => {
@@ -683,5 +878,76 @@ describe('RemoteMediaDriver <-> MediaWorkerNode Redis RPC', () => {
     await driver.close();
     await nodeA.close();
     await nodeB.close();
+  });
+
+  test('streams live AudioLevelObserver events from MediaWorkerNode to RemoteMediaDriver over Redis Pub/Sub', async () => {
+    const broker = new InMemoryRedisBroker();
+    const mock = createMockMediasoupFactory();
+
+    const node = await startMediaWorker({
+      nodeId: 'node-audio-1',
+      region: 'us-east',
+      announcedIp: '10.9.0.1',
+      numWorkers: 1,
+      keyPrefix: 'custom:meet',
+      engineFactory: mock.factory,
+      redis: broker.createCommandClient(),
+      subRedis: broker.createSubClient(),
+      heartbeatIntervalMs: 60_000,
+      heartbeatTtlSeconds: 10,
+    });
+
+    const driver = await createRemoteMediaDriver({
+      keyPrefix: 'custom:meet',
+      redis: broker.createCommandClient(),
+      subRedis: broker.createSubClient(),
+      rpcTimeoutMs: 500,
+      heartbeatPollIntervalMs: 0,
+    });
+
+    const events: MediaAudioLevelsEvent[] = [];
+    const unsub = driver.onAudioLevels((ev) => events.push(ev));
+
+    const router = await driver.createRouter({ roomId: 'room-remote-audio' });
+    const tr = await driver.createWebRtcTransport({
+      nodeId: router.nodeId,
+      routerId: router.routerId,
+      peerId: 'peer-remote-1',
+      direction: 'send',
+    });
+    const { producerId } = await driver.produce({
+      nodeId: router.nodeId,
+      transportId: tr.id,
+      kind: 'audio',
+      source: 'mic',
+      rtpParameters: {},
+    });
+
+    const alo = mock.audioLevelObservers[0]!;
+    alo.emitVolumes([{ producerId, volume: -15 }]);
+    alo.emitSilence();
+    alo.emitSilence(); // deduplicated on worker node before Redis publish!
+
+    // Flush microtasks from InMemoryRedisBroker pub/sub
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(events).toEqual([
+      {
+        roomId: 'room-remote-audio',
+        activeSpeakerPeerId: 'peer-remote-1',
+        volume: -15,
+        levels: { 'peer-remote-1': normalizeAudioVolume(-15) },
+      },
+      {
+        roomId: 'room-remote-audio',
+        activeSpeakerPeerId: null,
+        levels: {},
+      },
+    ]);
+
+    unsub();
+    await driver.close();
+    await node.close();
+    expect(node.getStats().activeListeners).toBe(0);
   });
 });

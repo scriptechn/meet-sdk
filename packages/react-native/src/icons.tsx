@@ -29,6 +29,9 @@ export const MEET_ICON_NAMES = [
   'send',
   'file',
   'clock',
+  'grid',
+  'focus',
+  'pin',
 ] as const;
 
 export type MeetIconName = (typeof MEET_ICON_NAMES)[number];
@@ -206,6 +209,23 @@ const GLYPHS: Readonly<Record<MeetIconName, (pen: Pen) => ReactNode[]>> = {
     p.line(8.5, 17, 12.5, 17, 1.8),
   ],
   clock: (p) => [p.outline(2.5, 2.5, 19, 19, 9.5), p.line(12, 7.5, 12, 12), p.line(12, 12, 15, 14)],
+  grid: (p) => [
+    p.outline(3, 3, 7.5, 7.5, 2),
+    p.outline(13.5, 3, 7.5, 7.5, 2),
+    p.outline(3, 13.5, 7.5, 7.5, 2),
+    p.outline(13.5, 13.5, 7.5, 7.5, 2),
+  ],
+  focus: (p) => [
+    p.outline(2.5, 3, 19, 12, 2.5),
+    p.box(3, 17, 8, 4, 1.5),
+    p.box(13, 17, 8, 4, 1.5),
+  ],
+  pin: (p) => [
+    p.box(7.5, 3, 9, 2.4, 1.2),
+    p.box(9, 5, 6, 6.5, 1),
+    p.box(6, 11.5, 12, 2.4, 1.2),
+    p.line(12, 14, 12, 21, 2),
+  ],
 };
 
 export interface MeetIconProps {

@@ -611,4 +611,69 @@ describe('client-core bandwidth, memory & leak performance', () => {
     await smallClient.destroy();
     await client.destroy();
   });
+
+  test('audioLevels updates bail out with 0 notifications on identical payloads, clear departed peers, and reset on leave/reset', async () => {
+    const transport = new PerfSignalingTransport();
+    const { adapter } = createMockMedia();
+    wireBasicHandlers(transport, makeJoinSnapshot([]));
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    await client.join({ roomId: 'room-audio', token: 'tok' });
+    expect(client.getSnapshot().audioLevels).toEqual({});
+
+    let notifications = 0;
+    const unsub = client.subscribe(() => {
+      notifications += 1;
+    });
+
+    // Repeated empty silence on initial empty state -> ZERO store notifications!
+    transport.emitEvent('media.activeSpeaker', { peerId: null, levels: {} });
+    transport.emitEvent('media.activeSpeaker', { peerId: null, levels: {} });
+    expect(notifications).toBe(0);
+
+    // Speaking update -> 1 notification
+    transport.emitEvent('media.activeSpeaker', {
+      peerId: REMOTE.peerId,
+      volume: -20,
+      levels: { [REMOTE.peerId]: 0.78, [ME.peerId]: 0.2 },
+    });
+    expect(notifications).toBe(1);
+    expect(client.getSnapshot().activeSpeakerPeerId).toBe(REMOTE.peerId);
+    expect(client.getSnapshot().audioLevels).toEqual({
+      [REMOTE.peerId]: 0.78,
+      [ME.peerId]: 0.2,
+    });
+
+    // Identical audioLevels + activeSpeaker payload -> ZERO store notifications!
+    transport.emitEvent('media.activeSpeaker', {
+      peerId: REMOTE.peerId,
+      volume: -20,
+      levels: { [REMOTE.peerId]: 0.78, [ME.peerId]: 0.2 },
+    });
+    expect(notifications).toBe(1);
+
+    // peer.left clears departed peer's audioLevel and activeSpeakerPeerId
+    transport.emitEvent('peer.left', { peerId: REMOTE.peerId });
+    expect(client.getSnapshot().activeSpeakerPeerId).toBeNull();
+    expect(client.getSnapshot().audioLevels).toEqual({ [ME.peerId]: 0.2 });
+
+    // leave() resets audioLevels to {}
+    await client.leave();
+    expect(client.getSnapshot().audioLevels).toEqual({});
+    expect(client.getSnapshot().activeSpeakerPeerId).toBeNull();
+
+    // store.reset() resets audioLevels to {}
+    client.store.setState({ audioLevels: { [ME.peerId]: 0.9 } });
+    client.store.reset();
+    expect(client.getSnapshot().audioLevels).toEqual({});
+
+    unsub();
+    await client.destroy();
+  });
 });

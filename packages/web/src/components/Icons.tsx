@@ -232,6 +232,63 @@ export const FileIcon = createIcon(
   </>,
 );
 
+export const AudioLinesIcon = createIcon(
+  'audio-lines',
+  <>
+    <path d="M3 10.5v3" />
+    <path d="M7.5 7v10" />
+    <path d="M12 3.5v17" />
+    <path d="M16.5 7.5v9" />
+    <path d="M21 10.5v3" />
+  </>,
+);
+
+export const LayoutGridIcon = createIcon(
+  'layout-grid',
+  <>
+    <rect x="3.25" y="3.25" width="7.25" height="7.25" rx="1.75" />
+    <rect x="13.5" y="3.25" width="7.25" height="7.25" rx="1.75" />
+    <rect x="3.25" y="13.5" width="7.25" height="7.25" rx="1.75" />
+    <rect x="13.5" y="13.5" width="7.25" height="7.25" rx="1.75" />
+  </>,
+);
+
+export const LayoutSpeakerIcon = createIcon(
+  'layout-speaker',
+  <>
+    <rect x="3" y="4" width="12.5" height="16" rx="2" />
+    <rect x="18" y="4" width="3" height="4.25" rx="1" />
+    <rect x="18" y="9.88" width="3" height="4.25" rx="1" />
+    <rect x="18" y="15.75" width="3" height="4.25" rx="1" />
+  </>,
+);
+
+export const LayoutAutoIcon = createIcon(
+  'layout-auto',
+  <>
+    <rect x="3" y="4" width="18" height="16" rx="2.5" />
+    <rect x="13.25" y="13" width="5.25" height="4.5" rx="1" />
+  </>,
+);
+
+export const PinIcon = createIcon(
+  'pin',
+  <>
+    <path d="M12 17v4.5" />
+    <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1v4.76Z" />
+  </>,
+);
+
+export const PinOffIcon = createIcon(
+  'pin-off',
+  <>
+    <path d="M12 17v4.5" />
+    <path d="M15 9.34V6a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89" />
+    <path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h12" />
+    <path d="m3 3 18 18" />
+  </>,
+);
+
 /** Names accepted by `toolbar[].icon` and `panels[].icon` when a plugin passes a string. */
 export const MEET_ICONS: Readonly<Record<string, IconComponent>> = Object.freeze({
   mic: MicIcon,
@@ -263,4 +320,10 @@ export const MEET_ICONS: Readonly<Record<string, IconComponent>> = Object.freeze
   hand: HandIcon,
   'more-vertical': MoreVerticalIcon,
   file: FileIcon,
+  'audio-lines': AudioLinesIcon,
+  'layout-grid': LayoutGridIcon,
+  'layout-speaker': LayoutSpeakerIcon,
+  'layout-auto': LayoutAutoIcon,
+  pin: PinIcon,
+  'pin-off': PinOffIcon,
 });

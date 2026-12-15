@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react';
 import { useMediaDevices } from '../hooks/use-media-devices.js';
 import { formatMeetLabel } from '../theme.js';
-import { CheckIcon } from './Icons.js';
+import { cx } from '../utils.js';
+import { AudioLinesIcon, CheckIcon } from './Icons.js';
 import { useMeetLabels } from './MeetUi.js';
 
 export type DeviceKind = 'microphone' | 'camera' | 'speaker';
@@ -57,10 +58,14 @@ export function DeviceMenu({
   kind,
   selected,
   onSelect,
+  noiseSuppressionEnabled = false,
+  onToggleNoiseSuppression,
 }: {
   readonly kind: 'audio' | 'video';
   readonly selected: Readonly<Record<DeviceKind, string>>;
   readonly onSelect: (kind: DeviceKind, deviceId: string) => void;
+  readonly noiseSuppressionEnabled?: boolean;
+  readonly onToggleNoiseSuppression?: () => void;
 }): ReactNode {
   const labels = useMeetLabels();
   const devices = useMediaDevices();
@@ -101,6 +106,37 @@ export function DeviceMenu({
           selectedId={selected.camera}
           onSelect={(id) => onSelect('camera', id)}
         />
+      )}
+
+      {kind === 'audio' && onToggleNoiseSuppression && (
+        <div
+          role="group"
+          aria-label={labels.noiseSuppression}
+          className="meet-menu__group"
+        >
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={noiseSuppressionEnabled}
+            className="meet-menu-item meet-menu-toggle"
+            data-control="noise-suppression"
+            onClick={onToggleNoiseSuppression}
+          >
+            <span className="meet-menu-item__icon">
+              <AudioLinesIcon size={16} />
+            </span>
+            <span className="meet-menu-toggle__text">
+              <span className="meet-menu-toggle__title">{labels.noiseSuppression}</span>
+              <span className="meet-menu-toggle__hint">{labels.noiseSuppressionHint}</span>
+            </span>
+            <span
+              className={cx('meet-switch', noiseSuppressionEnabled && 'meet-switch--on')}
+              aria-hidden="true"
+            >
+              <span className="meet-switch__thumb" />
+            </span>
+          </button>
+        </div>
       )}
     </div>
   );

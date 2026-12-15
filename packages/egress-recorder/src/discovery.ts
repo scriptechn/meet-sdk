@@ -14,7 +14,12 @@ import type {
 } from './types.js';
 
 export const DEFAULT_RECORDERS_HASH_KEY = 'recorders:';
-export const DEFAULT_RECORDING_EVENTS_CHANNEL = 'recording-events';
+/**
+ * `scriptechn/mediasoup-recorder:1` scopes Redis pub/sub channels by DB number: `<db>:recording-events`.
+ * With default `REDIS_DB=0`, the channel is `0:recording-events`.
+ */
+export const DEFAULT_RECORDING_EVENTS_CHANNEL = '0:recording-events';
+export const LEGACY_RECORDING_EVENTS_CHANNEL = 'recording-events';
 
 interface RawRecorderEntry {
   id?: string;
@@ -22,6 +27,41 @@ interface RawRecorderEntry {
   port?: number | string;
   tls?: boolean;
   load?: number | string;
+}
+
+export function parseRedisDbFromUrl(redisUrl?: string): number {
+  if (!redisUrl?.trim()) return 0;
+  try {
+    const parsed = new URL(redisUrl.trim());
+    const dbPart = parsed.pathname.replace(/^\/+/, '').split('/')[0];
+    if (dbPart && /^\d+$/.test(dbPart)) {
+      return Number.parseInt(dbPart, 10);
+    }
+  } catch {
+    // Ignore malformed URL and fall back to DB 0
+  }
+  return 0;
+}
+
+/**
+ * Resolves the Redis Pub/Sub channels to subscribe to for recording status events.
+ * By default subscribes to BOTH `<db>:recording-events` (real `mediasoup-recorder:1`)
+ * and bare `recording-events` for backwards compatibility.
+ */
+export function resolveRecordingEventsChannels(
+  config: Pick<RecorderEgressConfig, 'recordingEventsChannel' | 'redisDb' | 'redisUrl'>,
+): string[] {
+  if (config.recordingEventsChannel?.trim()) {
+    return [config.recordingEventsChannel.trim()];
+  }
+  const db =
+    typeof config.redisDb === 'number' && Number.isInteger(config.redisDb) && config.redisDb >= 0
+      ? config.redisDb
+      : parseRedisDbFromUrl(config.redisUrl);
+  const scoped = `${db}:${LEGACY_RECORDING_EVENTS_CHANNEL}`;
+  return scoped === LEGACY_RECORDING_EVENTS_CHANNEL
+    ? [scoped]
+    : [scoped, LEGACY_RECORDING_EVENTS_CHANNEL];
 }
 
 /**
@@ -119,8 +159,21 @@ function normalizeStatus(raw: unknown, hasFailure: boolean): RecordingStatus {
 
 function normalizeStopReason(raw: unknown): RecordingStopReason | undefined {
   if (typeof raw !== 'string') return undefined;
-  const parsed = RecordingStopReasonSchema.safeParse(raw);
+  const trimmed = raw.trim();
+  if (trimmed === 'room_server_lost') return 'server_lost';
+  if (trimmed === 'retention') return 'user';
+  const parsed = RecordingStopReasonSchema.safeParse(trimmed);
   return parsed.success ? parsed.data : undefined;
+}
+
+function resolveKeyUnderPrefix(prefix: string, rawKey: string): string {
+  const cleanPrefix = prefix.replace(/^\/+|\/+$/g, '');
+  const cleanKey = rawKey.replace(/^\/+/, '');
+  if (!cleanPrefix || !cleanKey) return cleanKey;
+  if (cleanKey === cleanPrefix || cleanKey.startsWith(`${cleanPrefix}/`)) {
+    return cleanKey;
+  }
+  return `${cleanPrefix}/${cleanKey}`;
 }
 
 function findArtifactKey(artifacts: string[], suffix: string): string | undefined {
@@ -128,8 +181,9 @@ function findArtifactKey(artifacts: string[], suffix: string): string | undefine
 }
 
 /**
- * Normalizes raw `recording-events` Redis messages or Socket.IO `captureEnded` payloads
- * into a strict `RecordingArtifact` matching `@scriptechn/meet-protocol`.
+ * Normalizes raw `<db>:recording-events` Redis messages or Socket.IO `captureEnded` notifications
+ * from `scriptechn/mediasoup-recorder:1` into a strict `RecordingArtifact` matching
+ * `@scriptechn/meet-protocol`.
  */
 export function normalizeRecordingArtifact(
   raw: Record<string, unknown>,
@@ -144,19 +198,32 @@ export function normalizeRecordingArtifact(
   if (!recordingId) return null;
 
   const roomId = String(raw.roomId ?? raw.room_id ?? fallback?.roomId ?? '').trim() || 'unknown';
-  const prefix = String(raw.prefix ?? fallback?.prefix ?? '').replace(/\/+$/, '');
-  const artifacts = Array.isArray(raw.artifacts)
-    ? raw.artifacts.filter((a): a is string => typeof a === 'string')
+  const prefix = String(raw.prefix ?? fallback?.prefix ?? '').replace(/^\/+|\/+$/g, '');
+  const rawArtifacts = Array.isArray(raw.artifacts)
+    ? raw.artifacts.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
     : [];
+  const artifacts = rawArtifacts.map((a) => resolveKeyUnderPrefix(prefix, a.trim()));
+
+  const baseFailReason =
+    typeof raw.failReason === 'string' && raw.failReason.trim()
+      ? raw.failReason.trim()
+      : typeof raw.fail_reason === 'string' && raw.fail_reason.trim()
+        ? raw.fail_reason.trim()
+        : typeof raw.error === 'string' && raw.error.trim()
+          ? raw.error.trim()
+          : undefined;
+
+  const failDetail =
+    typeof raw.failDetail === 'string' && raw.failDetail.trim()
+      ? raw.failDetail.trim()
+      : typeof raw.fail_detail === 'string' && raw.fail_detail.trim()
+        ? raw.fail_detail.trim()
+        : undefined;
 
   const failReason =
-    typeof raw.failReason === 'string'
-      ? raw.failReason
-      : typeof raw.fail_reason === 'string'
-        ? raw.fail_reason
-        : typeof raw.error === 'string'
-          ? raw.error
-          : undefined;
+    baseFailReason && failDetail
+      ? `${baseFailReason}: ${failDetail}`
+      : (baseFailReason ?? failDetail);
 
   const status = normalizeStatus(raw.status ?? raw.event ?? raw.state, Boolean(failReason));
   const stopReason = normalizeStopReason(raw.stopReason ?? raw.stop_reason ?? raw.reason);
@@ -164,7 +231,8 @@ export function normalizeRecordingArtifact(
   const startedAtRaw = Number(raw.startedAt ?? raw.started_at ?? fallback?.startedAt ?? Date.now());
   const startedAt = Number.isFinite(startedAtRaw) ? Math.round(startedAtRaw) : Date.now();
 
-  const completedAtRaw = raw.completedAt ?? raw.completed_at ?? raw.endedAt ?? raw.ended_at;
+  const completedAtRaw =
+    raw.completedAt ?? raw.completed_at ?? raw.endedAt ?? raw.ended_at ?? raw.at;
   const completedAt =
     completedAtRaw !== undefined && Number.isFinite(Number(completedAtRaw))
       ? Math.round(Number(completedAtRaw))
@@ -180,34 +248,41 @@ export function normalizeRecordingArtifact(
         ? Math.max(0, completedAt - startedAt)
         : undefined;
 
-  const manifestKey =
-    (typeof raw.manifestKey === 'string' ? raw.manifestKey : undefined) ??
-    (typeof raw.manifest_key === 'string' ? raw.manifest_key : undefined) ??
-    findArtifactKey(artifacts, 'manifest.json');
+  const explicitOrFound = (
+    camelKey: unknown,
+    snakeKey: unknown,
+    suffixes: readonly string[],
+  ): string | undefined => {
+    const explicit =
+      typeof camelKey === 'string' && camelKey.trim()
+        ? camelKey.trim()
+        : typeof snakeKey === 'string' && snakeKey.trim()
+          ? snakeKey.trim()
+          : undefined;
+    if (explicit) return resolveKeyUnderPrefix(prefix, explicit);
+    for (const suffix of suffixes) {
+      const found = findArtifactKey(artifacts, suffix);
+      if (found) return found;
+    }
+    return undefined;
+  };
 
-  const eventsKey =
-    (typeof raw.eventsKey === 'string' ? raw.eventsKey : undefined) ??
-    (typeof raw.events_key === 'string' ? raw.events_key : undefined) ??
-    findArtifactKey(artifacts, 'events.jsonl');
-
-  const compositeKey =
-    (typeof raw.compositeKey === 'string' ? raw.compositeKey : undefined) ??
-    (typeof raw.composite_key === 'string' ? raw.composite_key : undefined) ??
-    findArtifactKey(artifacts, 'composite.mp4') ??
-    findArtifactKey(artifacts, 'composite.webm');
-
-  const mixedAudioKey =
-    (typeof raw.mixedAudioKey === 'string' ? raw.mixedAudioKey : undefined) ??
-    (typeof raw.mixed_audio_key === 'string' ? raw.mixed_audio_key : undefined) ??
-    findArtifactKey(artifacts, 'mixed.ogg') ??
-    findArtifactKey(artifacts, 'mixed.mp3') ??
-    findArtifactKey(artifacts, 'mixed.webm');
-
-  const thumbnailKey =
-    (typeof raw.thumbnailKey === 'string' ? raw.thumbnailKey : undefined) ??
-    (typeof raw.thumbnail_key === 'string' ? raw.thumbnail_key : undefined) ??
-    findArtifactKey(artifacts, 'thumbnail.jpg') ??
-    findArtifactKey(artifacts, 'thumbnail.png');
+  const manifestKey = explicitOrFound(raw.manifestKey, raw.manifest_key, ['manifest.json']);
+  const eventsKey = explicitOrFound(raw.eventsKey, raw.events_key, ['events.jsonl']);
+  const compositeKey = explicitOrFound(raw.compositeKey, raw.composite_key, [
+    'composite.mp4',
+    'composite.webm',
+  ]);
+  const mixedAudioKey = explicitOrFound(raw.mixedAudioKey, raw.mixed_audio_key, [
+    'audio.m4a',
+    'mixed.ogg',
+    'mixed.mp3',
+    'mixed.webm',
+  ]);
+  const thumbnailKey = explicitOrFound(raw.thumbnailKey, raw.thumbnail_key, [
+    'thumbnail.jpg',
+    'thumbnail.png',
+  ]);
 
   const parsed = RecordingArtifactSchema.safeParse({
     recordingId,

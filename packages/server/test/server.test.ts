@@ -13,6 +13,7 @@ import {
   type CreatedTransportInfo,
   type EgressStartParams,
   type HeadObjectResult,
+  type MediaAudioLevelsEvent,
   type MediaNodeHeartbeat,
   type MediaPlaneDriver,
   type Permission,
@@ -42,6 +43,7 @@ class MockMediaDriver implements MediaPlaneDriver {
   readonly mode = 'embedded' as const;
   private counter = 0;
   private nodeLostHandlers = new Set<(nodeId: string) => void>();
+  private audioLevelHandlers = new Set<(event: MediaAudioLevelsEvent) => void>();
   private nextNodeSeq = 1;
 
   readonly createdRouters: Array<{ nodeId: string; routerId: string; roomId: string }> = [];
@@ -168,6 +170,23 @@ class MockMediaDriver implements MediaPlaneDriver {
     };
   }
 
+  onAudioLevels(handler: (event: MediaAudioLevelsEvent) => void): () => void {
+    this.audioLevelHandlers.add(handler);
+    return () => {
+      this.audioLevelHandlers.delete(handler);
+    };
+  }
+
+  get audioLevelHandlerCount(): number {
+    return this.audioLevelHandlers.size;
+  }
+
+  simulateAudioLevels(event: MediaAudioLevelsEvent): void {
+    for (const handler of this.audioLevelHandlers) {
+      handler(event);
+    }
+  }
+
   simulateNodeLost(deadNodeId: string): void {
     this.nextNodeSeq += 1;
     for (const handler of this.nodeLostHandlers) {
@@ -243,6 +262,7 @@ class MockRecorderDriver implements RecorderEgressDriver {
   readonly attachedProducers: Array<{ recordingId: string; producerId: string }> = [];
   readonly detachedProducers: Array<{ recordingId: string; producerId: string }> = [];
   readonly stopCalls: Array<{ recordingId: string; reason: RecordingStopReason }> = [];
+  readonly emittedEvents: Array<{ recordingId: string; event: Record<string, unknown> }> = [];
   readonly lostMediaNodes: string[] = [];
   private artifactHandlers = new Set<(artifact: RecordingArtifact) => void>();
 
@@ -265,7 +285,9 @@ class MockRecorderDriver implements RecorderEgressDriver {
     this.detachedProducers.push(params);
   }
 
-  async emitEvent(): Promise<void> {}
+  async emitEvent(recordingId: string, event: Record<string, unknown>): Promise<void> {
+    this.emittedEvents.push({ recordingId, event });
+  }
 
   async stopRecording(recordingId: string, reason: RecordingStopReason): Promise<void> {
     this.stopCalls.push({ recordingId, reason });
@@ -1696,5 +1718,144 @@ describe('MeetingServer (@scriptechn/meet-server)', () => {
     expect(received.length).toBe(1);
     await unsub();
     await store.close();
+  });
+
+  test('9. AudioLevel events broadcast media.activeSpeaker to joined peers only, forward speaker.changed to active recorder on transitions, and unsubscribe on close', async () => {
+    const media = new MockMediaDriver();
+    const recorder = new MockRecorderDriver();
+
+    const server = new MeetingServer({
+      podId: 'pod-audio',
+      stateStore: new MemoryRoomStateStore(),
+      media,
+      recorder,
+      ice: { getIceServers: async () => [] },
+      auth: {
+        authorizeJoin: async (ctx: AuthorizeJoinContext): Promise<AuthorizeJoinResult> => {
+          if (ctx.token === 'lobby-tok') {
+            return {
+              lobby: true,
+              participant: {
+                peerId: 'peer-lobby',
+                participantId: 'user-lobby',
+                displayName: 'Waiting Guest',
+                permissions: ['media:audio'],
+              },
+            };
+          }
+          const isHost = ctx.token === 'host-tok';
+          return {
+            peerId: isHost ? 'peer-host' : 'peer-guest',
+            participantId: isHost ? 'user-host' : 'user-guest',
+            displayName: isHost ? 'Dr. Host' : 'Guest',
+            permissions: isHost ? [...ALL_PERMISSIONS] : ['media:audio', 'media:video'],
+          };
+        },
+      },
+      recording: { requireConsentByDefault: false },
+    });
+
+    expect(media.audioLevelHandlerCount).toBe(1);
+
+    const httpServer = http.createServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const port = (httpServer.address() as AddressInfo).port;
+    const url = `ws://127.0.0.1:${port}/meet-ws`;
+
+    const host = await TestWsClient.connect(url);
+    const guest = await TestWsClient.connect(url);
+    const lobby = await TestWsClient.connect(url);
+
+    try {
+      await host.rpc('session.join', { roomId: 'room-spk', token: 'host-tok' });
+      await guest.rpc('session.join', { roomId: 'room-spk', token: 'guest-tok' });
+      await lobby.rpc('session.join', { roomId: 'room-spk', token: 'lobby-tok' });
+
+      // Start an active recording without consent prompt
+      const recData = await host.rpc<{ recordingId: string; status: string }>('recording.start', {
+        requireConsent: false,
+      });
+      expect(recData.status).toBe('recording');
+      const recordingId = recData.recordingId;
+
+      // Emit first speaker volume tick
+      const hostEvt1P = host.waitForEvent('media.activeSpeaker');
+      const guestEvt1P = guest.waitForEvent('media.activeSpeaker');
+      media.simulateAudioLevels({
+        roomId: 'room-spk',
+        activeSpeakerPeerId: 'peer-host',
+        volume: -18,
+        levels: { 'peer-host': 0.82, 'peer-guest': 0.25 },
+      });
+
+      const [hostEvt1, guestEvt1] = await Promise.all([hostEvt1P, guestEvt1P]);
+      expect(hostEvt1.data).toEqual({
+        peerId: 'peer-host',
+        volume: -18,
+        levels: { 'peer-host': 0.82, 'peer-guest': 0.25 },
+      });
+      expect(guestEvt1.data).toEqual(hostEvt1.data);
+
+      // Same speaker with updated volume level -> broadcasts to clients, does NOT duplicate recorder speaker.changed!
+      const hostEvt2P = host.waitForEvent(
+        'media.activeSpeaker',
+        (d) => (d as { volume?: number }).volume === -24,
+      );
+      media.simulateAudioLevels({
+        roomId: 'room-spk',
+        activeSpeakerPeerId: 'peer-host',
+        volume: -24,
+        levels: { 'peer-host': 0.69 },
+      });
+      await hostEvt2P;
+
+      // Switch speaker to peer-guest -> forwards new speaker.changed to recorder
+      const hostEvt3P = host.waitForEvent(
+        'media.activeSpeaker',
+        (d) => (d as { peerId?: string | null }).peerId === 'peer-guest',
+      );
+      media.simulateAudioLevels({
+        roomId: 'room-spk',
+        activeSpeakerPeerId: 'peer-guest',
+        volume: -15,
+        levels: { 'peer-guest': 0.89 },
+      });
+      await hostEvt3P;
+
+      // Silence -> forwards peerId: null to recorder
+      const hostEvt4P = host.waitForEvent(
+        'media.activeSpeaker',
+        (d) => (d as { peerId?: string | null }).peerId === null,
+      );
+      media.simulateAudioLevels({
+        roomId: 'room-spk',
+        activeSpeakerPeerId: null,
+        levels: {},
+      });
+      await hostEvt4P;
+
+      // Allow async recorder emitEvent promises to settle
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Lobby peer must NEVER receive room activeSpeaker events
+      expect(lobby.events.filter((e) => e.event === 'media.activeSpeaker')).toHaveLength(0);
+
+      // Recorder received EXACTLY the 3 activeSpeaker transitions (host -> guest -> null)
+      expect(recorder.emittedEvents).toEqual([
+        { recordingId, event: { type: 'speaker.changed', peerId: 'peer-host' } },
+        { recordingId, event: { type: 'speaker.changed', peerId: 'peer-guest' } },
+        { recordingId, event: { type: 'speaker.changed', peerId: null } },
+      ]);
+    } finally {
+      await host.close();
+      await guest.close();
+      await lobby.close();
+      await server.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
+
+    // Unsubscribed cleanly from media.onAudioLevels on server.close()
+    expect(media.audioLevelHandlerCount).toBe(0);
   });
 });

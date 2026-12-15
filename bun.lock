@@ -215,6 +215,7 @@
         "@scriptechn/meet-client-core": "workspace:*",
         "@scriptechn/meet-protocol": "workspace:*",
         "@scriptechn/meet-react-core": "workspace:*",
+        "@shiguredo/rnnoise-wasm": "^2025.1.5",
       },
       "devDependencies": {
         "@types/react": "^19.1.0",
@@ -495,6 +496,8 @@
     "@scriptechn/meet-storage-s3": ["@scriptechn/meet-storage-s3@workspace:packages/storage-s3"],
 
     "@scriptechn/meet-web": ["@scriptechn/meet-web@workspace:packages/web"],
+
+    "@shiguredo/rnnoise-wasm": ["@shiguredo/rnnoise-wasm@2025.1.5", "", {}, "sha512-9YJxzzHftlW936E5z9aEKK2CrPfUgc3HgZ2keyQ5e2Pb5bx+6tykYQ2Gyudvxd7Sxmlnar7SemDMFfx0OuVuGA=="],
 
     "@sinclair/typebox": ["@sinclair/typebox@0.27.12", "", {}, "sha512-hhyNJ+nbR6ZR7pToHvllEFun9TL0sbL+tk/ON75lo+Xas054uez98qRbsuNt7MBCyZKK4+8Yli/OAGZhmfBZ/g=="],
 

@@ -25,6 +25,7 @@ import {
 import { MeetIcon } from '../icons.js';
 import { createThemedStyles, useMobileMeetTheme } from '../theme.js';
 import { Avatar, FILL } from '../ui.js';
+import { MobileVoiceBars } from './MobileVoiceBars.js';
 
 /**
  * Prop contract for `@scriptechn/react-native-nitro-webrtc-view`'s `<RTCVideoView />`.
@@ -52,7 +53,7 @@ export interface MobileVideoRenderParams {
 
 /**
  * - `grid`: rounded tile in a multi-party layout.
- * - `immersive`: edge-to-edge tile with no corner radius or speaker ring.
+ * - `immersive`: edge-to-edge tile with no corner radius and an active-speaker highlight.
  * - `floating`: small self-view card with a hairline border and shadow.
  */
 export type MobileVideoTileVariant = 'grid' | 'immersive' | 'floating';
@@ -64,6 +65,7 @@ export interface MobileTileSlotExtra {
   readonly isScreenShare: boolean;
   readonly isActiveSpeaker: boolean;
   readonly isAudioMuted: boolean;
+  readonly isPinned?: boolean;
   readonly networkScore?: number;
   /** Lets slot plugins render a compact form inside the small floating self-view. */
   readonly variant?: MobileVideoTileVariant;
@@ -93,10 +95,13 @@ export interface MobileVideoTileProps {
   readonly isScreenShare?: boolean;
   readonly isActiveSpeaker?: boolean;
   readonly isAudioMuted?: boolean;
+  readonly isPinned?: boolean;
   /** Mediasoup consumer score (0-10) for signal quality indicator. */
   readonly networkScore?: number;
   readonly mirror?: boolean;
   readonly objectFit?: 'cover' | 'contain';
+  /** Native video surface stacking order override (defaults to `1` for floating, `0` otherwise). */
+  readonly zOrder?: number;
   /** Whether the tile is currently visible on screen (default: true). */
   readonly visible?: boolean;
   /**
@@ -117,6 +122,8 @@ export interface MobileVideoTileProps {
   readonly onPress?: () => void;
   /** Accessible name for the tile's press action (defaults to the participant's name). */
   readonly pressLabel?: string;
+  /** When supplied, shows a pin / unpin badge in the tile chrome. */
+  readonly onTogglePin?: () => void;
   readonly testID?: string;
 }
 
@@ -205,6 +212,34 @@ export function TileViewportReporter({
   return null;
 }
 
+/** Isolates `<RTCVideoView />` so chrome updates (speaking ring, pin, score) never re-render it. */
+const MemoNitroVideoSurface = memo(function MemoNitroVideoSurface({
+  Component,
+  trackId,
+  mirror,
+  objectFit,
+  zOrder,
+  peerId,
+}: {
+  readonly Component: ComponentType<NitroRTCVideoViewProps>;
+  readonly trackId: string;
+  readonly mirror: boolean;
+  readonly objectFit: 'cover' | 'contain';
+  readonly zOrder: number;
+  readonly peerId: string;
+}): ReactNode {
+  return (
+    <Component
+      trackId={trackId}
+      mirror={mirror}
+      objectFit={objectFit}
+      zOrder={zOrder}
+      style={FILL}
+      testID={`nitro-video-${peerId}`}
+    />
+  );
+});
+
 function MobileVideoTileInner({
   peer,
   videoTrack = null,
@@ -214,9 +249,11 @@ function MobileVideoTileInner({
   isScreenShare = false,
   isActiveSpeaker = false,
   isAudioMuted = false,
+  isPinned = false,
   networkScore,
   mirror,
   objectFit,
+  zOrder: zOrderProp,
   visible = true,
   renderVideo,
   videoViewComponent,
@@ -228,6 +265,7 @@ function MobileVideoTileInner({
   insetBottom = 0,
   onPress,
   pressLabel,
+  onTogglePin,
   testID,
 }: MobileVideoTileProps): ReactNode {
   const styles = useStyles();
@@ -253,7 +291,7 @@ function MobileVideoTileInner({
   const floating = variant === 'floating';
   const effectiveMirror = mirror ?? Boolean(isLocal && !isScreenShare);
   const effectiveObjectFit = objectFit ?? (isScreenShare ? 'contain' : 'cover');
-  const zOrder = floating ? 1 : 0;
+  const zOrder = zOrderProp ?? (floating ? 1 : 0);
   const activeTrack = videoTrack ?? videoStream?.getVideoTracks()[0] ?? null;
   const hasLiveVideo = Boolean(activeTrack && activeTrack.readyState !== 'ended');
   const qualityLevel = computeNetworkQualityLevel(networkScore);
@@ -266,6 +304,7 @@ function MobileVideoTileInner({
       isScreenShare,
       isActiveSpeaker,
       isAudioMuted,
+      isPinned,
       networkScore,
       variant,
     }),
@@ -276,6 +315,7 @@ function MobileVideoTileInner({
       isScreenShare,
       isActiveSpeaker,
       isAudioMuted,
+      isPinned,
       networkScore,
       variant,
     ],
@@ -297,13 +337,13 @@ function MobileVideoTileInner({
     });
   } else if (hasLiveVideo && activeTrack && NitroVideoView) {
     videoSurface = (
-      <NitroVideoView
+      <MemoNitroVideoSurface
+        Component={NitroVideoView}
         trackId={activeTrack.id}
         mirror={effectiveMirror}
         objectFit={effectiveObjectFit}
         zOrder={zOrder}
-        style={FILL}
-        testID={`nitro-video-${peer.peerId}`}
+        peerId={peer.peerId}
       />
     );
   } else if (hasLiveVideo && activeTrack) {
@@ -331,6 +371,8 @@ function MobileVideoTileInner({
   }
 
   const edge = variant === 'immersive' ? 16 : floating ? 6 : 10;
+  const displayName = isLocal ? labels.you : peer.displayName;
+  const showPinButton = Boolean(onTogglePin && !isScreenShare && !floating);
 
   return (
     <View
@@ -367,7 +409,7 @@ function MobileVideoTileInner({
         />
       )}
 
-      {variant !== 'immersive' && (
+      {variant !== 'immersive' ? (
         <View
           pointerEvents="none"
           testID={isActiveSpeaker ? `tile-speaking-${peer.peerId}` : undefined}
@@ -377,6 +419,14 @@ function MobileVideoTileInner({
             isActiveSpeaker && styles.ringSpeaking,
           ]}
         />
+      ) : (
+        isActiveSpeaker && (
+          <View
+            pointerEvents="none"
+            testID={`tile-speaking-${peer.peerId}`}
+            style={styles.ringImmersiveSpeaking}
+          />
+        )
       )}
 
       <View
@@ -400,6 +450,32 @@ function MobileVideoTileInner({
           pointerEvents="box-none"
           testID={`tile-menu-slot-${peer.peerId}`}
         >
+          {showPinButton && (
+            <Pressable
+              onPress={onTogglePin}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={
+                isPinned
+                  ? labels.unpinParticipant(displayName)
+                  : labels.pinParticipant(displayName)
+              }
+              accessibilityState={{ selected: isPinned }}
+              testID={`tile-pin-${peer.peerId}`}
+              style={({ pressed }) => [
+                styles.pinBadge,
+                isPinned && styles.pinBadgeActive,
+                pressed && styles.pinBadgePressed,
+              ]}
+            >
+              <MeetIcon
+                name="pin"
+                size={12}
+                color={isPinned ? tokens.colors.onAccent : tokens.colors.mediaText}
+              />
+              {isPinned && <Text style={styles.pinBadgeText}>{labels.pinned}</Text>}
+            </Pressable>
+          )}
           <PluginSlot<MobileTileSlotExtra>
             slotId="tile.menu"
             extra={slotExtra}
@@ -427,7 +503,7 @@ function MobileVideoTileInner({
         pointerEvents="none"
       >
         {floating ? (
-          isAudioMuted && (
+          isAudioMuted ? (
             <View
               style={styles.mutedDisc}
               testID={`tile-muted-${peer.peerId}`}
@@ -435,18 +511,30 @@ function MobileVideoTileInner({
             >
               <MeetIcon name="mic-off" size={13} color={tokens.colors.mediaText} />
             </View>
+          ) : (
+            !isScreenShare && (
+              <View style={styles.floatingVoicePill}>
+                <MobileVoiceBars peerId={peer.peerId} muted={false} tone="media" size={12} />
+              </View>
+            )
           )
         ) : (
-          <View style={styles.namePill}>
+          <View
+            style={[styles.namePill, isActiveSpeaker && styles.namePillSpeaking]}
+            testID={`tile-name-pill-${peer.peerId}`}
+          >
             {isAudioMuted && (
               <View testID={`tile-muted-${peer.peerId}`} accessibilityLabel={labels.muted}>
                 <MeetIcon name="mic-off" size={13} color={tokens.colors.mediaText} />
               </View>
             )}
             <Text style={styles.nameText} numberOfLines={1}>
-              {isLocal ? labels.you : peer.displayName}
+              {displayName}
               {isScreenShare ? ` · ${labels.screenShareSuffix}` : ''}
             </Text>
+            {!isScreenShare && (
+              <MobileVoiceBars peerId={peer.peerId} muted={isAudioMuted} tone="media" size={13} />
+            )}
             {qualityLevel !== 'unknown' && (
               <NetworkQualityDots
                 level={qualityLevel}
@@ -491,6 +579,7 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
   ring: { ...FILL, borderRadius: radii.tile, borderWidth: 1, borderColor: colors.hairline },
   ringFloating: { borderRadius: radii.selfView, borderColor: colors.mediaHairline },
   ringSpeaking: { borderWidth: 3, borderColor: colors.activeSpeaker },
+  ringImmersiveSpeaking: { ...FILL, borderRadius: 0, borderWidth: 3, borderColor: colors.activeSpeaker },
 
   slate: {
     ...FILL,
@@ -508,7 +597,28 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
     gap: 8,
   },
   badges: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, flexShrink: 1 },
-  menu: { flexDirection: 'row', alignItems: 'center' },
+  menu: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  pinBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    minWidth: 28,
+    height: 28,
+    paddingHorizontal: 8,
+    borderRadius: radii.pill,
+    backgroundColor: colors.mediaGlass,
+  },
+  pinBadgeActive: {
+    backgroundColor: colors.accentStrong,
+  },
+  pinBadgePressed: { opacity: 0.78 },
+  pinBadgeText: {
+    ...typography.caption,
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.onAccent,
+  },
   overlay: {
     position: 'absolute',
     start: 8,
@@ -527,13 +637,26 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: 'transparent',
     backgroundColor: colors.mediaGlass,
+  },
+  namePillSpeaking: {
+    borderColor: colors.activeSpeaker,
   },
   nameText: { ...typography.caption, fontWeight: '600', color: colors.mediaText, flexShrink: 1 },
   mutedDisc: {
     width: 24,
     height: 24,
     borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.mediaGlass,
+  },
+  floatingVoicePill: {
+    height: 22,
+    paddingHorizontal: 7,
+    borderRadius: radii.pill,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.mediaGlass,

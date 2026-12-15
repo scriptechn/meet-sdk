@@ -199,6 +199,10 @@ export function createEmbeddedMediaDriver(
       });
     },
 
+    onAudioLevels(handler) {
+      return engine.onAudioLevels(handler);
+    },
+
     async close() {
       await engine.close();
     },

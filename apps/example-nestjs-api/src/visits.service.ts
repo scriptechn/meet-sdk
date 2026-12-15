@@ -4,7 +4,9 @@ import {
   ALL_PERMISSIONS,
   type ChatMessage,
   type Permission,
+  type RecordingArtifact,
   type TranscriptDocument,
+  type TranscriptSegment,
 } from '@scriptechn/meet-protocol';
 import type {
   AuditEvent,
@@ -19,6 +21,8 @@ import type {
   SoapNoteSummary,
   TelemedRole,
   VisitRecord,
+  VisitRecordingRecord,
+  VisitRecordingStatus,
   VisitTokenPayload,
 } from './types.js';
 
@@ -33,6 +37,33 @@ const PATIENT_PERMISSIONS: readonly Permission[] = [
 ];
 
 const DEFAULT_TOKEN_TTL_SECONDS = 15 * 60;
+const PLAN_SENTENCE_PATTERN =
+  /\b(continue|keep|start|stop|increase|decrease|adjust|prescribe|refill|follow[\s-]?up|monitor|track|schedule|take|hydrate|hydration|return|recheck|avoid|labs?|check)\b/i;
+
+function formatDurationHuman(durationMs?: number): string | null {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs <= 0) {
+    return null;
+  }
+  const totalSeconds = Math.max(1, Math.round(durationMs / 1000));
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  if (mins === 0) return `${secs}s`;
+  return secs === 0 ? `${mins}m` : `${mins}m ${secs}s`;
+}
+
+function splitSentences(text: string): string[] {
+  return text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function resolveChatCompletionsUrl(baseUrl?: string): string {
+  const base = (baseUrl?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  if (base.endsWith('/chat/completions')) return base;
+  if (base.endsWith('/v1')) return `${base}/chat/completions`;
+  return `${base}/v1/chat/completions`;
+}
 
 function createSeededVisit(visitId: string): VisitRecord {
   if (visitId === 'visit-102') {
@@ -158,7 +189,13 @@ export class VisitsService implements MeetingAuthProvider {
   private readonly messagesByVisit = new Map<string, ChatMessage[]>();
   private readonly prescriptionsByVisit = new Map<string, PrescriptionRecord[]>();
   private readonly summariesByVisit = new Map<string, SoapNoteSummary>();
+  private readonly segmentsByVisit = new Map<string, TranscriptSegment[]>();
+  private readonly recordingStatusByVisit = new Map<string, VisitRecordingStatus>();
+  private readonly recordingFailureByVisit = new Map<string, string>();
+  private readonly recordingsByVisit = new Map<string, VisitRecordingRecord[]>();
+  private readonly visitIdByRecordingId = new Map<string, string>();
   private readonly auditEvents: AuditEvent[] = [];
+  private llmFetchImpl: typeof fetch = fetch;
 
   constructor() {
     const envSecret = process.env.VISIT_TOKEN_SECRET?.trim();
@@ -170,6 +207,11 @@ export class VisitsService implements MeetingAuthProvider {
     // Seed default demo appointments
     this.visits.set('visit-101', createSeededVisit('visit-101'));
     this.visits.set('visit-102', createSeededVisit('visit-102'));
+  }
+
+  /** Overrides the `fetch` implementation used for external LLM SOAP refinement (primarily for tests). */
+  setLlmFetch(fetchImpl?: typeof fetch): void {
+    this.llmFetchImpl = fetchImpl ?? fetch;
   }
 
   listVisits(): VisitRecord[] {
@@ -366,35 +408,229 @@ export class VisitsService implements MeetingAuthProvider {
     return [...(this.prescriptionsByVisit.get(visitId) ?? [])];
   }
 
-  // --- Clinical SOAP Note Summary (powered by `onTranscriptReady`) ---
+  // --- Recording & Transcription Lifecycle Tracking ---
 
-  handleTranscriptReady(transcript: TranscriptDocument): SoapNoteSummary {
-    const visit = this.getOrCreateVisit(transcript.roomId);
-    const patientLines = transcript.segments
-      .filter((s) => s.role === 'patient')
-      .map((s) => s.text);
-    const doctorLines = transcript.segments
-      .filter((s) => s.role === 'doctor')
-      .map((s) => s.text);
-    const prescriptions = this.listPrescriptions(visit.visitId);
+  getRecordingStatus(visitId: string): VisitRecordingStatus {
+    const existing = this.recordingStatusByVisit.get(visitId);
+    if (existing) return existing;
+    return this.summariesByVisit.has(visitId) ? 'ready' : 'idle';
+  }
 
-    const subjective =
-      patientLines.length > 0
-        ? `Patient (${visit.patientName}) reports: ${patientLines.join(' ')}`
-        : `Chief complaint: ${visit.patientChart.chiefComplaint}.`;
+  getRecordingFailure(visitId: string): string | undefined {
+    return this.recordingFailureByVisit.get(visitId);
+  }
 
-    const objective = [
-      `Telehealth audio/video encounter (${visit.department}).`,
+  listVisitRecordings(visitId: string): VisitRecordingRecord[] {
+    return [...(this.recordingsByVisit.get(visitId) ?? [])];
+  }
+
+  getVisitSegments(visitId: string): TranscriptSegment[] {
+    return [...(this.segmentsByVisit.get(visitId) ?? [])];
+  }
+
+  private resolveVisitId(roomId?: string, recordingId?: string): string | null {
+    const cleanRoom = roomId?.trim();
+    if (cleanRoom && cleanRoom !== 'unknown') return cleanRoom;
+    if (recordingId) {
+      const mapped = this.visitIdByRecordingId.get(recordingId);
+      if (mapped) return mapped;
+    }
+    return null;
+  }
+
+  private upsertRecordingRecord(record: VisitRecordingRecord): VisitRecordingRecord {
+    this.visitIdByRecordingId.set(record.recordingId, record.visitId);
+    const list = this.recordingsByVisit.get(record.visitId) ?? [];
+    const idx = list.findIndex((r) => r.recordingId === record.recordingId);
+    if (idx >= 0) {
+      const prev = list[idx]!;
+      const merged: VisitRecordingRecord = {
+        ...prev,
+        ...record,
+        prefix: record.prefix || prev.prefix,
+        compositeKey: record.compositeKey ?? prev.compositeKey,
+        mixedAudioKey: record.mixedAudioKey ?? prev.mixedAudioKey,
+        thumbnailKey: record.thumbnailKey ?? prev.thumbnailKey,
+        manifestKey: record.manifestKey ?? prev.manifestKey,
+        eventsKey: record.eventsKey ?? prev.eventsKey,
+        transcriptKey: record.transcriptKey ?? prev.transcriptKey,
+        durationMs: record.durationMs ?? prev.durationMs,
+        completedAt: record.completedAt ?? prev.completedAt,
+      };
+      list[idx] = merged;
+      this.recordingsByVisit.set(record.visitId, list);
+      return merged;
+    }
+    list.unshift(record);
+    this.recordingsByVisit.set(record.visitId, list);
+    return record;
+  }
+
+  onRecordingStarted(visitId: string, recordingId: string, prefix = '', startedAt = Date.now()): void {
+    const visit = this.getOrCreateVisit(visitId);
+    this.recordingFailureByVisit.delete(visit.visitId);
+    this.recordingStatusByVisit.set(visit.visitId, 'recording');
+    this.upsertRecordingRecord({
+      recordingId,
+      visitId: visit.visitId,
+      status: 'recording',
+      prefix,
+      startedAt,
+    });
+  }
+
+  onRecordingComposing(input: {
+    recordingId: string;
+    roomId?: string;
+    prefix?: string;
+    startedAt?: number;
+    durationMs?: number;
+    manifestKey?: string;
+    eventsKey?: string;
+  }): void {
+    const visitId = this.resolveVisitId(input.roomId, input.recordingId);
+    if (!visitId) return;
+    const visit = this.getOrCreateVisit(visitId);
+    this.recordingStatusByVisit.set(visit.visitId, 'composing');
+    this.upsertRecordingRecord({
+      recordingId: input.recordingId,
+      visitId: visit.visitId,
+      status: 'composing',
+      prefix: input.prefix ?? '',
+      startedAt: input.startedAt ?? Date.now(),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+      ...(input.manifestKey ? { manifestKey: input.manifestKey } : {}),
+      ...(input.eventsKey ? { eventsKey: input.eventsKey } : {}),
+    });
+  }
+
+  onRecordingComplete(
+    artifact: RecordingArtifact,
+    options?: { expectingTranscription?: boolean },
+  ): VisitRecordingRecord | null {
+    const visitId = this.resolveVisitId(artifact.roomId, artifact.recordingId);
+    if (!visitId) return null;
+    const visit = this.getOrCreateVisit(visitId);
+    const expectingTranscription = options?.expectingTranscription ?? true;
+    const nextStatus: Exclude<VisitRecordingStatus, 'idle'> = expectingTranscription
+      ? 'transcribing'
+      : 'ready';
+
+    this.recordingFailureByVisit.delete(visit.visitId);
+    this.recordingStatusByVisit.set(visit.visitId, nextStatus);
+
+    return this.upsertRecordingRecord({
+      recordingId: artifact.recordingId,
+      visitId: visit.visitId,
+      status: nextStatus,
+      prefix: artifact.prefix,
+      startedAt: artifact.startedAt,
+      completedAt: artifact.completedAt ?? Date.now(),
+      ...(artifact.durationMs !== undefined ? { durationMs: artifact.durationMs } : {}),
+      ...(artifact.compositeKey ? { compositeKey: artifact.compositeKey } : {}),
+      ...(artifact.mixedAudioKey ? { mixedAudioKey: artifact.mixedAudioKey } : {}),
+      ...(artifact.thumbnailKey ? { thumbnailKey: artifact.thumbnailKey } : {}),
+      ...(artifact.manifestKey ? { manifestKey: artifact.manifestKey } : {}),
+      ...(artifact.eventsKey ? { eventsKey: artifact.eventsKey } : {}),
+    });
+  }
+
+  onRecordingFailed(
+    artifact: Pick<RecordingArtifact, 'recordingId'> & {
+      roomId?: string;
+      prefix?: string;
+      startedAt?: number;
+      completedAt?: number;
+      failReason?: string;
+    },
+  ): void {
+    const visitId = this.resolveVisitId(artifact.roomId, artifact.recordingId);
+    if (!visitId) return;
+    const visit = this.getOrCreateVisit(visitId);
+    const reason = artifact.failReason?.trim() || 'Recording or transcription failed';
+
+    this.recordingFailureByVisit.set(visit.visitId, reason);
+    this.recordingStatusByVisit.set(visit.visitId, 'failed');
+    this.upsertRecordingRecord({
+      recordingId: artifact.recordingId,
+      visitId: visit.visitId,
+      status: 'failed',
+      prefix: artifact.prefix ?? '',
+      startedAt: artifact.startedAt ?? Date.now(),
+      completedAt: artifact.completedAt ?? Date.now(),
+      failReason: reason,
+    });
+  }
+
+  // --- Clinical SOAP Note Summary (powered by `onTranscriptReady` + optional LLM) ---
+
+  private synthesizeSoapFromTranscript(
+    visit: VisitRecord,
+    transcript: TranscriptDocument,
+    prescriptions: readonly PrescriptionRecord[],
+  ): SoapNoteSummary {
+    const patientLines: string[] = [];
+    const doctorLines: string[] = [];
+    const otherLines: string[] = [];
+
+    for (const seg of transcript.segments) {
+      const text = seg.text.trim();
+      if (!text) continue;
+      if (seg.role === 'patient') {
+        patientLines.push(text);
+      } else if (seg.role === 'doctor') {
+        doctorLines.push(text);
+      } else {
+        otherLines.push(`${seg.displayName}: ${text}`);
+      }
+    }
+
+    const matchingRecording = (this.recordingsByVisit.get(visit.visitId) ?? []).find(
+      (r) => r.recordingId === transcript.recordingId,
+    );
+    const inferredDurationMs =
+      matchingRecording?.durationMs ??
+      (transcript.segments.length > 0
+        ? Math.max(...transcript.segments.map((s) => s.endMs))
+        : undefined);
+    const durationText = formatDurationHuman(inferredDurationMs);
+
+    const subjectiveParts: string[] = [];
+    if (patientLines.length > 0) {
+      subjectiveParts.push(`Patient (${visit.patientName}) reports: ${patientLines.join(' ')}`);
+    } else if (otherLines.length > 0) {
+      subjectiveParts.push(`Recorded consultation statements: ${otherLines.join(' ')}`);
+    } else {
+      subjectiveParts.push(`Chief complaint: ${visit.patientChart.chiefComplaint}.`);
+    }
+    if (patientLines.length > 0 && visit.patientChart.chiefComplaint) {
+      subjectiveParts.push(`Scheduled chief complaint: ${visit.patientChart.chiefComplaint}.`);
+    }
+
+    const objectiveParts: string[] = [
+      `Telehealth audio/video encounter (${visit.department}${durationText ? `, duration ${durationText}` : ''}, ${transcript.segments.length} transcribed segments via ${transcript.provider}).`,
+      `Patient demographics: ${visit.patientChart.age}yo ${visit.patientChart.sex} (MRN ${visit.patientChart.mrn}).`,
       `Known allergies: ${visit.patientChart.allergies.map((a) => `${a.substance} (${a.severity})`).join(', ') || 'NKDA'}.`,
-      `Recent labs reviewed: ${visit.patientChart.recentLabs.map((l) => `${l.testName} ${l.value}`).join('; ')}.`,
-    ].join(' ');
+      `Active medications: ${visit.patientChart.medications.map((m) => `${m.name} ${m.dosage} ${m.frequency}`).join('; ') || 'None documented'}.`,
+      `Recent labs reviewed: ${visit.patientChart.recentLabs.map((l) => `${l.testName} ${l.value}${l.flag && l.flag !== 'normal' ? ` [${l.flag}]` : ''}`).join('; ')}.`,
+    ];
 
     const assessment =
       doctorLines.length > 0
-        ? `Clinician observations: ${doctorLines.join(' ')}`
-        : `Clinical evaluation completed for ${visit.patientChart.chiefComplaint.toLowerCase()}.`;
+        ? `Clinician (${visit.doctorName}) assessment: ${doctorLines.join(' ')}`
+        : otherLines.length > 0
+          ? `Clinical review completed based on recorded consultation (${visit.patientChart.chiefComplaint}).`
+          : `Clinical evaluation completed for ${visit.patientChart.chiefComplaint.toLowerCase()}.`;
+
+    // Extract doctor's spoken action/plan directives
+    const spokenPlanSentences = doctorLines
+      .flatMap((line) => splitSentences(line))
+      .filter((sentence) => PLAN_SENTENCE_PATTERN.test(sentence));
 
     const planItems: string[] = [];
+    if (spokenPlanSentences.length > 0) {
+      planItems.push(`Clinician plan: ${spokenPlanSentences.join(' ')}`);
+    }
     if (prescriptions.length > 0) {
       planItems.push(
         `Issued e-prescriptions: ${prescriptions
@@ -402,26 +638,173 @@ export class VisitsService implements MeetingAuthProvider {
           .join('; ')}.`,
       );
     }
-    planItems.push(
-      'Continue home vitals monitoring and follow up in 2 weeks or sooner if symptoms worsen.',
-    );
+    if (!spokenPlanSentences.some((s) => /follow[\s-]?up|weeks?|return/i.test(s))) {
+      planItems.push(
+        'Continue home vitals monitoring and follow up in 2 weeks or sooner if symptoms worsen.',
+      );
+    }
 
-    const summary: SoapNoteSummary = {
+    return {
       visitId: visit.visitId,
       recordingId: transcript.recordingId,
       generatedAt: Date.now(),
       provider: transcript.provider,
       ...(transcript.language ? { language: transcript.language } : {}),
       segmentCount: transcript.segments.length,
-      subjective,
-      objective,
+      subjective: subjectiveParts.join(' '),
+      objective: objectiveParts.join(' '),
       assessment,
       plan: planItems.join(' '),
       transcriptFullText: transcript.fullText,
+      segments: [...transcript.segments],
+    };
+  }
+
+  private async refineSoapWithLlm(
+    visit: VisitRecord,
+    transcript: TranscriptDocument,
+    prescriptions: readonly PrescriptionRecord[],
+    fallback: SoapNoteSummary,
+  ): Promise<SoapNoteSummary | null> {
+    const apiKey = (process.env.LLM_API_KEY || process.env.OPENAI_API_KEY)?.trim();
+    if (!apiKey || !transcript.fullText.trim()) {
+      return null;
+    }
+
+    const model = process.env.LLM_MODEL?.trim() || 'gpt-4o-mini';
+    const endpoint = resolveChatCompletionsUrl(process.env.LLM_API_BASE_URL);
+
+    const chartContext = {
+      department: visit.department,
+      doctorName: visit.doctorName,
+      patient: {
+        name: visit.patientName,
+        age: visit.patientChart.age,
+        sex: visit.patientChart.sex,
+        chiefComplaint: visit.patientChart.chiefComplaint,
+        allergies: visit.patientChart.allergies,
+        medications: visit.patientChart.medications,
+        recentLabs: visit.patientChart.recentLabs,
+      },
+      issuedPrescriptions: prescriptions.map((rx) => ({
+        medication: rx.medication,
+        dosage: rx.dosage,
+        frequency: rx.frequency,
+        duration: rx.duration,
+        instructions: rx.instructions,
+      })),
     };
 
-    this.summariesByVisit.set(visit.visitId, summary);
-    return summary;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+
+    try {
+      const response = await this.llmFetchImpl(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.2,
+          response_format: { type: 'json_object' },
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You are a clinical medical scribe. Generate a concise, accurate SOAP note grounded strictly in the provided telemedicine transcript, patient chart context, and issued prescriptions. Do not invent facts. Respond ONLY with a valid JSON object containing exactly four non-empty string keys: "subjective", "objective", "assessment", and "plan".',
+            },
+            {
+              role: 'user',
+              content: `Patient Chart & Prescriptions:\n${JSON.stringify(chartContext)}\n\nVerbatim Consultation Transcript:\n${transcript.fullText}`,
+            },
+          ],
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const payload = (await response.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const rawContent = payload.choices?.[0]?.message?.content?.trim();
+      if (!rawContent) return null;
+
+      // Strip accidental markdown code fences if a non-OpenAI compatible model wraps JSON
+      const cleanJson = rawContent
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      const parsed = JSON.parse(cleanJson) as Partial<
+        Record<'subjective' | 'objective' | 'assessment' | 'plan', unknown>
+      >;
+
+      if (
+        typeof parsed.subjective !== 'string' ||
+        !parsed.subjective.trim() ||
+        typeof parsed.objective !== 'string' ||
+        !parsed.objective.trim() ||
+        typeof parsed.assessment !== 'string' ||
+        !parsed.assessment.trim() ||
+        typeof parsed.plan !== 'string' ||
+        !parsed.plan.trim()
+      ) {
+        return null;
+      }
+
+      return {
+        ...fallback,
+        generatedAt: Date.now(),
+        summarizerModel: model,
+        subjective: parsed.subjective.trim(),
+        objective: parsed.objective.trim(),
+        assessment: parsed.assessment.trim(),
+        plan: parsed.plan.trim(),
+      };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async handleTranscriptReady(transcript: TranscriptDocument): Promise<SoapNoteSummary> {
+    const visit = this.getOrCreateVisit(transcript.roomId);
+    const prescriptions = this.listPrescriptions(visit.visitId);
+
+    // Synchronously persist the rich real-transcript SOAP synthesis BEFORE any async LLM call
+    // so both sync callers and offline/fallback environments immediately have an accurate SOAP note.
+    const synthesized = this.synthesizeSoapFromTranscript(visit, transcript, prescriptions);
+    this.summariesByVisit.set(visit.visitId, synthesized);
+    this.segmentsByVisit.set(visit.visitId, [...transcript.segments]);
+    this.recordingFailureByVisit.delete(visit.visitId);
+    this.recordingStatusByVisit.set(visit.visitId, 'ready');
+
+    const existingRec = (this.recordingsByVisit.get(visit.visitId) ?? []).find(
+      (r) => r.recordingId === transcript.recordingId,
+    );
+    if (existingRec) {
+      this.upsertRecordingRecord({
+        ...existingRec,
+        status: 'ready',
+        ...(transcript.storageKey ? { transcriptKey: transcript.storageKey } : {}),
+      });
+    }
+
+    const refined = await this.refineSoapWithLlm(visit, transcript, prescriptions, synthesized);
+    if (refined) {
+      this.summariesByVisit.set(visit.visitId, refined);
+      return refined;
+    }
+
+    return synthesized;
   }
 
   getVisitSummary(visitId: string): SoapNoteSummary | null {

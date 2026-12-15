@@ -1,6 +1,7 @@
 import { type ReactNode } from 'react';
 import type { ParticipantSnapshot } from '@scriptechn/meet-protocol';
 import {
+  useLocalMedia,
   useMeeting,
   useParticipants,
   type MeetingPlugin,
@@ -11,6 +12,7 @@ import {
   type ToolbarPlacement,
 } from '@scriptechn/meet-react-core';
 import type { LocalizedByLabel } from '../components/MobilePanelSheet.js';
+import { MobileVoiceBars } from '../components/MobileVoiceBars.js';
 import { MeetIcon } from '../icons.js';
 import { ScrollView, Text, View } from '../rn-primitives.js';
 import { DEFAULT_MOBILE_MEET_LABELS, createThemedStyles, useMobileMeetTheme } from '../theme.js';
@@ -89,6 +91,8 @@ export function createMobileParticipantsPlugin(
     name,
     detail,
     speaking = false,
+    showVoiceBars = false,
+    isAudioMuted = false,
     testID,
     children,
   }: {
@@ -96,6 +100,8 @@ export function createMobileParticipantsPlugin(
     readonly name: string;
     readonly detail: string;
     readonly speaking?: boolean;
+    readonly showVoiceBars?: boolean;
+    readonly isAudioMuted?: boolean;
     readonly testID: string;
     readonly children?: ReactNode;
   }): ReactNode {
@@ -106,9 +112,20 @@ export function createMobileParticipantsPlugin(
           <Avatar name={peer.displayName} size={40} />
         </View>
         <View style={styles.personInfo}>
-          <Text style={styles.personName} numberOfLines={1}>
-            {name}
-          </Text>
+          <View style={styles.personNameRow}>
+            <Text style={styles.personName} numberOfLines={1}>
+              {name}
+            </Text>
+            {showVoiceBars && (
+              <MobileVoiceBars
+                peerId={peer.peerId}
+                muted={isAudioMuted}
+                tone="surface"
+                size={13}
+                testID={`mobile-participant-voice-bars-${peer.peerId}`}
+              />
+            )}
+          </View>
           <Text
             style={[styles.personDetail, speaking && styles.personDetailSpeaking]}
             numberOfLines={1}
@@ -126,7 +143,9 @@ export function createMobileParticipantsPlugin(
     const { labels } = useMobileMeetTheme();
     const { pending, error, run } = useAsyncAction();
 
-    const { me, participants, lobbyPeers, activeSpeakerPeerId } = useParticipants();
+    const { me, participants, lobbyPeers, activeSpeakerPeerId, remoteStreamsByPeer } =
+      useParticipants();
+    const { micMuted } = useLocalMedia();
     const { locked } = useMeeting();
     const permissions = me?.permissions ?? [];
     const canManageLobby = permissions.includes('room:lobby');
@@ -198,6 +217,10 @@ export function createMobileParticipantsPlugin(
             {participants.map((peer) => {
               const isMe = peer.peerId === me?.peerId;
               const speaking = activeSpeakerPeerId === peer.peerId;
+              const streams = isMe ? undefined : remoteStreamsByPeer[peer.peerId];
+              const isAudioMuted = isMe
+                ? micMuted
+                : !streams?.audio || streams.audio.producerPaused || streams.audio.paused;
               return (
                 <PersonRow
                   key={peer.peerId}
@@ -205,6 +228,8 @@ export function createMobileParticipantsPlugin(
                   name={isMe ? `${peer.displayName} (${labels.you})` : peer.displayName}
                   detail={speaking ? `${roleOf(peer)} · ${labels.speaking}` : roleOf(peer)}
                   speaking={speaking}
+                  showVoiceBars
+                  isAudioMuted={isAudioMuted}
                   testID={`mobile-participant-${peer.peerId}`}
                 >
                   {canModerate && !isMe && (
@@ -353,7 +378,8 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
   avatarRing: { padding: 2, borderRadius: 24, borderWidth: 2, borderColor: 'transparent' },
   avatarRingSpeaking: { borderColor: colors.activeSpeaker },
   personInfo: { flex: 1 },
-  personName: { ...typography.headline, color: colors.text },
+  personNameRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  personName: { ...typography.headline, color: colors.text, flexShrink: 1 },
   personDetail: { ...typography.footnote, color: colors.textMuted },
   personDetailSpeaking: { color: colors.accentText },
   actions: { flexDirection: 'row', alignItems: 'center', gap: 8 },

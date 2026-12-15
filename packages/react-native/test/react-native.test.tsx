@@ -69,7 +69,14 @@ import {
   type PluginComponentProps,
 } from '../src/index.js';
 import { formatDuration } from '../src/call-clock.js';
-import { computeGridFrames, pickVisiblePeers } from '../src/components/stage-layout.js';
+import { computeVoiceBarHeights } from '../src/components/MobileVoiceBars.js';
+import {
+  computeGridFrames,
+  computePortraitStripFrames,
+  pickSpeakerHero,
+  pickVisiblePeers,
+  resolveEffectiveLayoutMode,
+} from '../src/components/stage-layout.js';
 
 // ============================================================================
 // Lightweight Stateful React 19 Headless Test Renderer (Zero react-dom / RN)
@@ -99,6 +106,7 @@ interface ComponentRecord {
   dirty?: boolean;
   lastProps?: Record<string, unknown>;
   lastOutput?: ReactNode;
+  lastRendered?: RenderedValue | RenderedValue[];
   contextReads?: Array<{ ctx: Context<unknown>; value: unknown }>;
 }
 
@@ -300,6 +308,18 @@ function createTestRenderer(initialElement: ReactElement) {
       let hookIndex = 0;
       const activeRecord = record;
 
+      const hasPendingDescendant = (prefix: string): boolean => {
+        const childPrefix = `${prefix}/`;
+        for (const [recPath, rec] of records) {
+          if (!recPath.startsWith(childPrefix)) continue;
+          if (rec.dirty) return true;
+          if (rec.contextReads?.some((read) => !Object.is(readContext(read.ctx), read.value))) {
+            return true;
+          }
+        }
+        return false;
+      };
+
       if (
         isMemo &&
         !activeRecord.dirty &&
@@ -307,7 +327,16 @@ function createTestRenderer(initialElement: ReactElement) {
         shallowEqualProps(activeRecord.lastProps, el.props) &&
         activeRecord.contextReads?.every((read) => Object.is(readContext(read.ctx), read.value))
       ) {
-        return renderNode(activeRecord.lastOutput, `${path}/fn`, nextMounted, effectsToRun);
+        if (activeRecord.lastRendered !== undefined && !hasPendingDescendant(path)) {
+          const childPrefix = `${path}/`;
+          for (const recPath of records.keys()) {
+            if (recPath.startsWith(childPrefix)) nextMounted.add(recPath);
+          }
+          return activeRecord.lastRendered;
+        }
+        const rendered = renderNode(activeRecord.lastOutput, `${path}/fn`, nextMounted, effectsToRun);
+        activeRecord.lastRendered = rendered;
+        return rendered;
       }
       activeRecord.dirty = false;
       activeRecord.contextReads = [];
@@ -440,7 +469,9 @@ function createTestRenderer(initialElement: ReactElement) {
       }
       activeRecord.lastProps = el.props;
       activeRecord.lastOutput = output;
-      return renderNode(output, `${path}/fn`, nextMounted, effectsToRun);
+      const rendered = renderNode(output, `${path}/fn`, nextMounted, effectsToRun);
+      activeRecord.lastRendered = rendered;
+      return rendered;
     }
 
     // Host element (e.g. 'RNView', 'RNText', 'RNPressable', custom string tags)
@@ -2296,6 +2327,282 @@ describe('Meeting stage & chrome', () => {
     press(renderer, 'mobile-chat-attachment-f1');
     await tick();
     expect(opened).toEqual(['https://files.example.com/a.pdf']);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('toggles Gallery vs Speaker layout in 1:1 and multi-party calls and locks hero when pinned', async () => {
+    // Pure layout helpers sanity
+    expect(resolveEffectiveLayoutMode('auto', 1, false)).toBe('speaker');
+    expect(resolveEffectiveLayoutMode('auto', 2, false)).toBe('gallery');
+    expect(resolveEffectiveLayoutMode('gallery', 1, false)).toBe('gallery');
+    expect(resolveEffectiveLayoutMode('speaker', 3, false)).toBe('speaker');
+    expect(computePortraitStripFrames(2)).toEqual([
+      { start: '3%', width: '47%' },
+      { start: '50%', width: '47%' },
+    ]);
+
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    const nurse = makePatient('peer-nurse');
+    const guardian = makePatient('peer-guardian');
+    expect(
+      pickSpeakerHero([patient, nurse], doctor, nurse.peerId, patient.peerId)?.peerId,
+    ).toBe(nurse.peerId);
+    expect(pickSpeakerHero([patient, nurse], doctor, null, nurse.peerId)?.peerId).toBe(
+      nurse.peerId,
+    );
+    expect(pickSpeakerHero([patient, nurse], doctor, null, null)?.peerId).toBe(patient.peerId);
+
+    // 1. Solo call hides layout toggle; 1:1 call shows it and toggles 50/50 Gallery vs Speaker
+    const { client } = createCallClient(doctor);
+    const renderer = createTestRenderer(<MobileMeetingScreen client={client} />);
+    const has = (testID: string) => findByTestId(renderer.getTree(), testID) !== null;
+    expect(has('mobile-header-layout-toggle')).toBe(false);
+
+    client.store.setState({
+      participants: { [doctor.peerId]: doctor, [patient.peerId]: patient },
+    });
+    expect(has('mobile-header-layout-toggle')).toBe(true);
+    expect(
+      findByTestId(renderer.getTree(), 'mobile-header-layout-toggle')!.props.accessibilityLabel,
+    ).toBe(DEFAULT_MOBILE_MEET_LABELS.switchToGallery);
+    expect(has(`stage-full-${patient.peerId}`)).toBe(true);
+    expect(has(`stage-self-view-${doctor.peerId}`)).toBe(true);
+
+    // Toggle to Gallery in 1:1 -> 50/50 top/bottom in portrait
+    press(renderer, 'mobile-header-layout-toggle');
+    expect(has(`stage-cell-${patient.peerId}`)).toBe(true);
+    expect(has(`stage-cell-${doctor.peerId}`)).toBe(true);
+    expect(
+      flattenStyle(findByTestId(renderer.getTree(), `stage-cell-${patient.peerId}`)!.props.style),
+    ).toMatchObject({ top: '0%', height: '50%', width: '100%' });
+    expect(
+      flattenStyle(findByTestId(renderer.getTree(), `stage-cell-${doctor.peerId}`)!.props.style),
+    ).toMatchObject({ top: '50%', height: '50%', width: '100%' });
+
+    // Landscape orientation splits 1:1 Gallery 50/50 left/right
+    const stageLayout = findByTestId(renderer.getTree(), 'mobile-stage')!.props.onLayout as (
+      ev: { nativeEvent: { layout: { x: number; y: number; width: number; height: number } } },
+    ) => void;
+    stageLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 844, height: 390 } } });
+    expect(
+      flattenStyle(findByTestId(renderer.getTree(), `stage-cell-${patient.peerId}`)!.props.style),
+    ).toMatchObject({ start: '0%', width: '50%', height: '100%' });
+    expect(
+      flattenStyle(findByTestId(renderer.getTree(), `stage-cell-${doctor.peerId}`)!.props.style),
+    ).toMatchObject({ start: '50%', width: '50%', height: '100%' });
+
+    // Return to portrait & toggle back to Speaker -> tap-to-swap still works in 1:1 Speaker mode
+    stageLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 844 } } });
+    press(renderer, 'mobile-header-layout-toggle');
+    expect(has(`stage-full-${patient.peerId}`)).toBe(true);
+    expect(has(`stage-self-view-${doctor.peerId}`)).toBe(true);
+    press(renderer, `tile-press-${doctor.peerId}`);
+    expect(has(`stage-full-${doctor.peerId}`)).toBe(true);
+    expect(has(`stage-self-view-${patient.peerId}`)).toBe(true);
+
+    // 2. Multi-party call: Gallery grid <-> Speaker hero + strip, and Pin locks hero tile
+    client.store.setState({
+      participants: {
+        [doctor.peerId]: doctor,
+        [patient.peerId]: patient,
+        [nurse.peerId]: nurse,
+        [guardian.peerId]: guardian,
+      },
+      activeSpeakerPeerId: nurse.peerId,
+    });
+    // Currently in explicit 'speaker' mode -> active speaker (nurse) is hero, others in strip
+    expect(has(`stage-full-${nurse.peerId}`)).toBe(true);
+    expect(has(`stage-strip-${doctor.peerId}`)).toBe(true);
+    expect(has(`stage-strip-${patient.peerId}`)).toBe(true);
+    expect(has(`stage-strip-${guardian.peerId}`)).toBe(true);
+
+    // Active speaker change moves hero automatically when unpinned
+    client.store.setState({ activeSpeakerPeerId: guardian.peerId });
+    expect(has(`stage-full-${guardian.peerId}`)).toBe(true);
+    expect(has(`stage-strip-${nurse.peerId}`)).toBe(true);
+
+    // Toggle to Gallery -> all 4 peers share equal grid cells
+    press(renderer, 'mobile-header-layout-toggle');
+    for (const peer of [doctor, patient, nurse, guardian]) {
+      expect(has(`stage-cell-${peer.peerId}`)).toBe(true);
+    }
+
+    // Tap Patient tile in Gallery to pin them into Speaker focus mode
+    press(renderer, `tile-press-${patient.peerId}`);
+    expect(has(`stage-full-${patient.peerId}`)).toBe(true);
+    const pinBadge = findByTestId(renderer.getTree(), `tile-pin-${patient.peerId}`)!;
+    expect(pinBadge.props.accessibilityState).toEqual({ selected: true });
+    expect(collectText(pinBadge)).toContain(DEFAULT_MOBILE_MEET_LABELS.pinned);
+
+    // Active speaker changes MUST NOT override the pinned hero
+    client.store.setState({ activeSpeakerPeerId: nurse.peerId });
+    expect(has(`stage-full-${patient.peerId}`)).toBe(true);
+    expect(has(`stage-strip-${nurse.peerId}`)).toBe(true);
+
+    // Unpinning releases the hero back to the active speaker
+    press(renderer, `tile-pin-${patient.peerId}`);
+    expect(has(`stage-full-${nurse.peerId}`)).toBe(true);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('audio level ticks cause 0 re-renders of RTCVideoView while updating MobileVoiceBars on tiles and participant rows', async () => {
+    expect(computeVoiceBarHeights(0, false, 14)).toEqual([3, 3, 3]);
+    expect(computeVoiceBarHeights(0.9, true, 14)).toEqual([3, 3, 3]);
+    const activeHeights = computeVoiceBarHeights(0.8, false, 14);
+    expect(activeHeights[1]).toBeGreaterThan(activeHeights[0]);
+    expect(activeHeights[1]).toBeGreaterThan(3);
+
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    const { client } = createCallClient(doctor, [patient]);
+    const videoTrack = createFakeTrack('video', 'remote-cam-voice-test');
+    const audioTrack = createFakeTrack('audio', 'remote-mic-voice-test');
+    client.store.setState({
+      remoteStreamsByPeer: {
+        [patient.peerId]: {
+          video: {
+            consumerId: 'cons-v-1',
+            producerId: 'prod-v-1',
+            peerId: patient.peerId,
+            kind: 'video',
+            source: 'webcam',
+            track: videoTrack,
+            stream: createFakeStream([videoTrack], 'stream-v-1'),
+            paused: false,
+            producerPaused: false,
+          },
+          audio: {
+            consumerId: 'cons-a-1',
+            producerId: 'prod-a-1',
+            peerId: patient.peerId,
+            kind: 'audio',
+            source: 'mic',
+            track: audioTrack,
+            stream: createFakeStream([audioTrack], 'stream-a-1'),
+            paused: false,
+            producerPaused: false,
+          },
+        },
+      },
+    } as unknown as Parameters<typeof client.store.setState>[0]);
+
+    let rtcVideoRenders = 0;
+    const MockRTCVideoView = (props: NitroRTCVideoViewProps) => {
+      rtcVideoRenders += 1;
+      return <View testID={`mock-rtc-video-${props.trackId}`} />;
+    };
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        videoViewComponent={MockRTCVideoView}
+        plugins={[createMobileParticipantsPlugin({ placement: 'primary' })]}
+      />,
+    );
+
+    expect(findByTestId(renderer.getTree(), 'mock-rtc-video-remote-cam-voice-test')).not.toBeNull();
+    expect(rtcVideoRenders).toBe(1);
+
+    const barHeight = (testID: string) =>
+      flattenStyle(findByTestId(renderer.getTree(), testID)!.props.style).height as number;
+    const barColor = (testID: string) =>
+      flattenStyle(findByTestId(renderer.getTree(), testID)!.props.style).backgroundColor as string;
+
+    // Idle baseline on tile voice bars
+    expect(barHeight(`mobile-voice-bars-${patient.peerId}-bar-1`)).toBe(3);
+
+    // Fire rapid audio level ticks -> 0 re-renders on <RTCVideoView />, live updates on <MobileVoiceBars />!
+    const ticks = [0.15, 0.35, 0.55, 0.75, 0.95, 0.6, 0.25, 0.9];
+    for (const level of ticks) {
+      client.store.setState({
+        audioLevels: { [patient.peerId]: level, [doctor.peerId]: 0.7 },
+      } as unknown as Parameters<typeof client.store.setState>[0]);
+    }
+
+    expect(rtcVideoRenders).toBe(1);
+    expect(barHeight(`mobile-voice-bars-${patient.peerId}-bar-1`)).toBeGreaterThan(8);
+    expect(barColor(`mobile-voice-bars-${patient.peerId}-bar-1`)).toBe(
+      mobileMeetDarkTheme.tokens.colors.activeSpeaker,
+    );
+    expect(
+      findByTestId(renderer.getTree(), `mobile-voice-bars-${patient.peerId}`)!.props
+        .accessibilityValue,
+    ).toEqual({ min: 0, max: 100, now: 90 });
+
+    // Open Participants sheet -> voice bars render and update on participant rows too, still 0 RTCVideoView re-renders!
+    press(renderer, 'mobile-toolbar-plugin-participants-toggle');
+    expect(
+      findByTestId(renderer.getTree(), `mobile-participant-voice-bars-${patient.peerId}`),
+    ).not.toBeNull();
+    expect(
+      findByTestId(renderer.getTree(), `mobile-participant-voice-bars-${doctor.peerId}`),
+    ).not.toBeNull();
+    expect(barHeight(`mobile-participant-voice-bars-${patient.peerId}-bar-1`)).toBeGreaterThan(8);
+
+    // Muting local mic clamps local participant voice bars to baseline even with non-zero audioLevel
+    client.store.setState({ micMuted: true });
+    expect(barHeight(`mobile-participant-voice-bars-${doctor.peerId}-bar-1`)).toBe(3);
+
+    client.store.setState({
+      audioLevels: { [patient.peerId]: 0.05 },
+    } as unknown as Parameters<typeof client.store.setState>[0]);
+    expect(barHeight(`mobile-participant-voice-bars-${patient.peerId}-bar-1`)).toBeLessThan(8);
+    expect(rtcVideoRenders).toBe(1);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('renders active speaker indicator in both 1:1 immersive and Gallery grid views', async () => {
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    const { client } = createCallClient(doctor, [patient]);
+    const renderer = createTestRenderer(<MobileMeetingScreen client={client} />);
+    const accent = mobileMeetDarkTheme.tokens.colors.activeSpeaker;
+
+    // 1:1 immersive view: no speaking indicators initially
+    expect(findByTestId(renderer.getTree(), `tile-speaking-${patient.peerId}`)).toBeNull();
+    expect(findByTestId(renderer.getTree(), `tile-speaking-${doctor.peerId}`)).toBeNull();
+
+    // Remote speaks in 1:1 immersive view -> glowing border + highlighted name pill border
+    client.store.setState({ activeSpeakerPeerId: patient.peerId });
+    const immersiveRing = findByTestId(renderer.getTree(), `tile-speaking-${patient.peerId}`);
+    expect(immersiveRing).not.toBeNull();
+    expect(flattenStyle(immersiveRing!.props.style)).toMatchObject({ borderColor: accent });
+    expect(
+      flattenStyle(findByTestId(renderer.getTree(), `tile-name-pill-${patient.peerId}`)!.props.style),
+    ).toMatchObject({ borderColor: accent });
+
+    // Local speaks in 1:1 floating PiP -> floating PiP ring highlights
+    client.store.setState({ activeSpeakerPeerId: doctor.peerId });
+    expect(findByTestId(renderer.getTree(), `tile-speaking-${patient.peerId}`)).toBeNull();
+    expect(
+      flattenStyle(findByTestId(renderer.getTree(), `tile-speaking-${doctor.peerId}`)!.props.style),
+    ).toMatchObject({ borderColor: accent });
+
+    // Switch to Gallery grid view -> speaking indicator highlights both ring and name pill on grid tile
+    press(renderer, 'mobile-header-layout-toggle');
+    expect(findByTestId(renderer.getTree(), `stage-cell-${doctor.peerId}`)).not.toBeNull();
+    expect(
+      flattenStyle(findByTestId(renderer.getTree(), `tile-speaking-${doctor.peerId}`)!.props.style),
+    ).toMatchObject({ borderColor: accent });
+    expect(
+      flattenStyle(findByTestId(renderer.getTree(), `tile-name-pill-${doctor.peerId}`)!.props.style),
+    ).toMatchObject({ borderColor: accent });
+
+    client.store.setState({ activeSpeakerPeerId: patient.peerId });
+    expect(findByTestId(renderer.getTree(), `tile-speaking-${doctor.peerId}`)).toBeNull();
+    expect(
+      flattenStyle(findByTestId(renderer.getTree(), `tile-speaking-${patient.peerId}`)!.props.style),
+    ).toMatchObject({ borderColor: accent });
+    expect(
+      flattenStyle(findByTestId(renderer.getTree(), `tile-name-pill-${patient.peerId}`)!.props.style),
+    ).toMatchObject({ borderColor: accent });
 
     renderer.unmount();
     await client.destroy();

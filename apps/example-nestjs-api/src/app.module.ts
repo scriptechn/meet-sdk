@@ -1,9 +1,15 @@
 import crypto from 'node:crypto';
 import { Inject, Module, type OnModuleDestroy } from '@nestjs/common';
-import type { IceServer } from '@scriptechn/meet-protocol';
+import type {
+  IceServer,
+  RecorderEgressDriver,
+  SttProvider,
+  TranscriptionPipelineDriver,
+} from '@scriptechn/meet-protocol';
 import { MeetingModule, type MeetingModuleOptions } from '@scriptechn/meet-nestjs';
 import { createRecorderEgressDriver } from '@scriptechn/meet-egress-recorder';
 import {
+  createDeepgramSttProvider,
   createMockSttProvider,
   createOpenAIWhisperSttProvider,
   createTranscriptionPipeline,
@@ -18,6 +24,38 @@ import { VisitsService } from './visits.service.js';
 
 const TELEMED_MEDIA_PLANE = Symbol.for('TELEMED_MEDIA_PLANE');
 const TELEMED_EGRESS_CLEANUP = Symbol.for('TELEMED_EGRESS_CLEANUP');
+
+/**
+ * Resolves the configured Speech-to-Text provider in priority order:
+ * 1. `DEEPGRAM_API_KEY` -> Deepgram (`nova-3-medical` by default)
+ * 2. `OPENAI_API_KEY` or `WHISPER_BASE_URL` -> OpenAI Cloud Whisper or Self-Hosted Whisper (`faster-whisper-server` / `speaches`)
+ * 3. Fallback -> built-in `MockSttProvider` for zero-key local development
+ */
+export function createConfiguredSttProvider(
+  env: Record<string, string | undefined> = process.env,
+): SttProvider {
+  const deepgramKey = env.DEEPGRAM_API_KEY?.trim();
+  if (deepgramKey) {
+    return createDeepgramSttProvider({
+      apiKey: deepgramKey,
+      ...(env.DEEPGRAM_MODEL?.trim() ? { model: env.DEEPGRAM_MODEL.trim() } : {}),
+    });
+  }
+
+  const openAiKey = env.OPENAI_API_KEY?.trim();
+  const whisperBaseUrl = env.WHISPER_BASE_URL?.trim();
+  if (openAiKey || whisperBaseUrl) {
+    return createOpenAIWhisperSttProvider({
+      apiKey: openAiKey || 'local',
+      baseUrl: whisperBaseUrl || 'https://api.openai.com/v1',
+      model:
+        env.WHISPER_MODEL?.trim() ||
+        (whisperBaseUrl ? 'Systran/faster-whisper-tiny' : 'whisper-1'),
+    });
+  }
+
+  return createMockSttProvider();
+}
 
 function parseIceServersFromEnv(): IceServer[] {
   const raw = process.env.ICE_SERVERS_JSON?.trim();
@@ -122,7 +160,7 @@ class MediaPlaneModule implements OnModuleDestroy {
         mediaPlane: ResolvedMediaPlane,
         egressCleanup: { hooks: Array<() => Promise<void>> },
       ): Promise<MeetingModuleOptions> => {
-        const recorder =
+        const rawRecorder =
           process.env.RECORDER_CLIENT_ID && process.env.RECORDER_SECRET
             ? createRecorderEgressDriver({
                 clientId: process.env.RECORDER_CLIENT_ID,
@@ -132,19 +170,81 @@ class MediaPlaneModule implements OnModuleDestroy {
               })
             : undefined;
 
-        const sttProvider = process.env.OPENAI_API_KEY
-          ? createOpenAIWhisperSttProvider({ apiKey: process.env.OPENAI_API_KEY })
-          : createMockSttProvider();
+        let recorder: RecorderEgressDriver | undefined;
+        if (rawRecorder) {
+          const unsubRecorderArtifacts = rawRecorder.onArtifactEvent((artifact) => {
+            if (artifact.status === 'starting' || artifact.status === 'recording') {
+              visitsService.onRecordingStarted(
+                artifact.roomId,
+                artifact.recordingId,
+                artifact.prefix,
+                artifact.startedAt,
+              );
+            } else if (
+              artifact.status === 'stopping' ||
+              artifact.status === 'captured' ||
+              artifact.status === 'composing'
+            ) {
+              visitsService.onRecordingComposing(artifact);
+            } else if (artifact.status === 'ready') {
+              visitsService.onRecordingComplete(artifact, { expectingTranscription: true });
+            } else if (artifact.status === 'failed') {
+              visitsService.onRecordingFailed(artifact);
+            }
+          });
 
-        const transcription = createTranscriptionPipeline({
+          recorder = {
+            ...rawRecorder,
+            async startRecording(params, mediaDriver) {
+              const res = await rawRecorder.startRecording(params, mediaDriver);
+              visitsService.onRecordingStarted(
+                params.roomId,
+                params.recordingId,
+                params.prefix ?? '',
+              );
+              return res;
+            },
+            async stopRecording(recordingId, reason) {
+              visitsService.onRecordingComposing({ recordingId });
+              await rawRecorder.stopRecording(recordingId, reason);
+            },
+          };
+
+          egressCleanup.hooks.push(async () => {
+            unsubRecorderArtifacts();
+            await rawRecorder.close();
+          });
+        }
+
+        const sttProvider = createConfiguredSttProvider();
+        const rawTranscription = createTranscriptionPipeline({
           sttProvider,
-          defaultLanguageHint: 'en',
+          defaultLanguageHint: process.env.STT_LANGUAGE_HINT?.trim() || 'en',
         });
 
-        if (recorder) {
-          egressCleanup.hooks.push(() => recorder.close());
-        }
-        egressCleanup.hooks.push(() => transcription.close());
+        const transcription: TranscriptionPipelineDriver = {
+          ...rawTranscription,
+          async transcribeRecording(params) {
+            visitsService.onRecordingComplete(params.artifact, {
+              expectingTranscription: true,
+            });
+            try {
+              return await rawTranscription.transcribeRecording(params);
+            } catch (err) {
+              visitsService.onRecordingFailed({
+                recordingId: params.artifact.recordingId,
+                roomId: params.artifact.roomId,
+                prefix: params.artifact.prefix,
+                startedAt: params.artifact.startedAt,
+                failReason:
+                  err instanceof Error ? `transcription_failed: ${err.message}` : 'transcription_failed',
+              });
+              throw err;
+            }
+          },
+        };
+
+        egressCleanup.hooks.push(() => rawTranscription.close());
 
         const iceServers = parseIceServersFromEnv();
 
@@ -179,8 +279,11 @@ class MediaPlaneModule implements OnModuleDestroy {
               visitsService.loadVisitMessages(roomId, opts),
           },
           events: {
-            onTranscriptReady: (transcript) => {
-              visitsService.handleTranscriptReady(transcript);
+            onRecordingReady: (artifact) => {
+              visitsService.onRecordingComplete(artifact, { expectingTranscription: true });
+            },
+            onTranscriptReady: async (transcript) => {
+              await visitsService.handleTranscriptReady(transcript);
             },
             onAuditEvent: (event) => {
               visitsService.recordAuditEvent(event);

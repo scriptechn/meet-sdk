@@ -4,8 +4,10 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import {
   MeetProtocolError,
+  type ActiveSpeakerEvent,
   type ChatMessage,
   type ClientAction,
+  type MediaAudioLevelsEvent,
   type ParticipantSnapshot,
   type ProducerSummary,
   type RecordingArtifact,
@@ -143,6 +145,7 @@ export class MeetingServer {
   private readonly attachedServers = new Set<AttachedHttpEntry>();
   private readonly driverUnsubscribers: Array<() => void> = [];
   private readonly notifiedTranscripts = new Set<string>();
+  private readonly lastActiveSpeakerByRoom = new Map<string, string | null>();
 
   private closing = false;
 
@@ -176,6 +179,13 @@ export class MeetingServer {
     if (options.media.onNodeLost) {
       const unsub = options.media.onNodeLost((nodeId) => {
         void this.handleMediaNodeLost(nodeId);
+      });
+      this.driverUnsubscribers.push(unsub);
+    }
+
+    if (options.media.onAudioLevels) {
+      const unsub = options.media.onAudioLevels((event) => {
+        this.handleAudioLevels(event);
       });
       this.driverUnsubscribers.push(unsub);
     }
@@ -351,6 +361,7 @@ export class MeetingServer {
     this.roomLocalConnections.clear();
     this.connections.clear();
     this.ipConnectionCounts.clear();
+    this.lastActiveSpeakerByRoom.clear();
 
     await Promise.all(
       unsubs.map(async (unsub) => {
@@ -661,6 +672,9 @@ export class MeetingServer {
     set.delete(connectionId);
     if (set.size === 0) {
       this.roomLocalConnections.delete(roomId);
+      if (!this.options.recorder) {
+        this.lastActiveSpeakerByRoom.delete(roomId);
+      }
       const unsub = this.roomUnsubscribers.get(roomId);
       if (unsub) {
         this.roomUnsubscribers.delete(roomId);
@@ -976,6 +990,70 @@ export class MeetingServer {
     });
     for (const conn of recipients) {
       this.sendRaw(conn.ws, serialized);
+    }
+  }
+
+  private handleAudioLevels(ev: MediaAudioLevelsEvent): void {
+    if (this.closing) return;
+
+    // 1. Fast pre-serialized broadcast directly to local joined connections in this room
+    const connIds = this.roomLocalConnections.get(ev.roomId);
+    if (connIds && connIds.size > 0) {
+      const payload: ActiveSpeakerEvent = {
+        peerId: ev.activeSpeakerPeerId,
+        ...(ev.volume !== undefined ? { volume: ev.volume } : {}),
+        levels: ev.levels,
+      };
+      let serialized: string | null = null;
+      for (const id of connIds) {
+        const conn = this.connections.get(id);
+        if (!conn || conn.state !== 'joined' || conn.ws.readyState !== WebSocket.OPEN) {
+          continue;
+        }
+        if (serialized === null) {
+          serialized = JSON.stringify({
+            type: 'evt',
+            event: 'media.activeSpeaker',
+            data: payload,
+          });
+        }
+        this.sendRaw(conn.ws, serialized);
+      }
+    }
+
+    // 2. Forward active-speaker transitions to the active recorder (non-blocking)
+    if (this.options.recorder && typeof this.options.recorder.emitEvent === 'function') {
+      const prev = this.lastActiveSpeakerByRoom.get(ev.roomId) ?? null;
+      const next = ev.activeSpeakerPeerId;
+      if (prev !== next) {
+        this.lastActiveSpeakerByRoom.set(ev.roomId, next);
+        void this.forwardSpeakerChangeToRecorder(ev.roomId, next);
+      }
+    }
+  }
+
+  private async forwardSpeakerChangeToRecorder(
+    roomId: string,
+    peerId: string | null,
+  ): Promise<void> {
+    if (this.closing || !this.options.recorder) return;
+    try {
+      const recording = await this.stateStore.getRecording(roomId);
+      if (!recording || recording.status !== 'recording') {
+        if (!this.roomLocalConnections.has(roomId)) {
+          this.lastActiveSpeakerByRoom.delete(roomId);
+        }
+        return;
+      }
+      if (recording.ownerPodId && recording.ownerPodId !== this.podId) {
+        return;
+      }
+      await this.options.recorder.emitEvent(recording.recordingId, {
+        type: 'speaker.changed',
+        peerId,
+      });
+    } catch {
+      // Non-blocking best-effort forwarding
     }
   }
 
@@ -1955,6 +2033,7 @@ export class MeetingServer {
             // Best-effort cleanup
           }
           await this.stateStore.deleteRoom(roomId);
+          this.lastActiveSpeakerByRoom.delete(roomId);
           if (this.options.events?.onRoomEnded) {
             void Promise.resolve(
               this.options.events.onRoomEnded({ roomId, reason: 'empty' }),
@@ -3054,6 +3133,8 @@ export class MeetingServer {
       record.recorderId = recorderId;
       record.updatedAt = Date.now();
       await this.stateStore.setRecording(record);
+      // Clear cached active speaker so the recorder receives the current speaker on the next tick
+      this.lastActiveSpeakerByRoom.delete(record.roomId);
 
       await this.stateStore.publishRoomEvent(record.roomId, {
         roomId: record.roomId,
@@ -3642,6 +3723,7 @@ export class MeetingServer {
 
     // Purge ephemeral participants, media, chat, and verified files, then write a 5-min closed tombstone (H10)
     await this.stateStore.deleteRoom(roomId);
+    this.lastActiveSpeakerByRoom.delete(roomId);
     await this.stateStore.setRoom(room, 300);
 
     if (this.options.events?.onRoomEnded) {

@@ -10,6 +10,7 @@ import { MediaWorkerEngine } from './engine.js';
 import {
   DEFAULT_HEARTBEAT_INTERVAL_MS,
   DEFAULT_HEARTBEAT_TTL_SECONDS,
+  mediaAudioLevelsChannel,
   mediaNodeKey,
   mediaRpcChannel,
   mediaRpcReplyChannel,
@@ -180,10 +181,28 @@ export async function startMediaWorker(config: MediaWorkerNodeConfig): Promise<M
   await engine.init();
 
   const rpcChannel = mediaRpcChannel(engine.nodeId);
+  const audioLevelsChannel = mediaAudioLevelsChannel(config.keyPrefix);
   const nodeKey = mediaNodeKey(engine.nodeId);
   let closed = false;
   let consecutiveHeartbeatFailures = 0;
   const maxMissedHeartbeats = Math.max(2, Math.ceil((heartbeatTtlSeconds * 1000) / heartbeatIntervalMs));
+
+  const unsubAudioLevels = engine.onAudioLevels((event) => {
+    if (closed) return;
+    const payload = JSON.stringify({
+      roomId: event.roomId,
+      activeSpeakerPeerId: event.activeSpeakerPeerId,
+      ...(event.volume !== undefined ? { volume: event.volume } : {}),
+      levels: event.levels,
+    });
+    void cmdRedis.publish(audioLevelsChannel, payload).catch((err) => {
+      logger?.warn('Failed to publish audio levels event', {
+        nodeId: engine.nodeId,
+        roomId: event.roomId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  });
 
   const publishHeartbeat = async (): Promise<void> => {
     if (closed) return;
@@ -314,6 +333,7 @@ export async function startMediaWorker(config: MediaWorkerNodeConfig): Promise<M
       if (closed) return;
       closed = true;
       clearInterval(heartbeatTimer);
+      unsubAudioLevels();
 
       removeRedisMessageListener(subRedis, onMessage);
       try {

@@ -440,6 +440,13 @@ export const defaultMeetLabels = {
   swapViews: 'Swap views',
   hideSelfView: 'Hide self view',
   showSelfView: 'Show self view',
+  layoutView: 'Layout view',
+  layoutAuto: 'Auto',
+  layoutGallery: 'Gallery',
+  layoutSpeaker: 'Speaker',
+  pinTile: 'Pin',
+  unpinTile: 'Unpin',
+  pinned: 'Pinned',
 
   // Controls
   controls: 'Meeting controls',
@@ -467,6 +474,10 @@ export const defaultMeetLabels = {
   cameraNumber: 'Camera {index}',
   speakerNumber: 'Speaker {index}',
   deviceSwitchFailed: 'Could not switch to that device',
+  noiseSuppression: 'Noise suppression',
+  noiseSuppressionHint: 'Reduces background noise with on-device AI',
+  noiseSuppressionOn: 'Noise suppression on',
+  noiseSuppressionOff: 'Noise suppression off',
 
   // Side panel
   sidePanel: 'Meeting side panel',

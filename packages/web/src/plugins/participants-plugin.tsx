@@ -17,6 +17,7 @@ import {
   VideoOffIcon,
 } from '../components/Icons.js';
 import { formatRole, useMeetUi } from '../components/MeetUi.js';
+import { VoiceLevelBars } from '../components/VoiceLevelBars.js';
 import { useDismissable } from '../hooks/use-dismissable.js';
 import { defaultMeetLabels, formatMeetLabel } from '../theme.js';
 import { cx, getInitials } from '../utils.js';
@@ -199,6 +200,13 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
                     speaking={peer.peerId === activeSpeakerPeerId}
                   />
                   <div className="meet-person__media">
+                    {!micOff && (
+                      <VoiceLevelBars
+                        peerId={peer.peerId}
+                        muted={micOff}
+                        isActiveSpeaker={peer.peerId === activeSpeakerPeerId}
+                      />
+                    )}
                     {micOff ? (
                       <MicOffIcon size={16} title={labels.microphoneMuted} className="meet-is-off" />
                     ) : (

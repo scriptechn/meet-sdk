@@ -1,5 +1,9 @@
 import type { types as mediasoupTypes } from 'mediasoup';
-import type { MediaKind, MediaPlaneDriver } from '@scriptechn/meet-protocol';
+import type {
+  MediaAudioLevelsEvent,
+  MediaKind,
+  MediaPlaneDriver,
+} from '@scriptechn/meet-protocol';
 
 export interface MediaWorkerLogger {
   debug?(message: string, meta?: Record<string, unknown>): void;
@@ -102,6 +106,20 @@ export interface WebRtcServerLike extends EventEmitterLike {
   close(): void;
 }
 
+export interface AudioLevelObserverVolumeLike {
+  readonly producer: ProducerLike;
+  readonly volume: number;
+}
+
+export interface AudioLevelObserverLike extends EventEmitterLike {
+  readonly id?: string;
+  readonly closed: boolean;
+  readonly observer?: EventEmitterLike;
+  addProducer(params: { producerId: string }): Promise<void>;
+  removeProducer?(params: { producerId: string }): Promise<void>;
+  close(): void;
+}
+
 export interface RouterLike extends EventEmitterLike {
   readonly id: string;
   readonly closed: boolean;
@@ -131,6 +149,12 @@ export interface RouterLike extends EventEmitterLike {
     keepId?: boolean;
     listenInfo?: mediasoupTypes.TransportListenInfo;
   }): Promise<{ pipeConsumer?: ConsumerLike; pipeProducer?: ProducerLike }>;
+  createAudioLevelObserver?(options?: {
+    maxEntries?: number;
+    threshold?: number;
+    interval?: number;
+    appData?: Record<string, unknown>;
+  }): Promise<AudioLevelObserverLike>;
   close(): void;
 }
 
@@ -191,6 +215,7 @@ export interface EmbeddedMediaDriver extends MediaPlaneDriver {
   getStatus(): 'ready' | 'draining';
   drain(): void;
   getStats(): MediaEngineStats;
+  onAudioLevels(handler: (event: MediaAudioLevelsEvent) => void): () => void;
 }
 
 export interface RedisCommandClientLike {
@@ -222,6 +247,8 @@ export interface MediaWorkerNodeConfig extends MediaWorkerEngineConfig {
   redis?: RedisCommandClientLike;
   /** Optional pre-connected Redis subscriber client (takes precedence over redisUrl) */
   subRedis?: RedisSubClientLike;
+  /** Optional Redis key/channel prefix for audio-levels pub/sub (defaults to 'meet:media') */
+  keyPrefix?: string;
   /** Heartbeat TTL in seconds (default 10s so crashed nodes vanish automatically) */
   heartbeatTtlSeconds?: number;
   /** Heartbeat refresh interval in ms (default 3000ms) */
@@ -246,6 +273,8 @@ export interface RemoteMediaDriverConfig {
   redis?: RedisCommandClientLike;
   /** Optional pre-connected Redis subscriber client */
   subRedis?: RedisSubClientLike;
+  /** Optional Redis key/channel prefix for audio-levels pub/sub (defaults to 'meet:media') */
+  keyPrefix?: string;
   /** RPC call timeout in ms (default 8000ms) */
   rpcTimeoutMs?: number;
   /** Periodic node-loss polling interval in ms (default 3000ms; set 0 to disable auto polling) */
@@ -258,4 +287,5 @@ export interface RemoteMediaDriverConfig {
 export interface RemoteMediaDriver extends MediaPlaneDriver {
   readonly mode: 'remote';
   checkNodesNow(): Promise<string[]>;
+  onAudioLevels(handler: (event: MediaAudioLevelsEvent) => void): () => void;
 }

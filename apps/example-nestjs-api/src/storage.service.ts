@@ -10,7 +10,10 @@ import {
 
 /**
  * Storage service that seamlessly switches between:
- * - Production S3 / Garage / MinIO / R2 (`createS3StorageAdapter`) when `S3_BUCKET` is set
+ * - Production S3 / SeaweedFS / Garage / MinIO / R2 (`createS3StorageAdapter`) when `S3_BUCKET` is set.
+ *   Optionally supports `S3_PUBLIC_ENDPOINT` so server-side S3 calls can use an internal endpoint
+ *   (e.g. `http://seaweedfs:8333`) while browser/mobile presigned URLs are signed for the public HTTPS
+ *   hostname (e.g. `https://s3.example.com`).
  * - Local in-memory storage (`createMemoryStorageAdapter`) backed by local HTTP PUT/GET dev routes
  *   so browser file uploads work out of the box with zero AWS credentials!
  */
@@ -35,22 +38,48 @@ export class LocalStorageService {
     if (bucket) {
       this.mode = 's3';
       this.memoryAdapter = null;
-      this.adapter = createS3StorageAdapter({
+
+      const credentials =
+        process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY
+          ? {
+              accessKeyId: process.env.S3_ACCESS_KEY_ID,
+              secretAccessKey: process.env.S3_SECRET_ACCESS_KEY,
+            }
+          : undefined;
+
+      const commonConfig = {
         bucket,
         region: process.env.S3_REGION ?? 'us-east-1',
-        endpoint: process.env.S3_ENDPOINT || undefined,
         forcePathStyle: process.env.S3_FORCE_PATH_STYLE === 'true',
         keyPrefix: process.env.S3_KEY_PREFIX || undefined,
         kmsKeyId: process.env.S3_KMS_KEY_ID || undefined,
-        ...(process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY
-          ? {
-              credentials: {
-                accessKeyId: process.env.S3_ACCESS_KEY_ID,
-                secretAccessKey: process.env.S3_SECRET_ACCESS_KEY,
-              },
-            }
-          : {}),
+        ...(credentials ? { credentials } : {}),
+      };
+
+      const internalEndpoint = process.env.S3_ENDPOINT?.trim() || undefined;
+      const publicEndpoint = process.env.S3_PUBLIC_ENDPOINT?.trim() || undefined;
+
+      const dataAdapter = createS3StorageAdapter({
+        ...commonConfig,
+        endpoint: internalEndpoint,
       });
+
+      if (publicEndpoint && publicEndpoint !== internalEndpoint) {
+        const presignAdapter = createS3StorageAdapter({
+          ...commonConfig,
+          endpoint: publicEndpoint,
+        });
+        this.adapter = {
+          createPresignedUpload: (params) => presignAdapter.createPresignedUpload(params),
+          createPresignedDownload: (params) => presignAdapter.createPresignedDownload(params),
+          headObject: (key) => dataAdapter.headObject(key),
+          putObject: (params) => dataAdapter.putObject(params),
+          getObject: (key) => dataAdapter.getObject(key),
+          deleteObject: (key) => dataAdapter.deleteObject(key),
+        };
+      } else {
+        this.adapter = dataAdapter;
+      }
     } else {
       this.mode = 'memory';
       const mem = createMemoryStorageAdapter();

@@ -1,6 +1,19 @@
-import { useCallback, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
 import { useElementSize } from '../hooks/use-element-size.js';
-import { computeGridTileSize, resolveStageLayout } from '../stage-layout.js';
+import {
+  computeGridTileSize,
+  resolveSpotlightKey,
+  resolveStageLayout,
+  type StageLayoutMode,
+} from '../stage-layout.js';
 import { cx } from '../utils.js';
 import { ChevronUpIcon, MinusIcon } from './Icons.js';
 import { useMeetLabels } from './MeetUi.js';
@@ -12,20 +25,44 @@ export interface StageTile extends VideoTileProps {
   readonly isScreenShare: boolean;
 }
 
+export interface StageProps {
+  readonly tiles: readonly StageTile[];
+  readonly layoutMode?: StageLayoutMode;
+  readonly pinnedKey?: string | null;
+  readonly onTogglePin?: (tileKey: string) => void;
+}
+
 const GRID_GAP = 12;
 
 /**
  * Arranges tiles for the current layout. Tiles always share one parent and only change class names,
  * so switching layout never remounts a `<video>` element or interrupts its stream.
  */
-export function Stage({ tiles }: { readonly tiles: readonly StageTile[] }): ReactNode {
+export function Stage({
+  tiles,
+  layoutMode = 'auto',
+  pinnedKey = null,
+  onTogglePin,
+}: StageProps): ReactNode {
   const labels = useMeetLabels();
   const gridRef = useRef<HTMLDivElement | null>(null);
   const size = useElementSize(gridRef);
   const [swapped, setSwapped] = useState(false);
   const [selfHidden, setSelfHidden] = useState(false);
 
-  const layout = resolveStageLayout(tiles);
+  // Remember the last active speaker so speaker-focus spotlight stays steady during brief pauses
+  const lastSpeakerKeyRef = useRef<string | null>(null);
+  const currentSpeakerKey = useMemo(
+    () => tiles.find((t) => t.isActiveSpeaker && !t.isScreenShare)?.key ?? null,
+    [tiles],
+  );
+  useEffect(() => {
+    if (currentSpeakerKey) {
+      lastSpeakerKeyRef.current = currentSpeakerKey;
+    }
+  }, [currentSpeakerKey]);
+
+  const layout = resolveStageLayout(tiles, { mode: layoutMode, pinnedKey });
   const swap = useCallback(() => setSwapped((v) => !v), []);
 
   const hideSelfControl = useMemo(
@@ -44,6 +81,16 @@ export function Stage({ tiles }: { readonly tiles: readonly StageTile[] }): Reac
     [labels.hideSelfView],
   );
 
+  const canPin = Boolean(onTogglePin) && tiles.length > 1;
+  const pinHandlers = useMemo(() => {
+    const map = new Map<string, () => void>();
+    if (!canPin || !onTogglePin) return map;
+    for (const tile of tiles) {
+      map.set(tile.key, () => onTogglePin(tile.key));
+    }
+    return map;
+  }, [canPin, onTogglePin, tiles]);
+
   const gridTile =
     layout === 'grid' && size
       ? computeGridTileSize(size.width, size.height, tiles.length, GRID_GAP)
@@ -57,12 +104,15 @@ export function Stage({ tiles }: { readonly tiles: readonly StageTile[] }): Reac
 
   const spotlightKey =
     layout === 'spotlight'
-      ? // A remote share wins over your own, which you can already see
-        (tiles.find((t) => t.isScreenShare && !t.isLocal) ?? tiles.find((t) => t.isScreenShare))?.key
+      ? resolveSpotlightKey(tiles, pinnedKey, lastSpeakerKeyRef.current)
       : undefined;
 
   return (
-    <div className="meet-stage__canvas" data-stage-layout={layout}>
+    <div
+      className="meet-stage__canvas"
+      data-stage-layout={layout}
+      data-stage-layout-mode={layoutMode}
+    >
       <div
         ref={gridRef}
         className={cx('meet-grid', `meet-grid--${layout}`)}
@@ -76,6 +126,8 @@ export function Stage({ tiles }: { readonly tiles: readonly StageTile[] }): Reac
           </div>
         )}
         {tiles.map(({ key, ...tile }) => {
+          const isPinned = pinnedKey === key;
+          const togglePin = pinHandlers.get(key);
           if (layout === 'duo') {
             const isFloating = tile.isLocal !== swapped;
             const isHiddenSelf = isFloating && tile.isLocal && selfHidden;
@@ -83,6 +135,8 @@ export function Stage({ tiles }: { readonly tiles: readonly StageTile[] }): Reac
               <VideoTile
                 key={key}
                 {...tile}
+                isPinned={isPinned}
+                onTogglePin={togglePin}
                 className={cx(
                   isFloating ? 'meet-tile--float' : 'meet-tile--bleed',
                   isHiddenSelf && 'meet-tile--hidden',
@@ -97,6 +151,8 @@ export function Stage({ tiles }: { readonly tiles: readonly StageTile[] }): Reac
             <VideoTile
               key={key}
               {...tile}
+              isPinned={isPinned}
+              onTogglePin={togglePin}
               className={cx(
                 layout === 'solo' && 'meet-tile--bleed',
                 key === spotlightKey && 'meet-tile--spotlight',

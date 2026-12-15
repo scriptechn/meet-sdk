@@ -137,6 +137,7 @@ export interface ControlDockProps {
   readonly micMuted: boolean;
   readonly camOff: boolean;
   readonly screenSharing: boolean;
+  readonly noiseSuppressionEnabled: boolean;
   readonly canAudio: boolean;
   readonly canVideo: boolean;
   readonly canScreen: boolean;
@@ -144,6 +145,7 @@ export interface ControlDockProps {
   readonly onToggleMic: () => void;
   readonly onToggleCam: () => void;
   readonly onToggleScreen: () => void;
+  readonly onToggleNoiseSuppression: () => void;
   readonly onSelectDevice: (kind: DeviceKind, deviceId: string) => void;
   readonly onPressItem: (item: ResolvedToolbarItem) => void;
   readonly onLeave: () => void;
@@ -156,6 +158,7 @@ export function ControlDock({
   micMuted,
   camOff,
   screenSharing,
+  noiseSuppressionEnabled,
   canAudio,
   canVideo,
   canScreen,
@@ -163,6 +166,7 @@ export function ControlDock({
   onToggleMic,
   onToggleCam,
   onToggleScreen,
+  onToggleNoiseSuppression,
   onSelectDevice,
   onPressItem,
   onLeave,
@@ -221,7 +225,13 @@ export function ControlDock({
           </button>
         )}
         {openMenu === 'audio' && (
-          <DeviceMenu kind="audio" selected={selectedDevices} onSelect={onSelectDevice} />
+          <DeviceMenu
+            kind="audio"
+            selected={selectedDevices}
+            onSelect={onSelectDevice}
+            noiseSuppressionEnabled={noiseSuppressionEnabled}
+            onToggleNoiseSuppression={onToggleNoiseSuppression}
+          />
         )}
       </div>
 

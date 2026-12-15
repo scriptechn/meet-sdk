@@ -7,6 +7,7 @@ import { formatMeetLabel, type MeetLabels } from '../theme.js';
 import { cx } from '../utils.js';
 import { BrandMark, PoweredBy } from './Brand.js';
 import {
+  AudioLinesIcon,
   ChevronDownIcon,
   MicIcon,
   MicOffIcon,
@@ -22,6 +23,7 @@ import { WebPluginErrorFallback } from './PluginErrorFallback.js';
 export interface MediaChoices {
   readonly audio: boolean;
   readonly video: boolean;
+  readonly noiseSuppression: boolean;
   /** Empty string means the system default. */
   readonly microphoneId: string;
   readonly cameraId: string;
@@ -50,9 +52,14 @@ function MicMeter({ stream }: { readonly stream: MediaStream | null }): ReactNod
 
   useEffect(() => {
     const node = ref.current;
-    if (!stream || !node || typeof AudioContext === 'undefined') return;
+    const AudioCtx =
+      typeof AudioContext !== 'undefined'
+        ? AudioContext
+        : (globalThis as unknown as { webkitAudioContext?: typeof AudioContext })
+            .webkitAudioContext;
+    if (!stream || !node || typeof AudioCtx !== 'function') return;
 
-    const context = new AudioContext();
+    const context = new AudioCtx();
     const analyser = context.createAnalyser();
     analyser.fftSize = 512;
     const source = context.createMediaStreamSource(stream);
@@ -184,6 +191,19 @@ export function PreJoinScreen({
     };
   }, [camera.stream]);
 
+  // Apply noise suppression preference live to the preview microphone track without restarting capture
+  useEffect(() => {
+    const track = mic.stream?.getAudioTracks()[0];
+    if (!track || typeof track.applyConstraints !== 'function') return;
+    void track
+      .applyConstraints({
+        echoCancellation: true,
+        autoGainControl: true,
+        noiseSuppression: choices.noiseSuppression,
+      })
+      .catch(() => {});
+  }, [mic.stream, choices.noiseSuppression]);
+
   // A device that failed is still wanted, so pressing its button again retries it
   const toggle = (key: 'audio' | 'video', isOn: boolean) => {
     if (!isOn && choices[key]) setAttempt((prev) => ({ ...prev, [key]: prev[key] + 1 }));
@@ -191,6 +211,8 @@ export function PreJoinScreen({
   };
   const toggleMic = () => toggle('audio', micOn);
   const toggleCam = () => toggle('video', camOn);
+  const toggleNoiseSuppression = () =>
+    onChoicesChange({ noiseSuppression: !choices.noiseSuppression });
 
   useShortcuts(shortcutsEnabled && !joining, { mic: toggleMic, camera: toggleCam });
 
@@ -239,12 +261,29 @@ export function PreJoinScreen({
             >
               {camOn ? <VideoIcon size={22} /> : <VideoOffIcon size={22} />}
             </button>
+            <button
+              type="button"
+              className={cx(
+                'meet-preview-pill',
+                choices.noiseSuppression && 'meet-preview-pill--active',
+              )}
+              aria-pressed={choices.noiseSuppression}
+              aria-label={
+                choices.noiseSuppression ? labels.noiseSuppressionOn : labels.noiseSuppressionOff
+              }
+              title={labels.noiseSuppressionHint}
+              data-control="prejoin-noise-suppression"
+              onClick={toggleNoiseSuppression}
+            >
+              <AudioLinesIcon size={18} />
+              <span>{labels.noiseSuppression}</span>
+            </button>
           </div>
         </div>
 
         <div className="meet-prejoin__meter">
           {micOn ? <MicIcon size={16} /> : <MicOffIcon size={16} />}
-          <MicMeter stream={mic.stream} />
+          <MicMeter stream={micOn ? mic.stream : null} />
         </div>
         {micProblem && (
           <p className="meet-prejoin__hint" role="status">

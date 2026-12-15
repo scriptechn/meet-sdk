@@ -685,6 +685,7 @@ body,
 }
 
 .tm-soap__note {
+  width: 100%;
   margin: 0;
 }
 
@@ -703,6 +704,223 @@ body,
 .tm-soap__note dd {
   margin: 0;
   max-width: 66ch;
+}
+
+.tm-soap__status {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 14px 16px;
+  border: 1px solid var(--meet-border);
+  border-radius: var(--meet-radius-lg);
+  background: var(--meet-surface-elevated);
+}
+
+.tm-soap__status strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.tm-soap__status > .meet-btn {
+  margin-inline-start: auto;
+  flex: none;
+}
+
+.tm-recordings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  padding-top: 12px;
+  border-top: 1px solid var(--meet-border);
+}
+
+.tm-recordings__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.tm-recordings__list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tm-recording-item {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--meet-border);
+  border-radius: var(--meet-radius-lg);
+  background: var(--meet-surface-elevated);
+}
+
+.tm-recording-item__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.tm-recording-item__icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--meet-radius-sm);
+  background: var(--meet-accent-soft);
+  color: var(--meet-accent-text);
+}
+
+.tm-recording-item__info {
+  display: flex;
+  flex: 1 1 160px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tm-recording-item__info strong {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tm-recording-item__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.tm-recording-link {
+  text-decoration: none;
+}
+
+.tm-recording-player {
+  width: 100%;
+  border-radius: var(--meet-radius-md);
+}
+
+.tm-recording-player--video {
+  max-height: 360px;
+  background: #0a0d11;
+}
+
+.tm-recording-player--audio {
+  height: 40px;
+}
+
+.tm-transcript {
+  width: 100%;
+  border: 1px solid var(--meet-border);
+  border-radius: var(--meet-radius-lg);
+  background: var(--meet-surface-elevated);
+}
+
+.tm-transcript__summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+.tm-transcript__summary::-webkit-details-marker {
+  display: none;
+}
+
+.tm-transcript__summary-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--meet-text-muted);
+}
+
+.tm-transcript__chevron {
+  transition: transform 160ms ease;
+}
+
+.tm-transcript[open] .tm-transcript__chevron {
+  transform: rotate(180deg);
+}
+
+.tm-transcript__body {
+  padding: 0 16px 16px;
+  border-top: 1px solid var(--meet-border);
+}
+
+.tm-transcript__list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tm-transcript__group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--meet-radius-md);
+  background: var(--meet-surface);
+  border: 1px solid var(--meet-border);
+}
+
+.tm-transcript__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.tm-transcript__speaker {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.tm-transcript__time {
+  margin-inline-start: auto;
+  color: var(--meet-text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tm-transcript__turns {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tm-transcript__text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.tm-transcript__raw {
+  margin: 14px 0 0;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .tm-back {

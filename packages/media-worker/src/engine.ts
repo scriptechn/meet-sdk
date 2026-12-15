@@ -5,6 +5,7 @@ import {
   MeetProtocolError,
   type CreatedConsumerInfo,
   type CreatedTransportInfo,
+  type MediaAudioLevelsEvent,
   type MediaKind,
   type MediaNodeHeartbeat,
   type MediaSource,
@@ -13,6 +14,8 @@ import {
 import { cloneDefaultMediaCodecs } from './codecs.js';
 import { createMediasoupEngineFactory } from './mediasoup-factory.js';
 import type {
+  AudioLevelObserverLike,
+  AudioLevelObserverVolumeLike,
   ConsumerLike,
   EventEmitterLike,
   MediaEngineStats,
@@ -40,6 +43,9 @@ interface RouterRecord {
   roomId: string;
   workerIndex: number;
   router: RouterLike;
+  audioLevelObserver?: AudioLevelObserverLike;
+  audioProducerPeerIds: Map<string, string>;
+  wasSpeaking: boolean;
   transportIds: Set<string>;
   cleanups: Array<() => void>;
 }
@@ -48,6 +54,7 @@ interface TransportRecord {
   id: string;
   kind: 'webrtc' | 'plain';
   routerId: string;
+  peerId?: string;
   transport: WebRtcTransportLike | PlainTransportLike;
   producerIds: Set<string>;
   consumerIds: Set<string>;
@@ -58,6 +65,7 @@ interface ProducerRecord {
   id: string;
   routerId: string;
   transportId?: string;
+  peerId?: string;
   producer: ProducerLike;
   cleanups: Array<() => void>;
 }
@@ -69,6 +77,15 @@ interface ConsumerRecord {
   producerId: string;
   consumer: ConsumerLike;
   cleanups: Array<() => void>;
+}
+
+/**
+ * Normalizes a mediasoup AudioLevelObserver dBov value (typically `-127..0`, threshold `-50`)
+ * into a UI-friendly `0..1` voice activity level.
+ */
+export function normalizeAudioVolume(volumeDb: number): number {
+  if (!Number.isFinite(volumeDb)) return 0;
+  return Math.max(0, Math.min(1, Number(((volumeDb + 55) / 45).toFixed(2))));
 }
 
 function removeListenerSafe(
@@ -127,6 +144,7 @@ export class MediaWorkerEngine {
   private activeListenerCount = 0;
   private nextWorkerCursor = 0;
   private readonly drainWaiters = new Set<() => void>();
+  private readonly audioLevelHandlers = new Set<(event: MediaAudioLevelsEvent) => void>();
 
   constructor(config: MediaWorkerEngineConfig = {}) {
     this.nodeId = config.nodeId?.trim() || `media-${randomUUID().slice(0, 8)}`;
@@ -263,6 +281,28 @@ export class MediaWorkerEngine {
     this.checkDrainComplete();
   }
 
+  onAudioLevels(handler: (event: MediaAudioLevelsEvent) => void): () => void {
+    this.audioLevelHandlers.add(handler);
+    return () => {
+      this.audioLevelHandlers.delete(handler);
+    };
+  }
+
+  private emitAudioLevels(event: MediaAudioLevelsEvent): void {
+    if (this.closed || this.audioLevelHandlers.size === 0) return;
+    for (const handler of Array.from(this.audioLevelHandlers)) {
+      try {
+        handler(event);
+      } catch (err) {
+        this.logger?.error('onAudioLevels handler threw error', {
+          nodeId: this.nodeId,
+          roomId: event.roomId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
   getStats(): MediaEngineStats {
     return {
       workers: this.workers.size,
@@ -353,11 +393,46 @@ export class MediaWorkerEngine {
     });
 
     const cleanups: Array<() => void> = [];
+    let audioLevelObserver: AudioLevelObserverLike | undefined;
+    if (typeof router.createAudioLevelObserver === 'function') {
+      try {
+        audioLevelObserver = await router.createAudioLevelObserver({
+          maxEntries: 6,
+          threshold: -50,
+          interval: 200,
+        });
+      } catch (err) {
+        this.logger?.warn('Failed to create AudioLevelObserver for router', {
+          nodeId: this.nodeId,
+          roomId: params.roomId,
+          routerId: router.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (this.closed || router.closed) {
+      if (audioLevelObserver && !audioLevelObserver.closed) {
+        try {
+          audioLevelObserver.close();
+        } catch {
+          // Ignore close errors during shutdown race
+        }
+      }
+      if (!router.closed) {
+        router.close();
+      }
+      throw new MeetProtocolError('MEDIA_WORKER_UNAVAILABLE', 'Media worker engine is closed');
+    }
+
     const routerRec: RouterRecord = {
       id: router.id,
       roomId: params.roomId,
       workerIndex: workerRec.index,
       router,
+      audioLevelObserver,
+      audioProducerPeerIds: new Map(),
+      wasSpeaking: false,
       transportIds: new Set(),
       cleanups,
     };
@@ -371,6 +446,70 @@ export class MediaWorkerEngine {
       () => this.cleanupRouterRecord(router.id),
       cleanups,
     );
+
+    if (audioLevelObserver) {
+      const onVolumes = (volumes: AudioLevelObserverVolumeLike[]) => {
+        if (this.closed || !this.routers.has(routerRec.id)) return;
+        const levels: Record<string, number> = {};
+        let activeSpeakerPeerId: string | null = null;
+        let topVolume: number | undefined;
+
+        for (const entry of volumes) {
+          const producerId = entry?.producer?.id;
+          if (!producerId) continue;
+          const peerId =
+            routerRec.audioProducerPeerIds.get(producerId) ??
+            (typeof entry.producer.appData?.peerId === 'string'
+              ? entry.producer.appData.peerId
+              : undefined);
+          if (!peerId) continue;
+
+          const normalized = normalizeAudioVolume(entry.volume);
+          const existing = levels[peerId];
+          if (existing === undefined || normalized > existing) {
+            levels[peerId] = normalized;
+          }
+          if (topVolume === undefined || entry.volume > topVolume) {
+            topVolume = entry.volume;
+            activeSpeakerPeerId = peerId;
+          }
+        }
+
+        if (activeSpeakerPeerId === null) {
+          if (routerRec.wasSpeaking) {
+            routerRec.wasSpeaking = false;
+            this.emitAudioLevels({
+              roomId: routerRec.roomId,
+              activeSpeakerPeerId: null,
+              levels: {},
+            });
+          }
+          return;
+        }
+
+        routerRec.wasSpeaking = true;
+        this.emitAudioLevels({
+          roomId: routerRec.roomId,
+          activeSpeakerPeerId,
+          ...(topVolume !== undefined ? { volume: topVolume } : {}),
+          levels,
+        });
+      };
+
+      const onSilence = () => {
+        if (this.closed || !this.routers.has(routerRec.id)) return;
+        if (!routerRec.wasSpeaking) return;
+        routerRec.wasSpeaking = false;
+        this.emitAudioLevels({
+          roomId: routerRec.roomId,
+          activeSpeakerPeerId: null,
+          levels: {},
+        });
+      };
+
+      this.trackListener(audioLevelObserver, 'volumes', onVolumes, cleanups);
+      this.trackListener(audioLevelObserver, 'silence', onSilence, cleanups);
+    }
 
     return {
       nodeId: this.nodeId,
@@ -429,7 +568,7 @@ export class MediaWorkerEngine {
       appData: { peerId: params.peerId, direction: params.direction },
     });
 
-    this.registerTransport(routerRec, 'webrtc', transport);
+    this.registerTransport(routerRec, 'webrtc', transport, params.peerId);
 
     return {
       id: transport.id,
@@ -478,16 +617,21 @@ export class MediaWorkerEngine {
     appData?: Record<string, unknown>;
   }): Promise<{ producerId: string }> {
     const rec = this.requireTransport(params.transportId);
+    const peerId =
+      typeof params.appData?.peerId === 'string' && params.appData.peerId
+        ? params.appData.peerId
+        : rec.peerId;
     const producer = await rec.transport.produce({
       kind: params.kind,
       rtpParameters: params.rtpParameters,
       appData: {
         ...(params.appData ?? {}),
+        ...(peerId ? { peerId } : {}),
         source: params.source,
       },
     });
 
-    this.registerProducer(rec.routerId, rec.id, producer);
+    this.registerProducer(rec.routerId, rec.id, producer, peerId);
     return { producerId: producer.id };
   }
 
@@ -653,7 +797,7 @@ export class MediaWorkerEngine {
   }): Promise<{ pipedProducerId: string }> {
     const sourceRouter = this.requireRouter(params.sourceRouterId);
     const targetRouter = this.requireRouter(params.targetRouterId);
-    this.requireProducer(params.producerId);
+    const sourceProducer = this.requireProducer(params.producerId);
 
     if (sourceRouter.id === targetRouter.id) {
       return { pipedProducerId: params.producerId };
@@ -674,7 +818,10 @@ export class MediaWorkerEngine {
       );
     }
 
-    this.registerProducer(targetRouter.id, undefined, pipeProducer);
+    const pipedPeerId =
+      sourceProducer.peerId ??
+      (typeof pipeProducer.appData?.peerId === 'string' ? pipeProducer.appData.peerId : undefined);
+    this.registerProducer(targetRouter.id, undefined, pipeProducer, pipedPeerId);
     return { pipedProducerId: pipeProducer.id };
   }
 
@@ -697,6 +844,7 @@ export class MediaWorkerEngine {
     this.consumerIdsByProducer.clear();
     this.pipedProducerIdsByRouter.clear();
     this.workers.clear();
+    this.audioLevelHandlers.clear();
     this.checkDrainComplete();
   }
 
@@ -706,12 +854,14 @@ export class MediaWorkerEngine {
     routerRec: RouterRecord,
     kind: 'webrtc' | 'plain',
     transport: WebRtcTransportLike | PlainTransportLike,
+    peerId?: string,
   ): void {
     const cleanups: Array<() => void> = [];
     const rec: TransportRecord = {
       id: transport.id,
       kind,
       routerId: routerRec.id,
+      ...(peerId ? { peerId } : {}),
       transport,
       producerIds: new Set(),
       consumerIds: new Set(),
@@ -738,12 +888,19 @@ export class MediaWorkerEngine {
     routerId: string,
     transportId: string | undefined,
     producer: ProducerLike,
+    peerId?: string,
   ): void {
+    const resolvedPeerId =
+      peerId ??
+      (typeof producer.appData?.peerId === 'string' && producer.appData.peerId
+        ? producer.appData.peerId
+        : undefined);
     const cleanups: Array<() => void> = [];
     const rec: ProducerRecord = {
       id: producer.id,
       routerId,
       transportId,
+      ...(resolvedPeerId ? { peerId: resolvedPeerId } : {}),
       producer,
       cleanups,
     };
@@ -757,6 +914,20 @@ export class MediaWorkerEngine {
         this.pipedProducerIdsByRouter.set(routerId, set);
       }
       set.add(producer.id);
+    }
+
+    if (producer.kind === 'audio') {
+      const routerRec = this.routers.get(routerId);
+      if (routerRec) {
+        if (resolvedPeerId) {
+          routerRec.audioProducerPeerIds.set(producer.id, resolvedPeerId);
+        }
+        if (routerRec.audioLevelObserver && !routerRec.audioLevelObserver.closed) {
+          void routerRec.audioLevelObserver
+            .addProducer({ producerId: producer.id })
+            .catch(() => {});
+        }
+      }
     }
 
     this.trackListener(
@@ -831,6 +1002,7 @@ export class MediaWorkerEngine {
     const rec = this.producers.get(producerId);
     if (!rec) return;
     this.producers.delete(producerId);
+    this.routers.get(rec.routerId)?.audioProducerPeerIds.delete(producerId);
     if (rec.transportId) {
       this.transports.get(rec.transportId)?.producerIds.delete(producerId);
     } else {
@@ -888,6 +1060,16 @@ export class MediaWorkerEngine {
     this.routers.delete(routerId);
     this.workers.get(rec.workerIndex)?.routerIds.delete(routerId);
     this.runCleanups(rec.cleanups);
+    if (rec.audioLevelObserver && !rec.audioLevelObserver.closed) {
+      try {
+        rec.audioLevelObserver.close();
+      } catch {
+        // Ignore close errors if router already closed observer
+      }
+    }
+    rec.audioLevelObserver = undefined;
+    rec.audioProducerPeerIds.clear();
+    rec.wasSpeaking = false;
 
     for (const transportId of Array.from(rec.transportIds)) {
       const tRec = this.transports.get(transportId);

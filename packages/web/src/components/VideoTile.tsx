@@ -13,9 +13,10 @@ import type { ParticipantSnapshot } from '@scriptechn/meet-protocol';
 import { PluginSlot, useViewportLayer } from '@scriptechn/meet-react-core';
 import { formatMeetLabel, type MeetLabels } from '../theme.js';
 import { cx, getInitials } from '../utils.js';
-import { MicOffIcon } from './Icons.js';
+import { MicOffIcon, PinIcon, PinOffIcon } from './Icons.js';
 import { formatRole, useMeetUi } from './MeetUi.js';
 import { WebPluginErrorFallback } from './PluginErrorFallback.js';
+import { VoiceLevelBars } from './VoiceLevelBars.js';
 
 export interface VideoTileSlotExtra {
   readonly peerId: string;
@@ -28,6 +29,7 @@ export interface VideoTileSlotExtra {
   readonly micMuted: boolean;
   readonly camOff: boolean;
   readonly isActiveSpeaker: boolean;
+  readonly isPinned?: boolean;
   readonly score?: number;
   readonly [key: string]: unknown;
 }
@@ -49,6 +51,8 @@ export interface VideoTileProps {
   readonly camOff?: boolean;
   readonly paused?: boolean;
   readonly isActiveSpeaker?: boolean;
+  readonly isPinned?: boolean;
+  readonly onTogglePin?: () => void;
   /** Mediasoup consumer network quality score (0..10). */
   readonly score?: number;
   readonly className?: string;
@@ -166,6 +170,8 @@ export const VideoTile = memo(function VideoTile({
   camOff = false,
   paused = false,
   isActiveSpeaker = false,
+  isPinned = false,
+  onTogglePin,
   score,
   className,
   style,
@@ -226,6 +232,7 @@ export const VideoTile = memo(function VideoTile({
       micMuted,
       camOff,
       isActiveSpeaker,
+      isPinned,
       score,
     }),
     [
@@ -240,6 +247,7 @@ export const VideoTile = memo(function VideoTile({
       micMuted,
       camOff,
       isActiveSpeaker,
+      isPinned,
       score,
     ],
   );
@@ -259,6 +267,7 @@ export const VideoTile = memo(function VideoTile({
       className={cx(
         'meet-tile',
         isActiveSpeaker && 'meet-tile--speaking',
+        isPinned && 'meet-tile--pinned',
         isScreenShare && 'meet-tile--screen',
         !showVideo && 'meet-tile--cam-off',
         onActivate && 'meet-tile--interactive',
@@ -269,6 +278,7 @@ export const VideoTile = memo(function VideoTile({
       data-local={isLocal ? 'true' : 'false'}
       data-screen-share={isScreenShare ? 'true' : 'false'}
       data-speaking={isActiveSpeaker ? 'true' : 'false'}
+      data-pinned={isPinned ? 'true' : 'false'}
     >
       {consumerId && <ViewportReporter consumerId={consumerId} containerRef={containerRef} />}
 
@@ -342,6 +352,22 @@ export const VideoTile = memo(function VideoTile({
             extra={slotExtra}
             fallback={WebPluginErrorFallback}
           />
+          {onTogglePin && (
+            <button
+              type="button"
+              className={cx('meet-tile__control', isPinned && 'meet-tile__control--active')}
+              aria-label={isPinned ? labels.unpinTile : labels.pinTile}
+              aria-pressed={isPinned}
+              title={isPinned ? labels.unpinTile : labels.pinTile}
+              data-control="pin-tile"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onTogglePin();
+              }}
+            >
+              {isPinned ? <PinOffIcon size={15} /> : <PinIcon size={15} />}
+            </button>
+          )}
           {controls}
         </div>
       </div>
@@ -357,12 +383,8 @@ export const VideoTile = memo(function VideoTile({
             <MicOffIcon size={14} />
           </span>
         )}
-        {isActiveSpeaker && !micMuted && (
-          <span className="meet-speaking" role="img" aria-label={labels.speaking}>
-            <i />
-            <i />
-            <i />
-          </span>
+        {!isScreenShare && !micMuted && (
+          <VoiceLevelBars peerId={peerId} muted={micMuted} isActiveSpeaker={isActiveSpeaker} />
         )}
         <bdi className="meet-tile__name">{visibleName}</bdi>
         {role && !isScreenShare && (

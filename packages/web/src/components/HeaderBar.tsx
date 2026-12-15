@@ -1,9 +1,16 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import type { MeetingConnectionState } from '@scriptechn/meet-client-core';
 import { PluginSlot, usePluginRegistry } from '@scriptechn/meet-react-core';
-import { formatDuration } from '../utils.js';
+import type { StageLayoutMode } from '../stage-layout.js';
+import { cx, formatDuration } from '../utils.js';
 import { BrandMark } from './Brand.js';
-import { LockIcon, ShieldLockIcon } from './Icons.js';
+import {
+  LayoutAutoIcon,
+  LayoutGridIcon,
+  LayoutSpeakerIcon,
+  LockIcon,
+  ShieldLockIcon,
+} from './Icons.js';
 import { useMeetLabels } from './MeetUi.js';
 import { WebPluginErrorFallback } from './PluginErrorFallback.js';
 
@@ -27,18 +34,28 @@ function CallTimer({ connectedAt }: { readonly connectedAt: number | null }): Re
   );
 }
 
+const LAYOUT_MODES = [
+  { mode: 'auto', icon: LayoutAutoIcon, labelKey: 'layoutAuto' },
+  { mode: 'gallery', icon: LayoutGridIcon, labelKey: 'layoutGallery' },
+  { mode: 'speaker', icon: LayoutSpeakerIcon, labelKey: 'layoutSpeaker' },
+] as const;
+
 export function HeaderBar({
   title,
   connectionState,
   connectedAt,
   locked,
   encryptionActive,
+  layoutMode,
+  onLayoutModeChange,
 }: {
   readonly title: string;
   readonly connectionState: MeetingConnectionState;
   readonly connectedAt: number | null;
   readonly locked: boolean;
   readonly encryptionActive: boolean;
+  readonly layoutMode?: StageLayoutMode;
+  readonly onLayoutModeChange?: (mode: StageLayoutMode) => void;
 }): ReactNode {
   const labels = useMeetLabels();
   const registry = usePluginRegistry();
@@ -48,6 +65,8 @@ export function HeaderBar({
       : connectionState === 'held'
         ? labels.onHold
         : null;
+  const hasEndSlot = registry.getSlot('header.end').length > 0;
+  const showLayoutSwitcher = Boolean(onLayoutModeChange);
 
   return (
     <header className="meet-header">
@@ -87,8 +106,53 @@ export function HeaderBar({
         </div>
       )}
 
-      {registry.getSlot('header.end').length > 0 && (
+      {(showLayoutSwitcher || hasEndSlot) && (
         <div className="meet-header__pill meet-header__end" data-slot="header.end">
+          {showLayoutSwitcher && onLayoutModeChange && (
+            <div
+              className="meet-layout-switch"
+              role="radiogroup"
+              aria-label={labels.layoutView}
+              data-layout-switcher="true"
+            >
+              {LAYOUT_MODES.map(({ mode, icon: Icon, labelKey }, index) => {
+                const active = (layoutMode ?? 'auto') === mode;
+                const label = labels[labelKey];
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    aria-label={label}
+                    title={label}
+                    className={cx(
+                      'meet-layout-switch__btn',
+                      active && 'meet-layout-switch__btn--active',
+                    )}
+                    data-layout-mode={mode}
+                    onClick={() => onLayoutModeChange(mode)}
+                    onKeyDown={(ev) => {
+                      if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+                      ev.preventDefault();
+                      const delta = ev.key === 'ArrowRight' ? 1 : -1;
+                      const nextIndex = (index + delta + LAYOUT_MODES.length) % LAYOUT_MODES.length;
+                      const nextMode = LAYOUT_MODES[nextIndex]!.mode;
+                      onLayoutModeChange(nextMode);
+                      const group = ev.currentTarget.parentElement;
+                      const targetBtn = group?.querySelector<HTMLButtonElement>(
+                        `[data-layout-mode="${nextMode}"]`,
+                      );
+                      targetBtn?.focus();
+                    }}
+                  >
+                    <Icon size={15} />
+                    <span className="meet-layout-switch__label">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <PluginSlot slotId="header.end" fallback={WebPluginErrorFallback} />
         </div>
       )}

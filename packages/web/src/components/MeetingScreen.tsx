@@ -29,6 +29,7 @@ import { useFullscreen } from '../hooks/use-fullscreen.js';
 import { useShortcuts } from '../hooks/use-shortcuts.js';
 import { useStageTiles } from '../hooks/use-stage-tiles.js';
 import { createBuiltInPlugins, type BuiltInPluginsConfig } from '../plugins/index.js';
+import type { StageLayoutMode } from '../stage-layout.js';
 import { formatMeetLabel, getMeetThemeStyle } from '../theme.js';
 import { cx } from '../utils.js';
 import { ControlDock, type ControlDockProps } from './ControlDock.js';
@@ -46,6 +47,7 @@ import { LobbyScreen, PostCallScreen } from './StatusScreens.js';
 export interface MeetingJoinChoices {
   readonly audio: boolean;
   readonly video: boolean;
+  readonly noiseSuppression?: boolean;
   /** Devices picked on the pre-join screen. Absent when the system default is used. */
   readonly audioConstraints?: MediaTrackConstraints;
   readonly videoConstraints?: MediaTrackConstraints;
@@ -82,6 +84,8 @@ export interface MeetingScreenProps extends MeetUiOptions {
   readonly prejoinPreview?: boolean;
   /** `M` mic, `V` camera, `C` chat, `P` participants (default: `true`). */
   readonly keyboardShortcuts?: boolean;
+  /** Initial stage layout mode: `'auto'`, `'gallery'`, or `'speaker'` (default: `'auto'`). */
+  readonly initialLayoutMode?: StageLayoutMode;
   readonly className?: string;
   readonly style?: CSSProperties;
 }
@@ -95,6 +99,7 @@ type InnerMeetingScreenProps = Pick<
   | 'onRejoin'
   | 'prejoinPreview'
   | 'keyboardShortcuts'
+  | 'initialLayoutMode'
   | 'className'
   | 'style'
 >;
@@ -153,6 +158,7 @@ function MeetingScreenInner({
   onRejoin,
   prejoinPreview = true,
   keyboardShortcuts = true,
+  initialLayoutMode = 'auto',
   className,
   style,
 }: InnerMeetingScreenProps): ReactNode {
@@ -177,6 +183,7 @@ function MeetingScreenInner({
     micMuted,
     camOff,
     screenSharing,
+    noiseSuppressionEnabled,
     toggleMic,
     toggleCam,
     toggleScreenShare,
@@ -184,6 +191,7 @@ function MeetingScreenInner({
     disableMic,
     enableCam,
     disableCam,
+    setNoiseSuppression,
   } = useLocalMedia();
   const pluginContext = usePluginContext();
   const registry = usePluginRegistry();
@@ -196,10 +204,13 @@ function MeetingScreenInner({
   const [choices, setChoices] = useState<MediaChoices>(() => ({
     audio: joinOptions?.audio ?? true,
     video: joinOptions?.video ?? true,
+    noiseSuppression: true,
     microphoneId: '',
     cameraId: '',
     speakerId: '',
   }));
+  const [layoutMode, setLayoutMode] = useState<StageLayoutMode>(initialLayoutMode);
+  const [pinnedKey, setPinnedKey] = useState<string | null>(null);
   const [joinBusy, setJoinBusy] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -207,6 +218,30 @@ function MeetingScreenInner({
   const pendingMediaRef = useRef<MeetingJoinChoices | null>(null);
 
   const { startedAt, durationSeconds } = useCallClock(connectionState);
+
+  // Clear pin automatically if the pinned tile leaves the stage
+  useEffect(() => {
+    if (pinnedKey && !tiles.some((tile) => tile.key === pinnedKey)) {
+      setPinnedKey(null);
+    }
+  }, [pinnedKey, tiles]);
+
+  const handleLayoutModeChange = useCallback((nextMode: StageLayoutMode) => {
+    setLayoutMode(nextMode);
+    if (nextMode === 'gallery') {
+      setPinnedKey(null);
+    }
+  }, []);
+
+  const handleTogglePin = useCallback((tileKey: string) => {
+    setPinnedKey((current) => {
+      if (current === tileKey) {
+        return null;
+      }
+      setLayoutMode((mode) => (mode === 'gallery' ? 'speaker' : mode));
+      return tileKey;
+    });
+  }, []);
 
   const updateChoices = useCallback((patch: Partial<MediaChoices>) => {
     setChoices((prev) => ({ ...prev, ...patch }));
@@ -233,11 +268,13 @@ function MeetingScreenInner({
     const videoConstraints = toConstraints(choices.cameraId) ?? joinOptions?.videoConstraints;
     const selection: MeetingJoinChoices = {
       ...media,
+      noiseSuppression: choices.noiseSuppression,
       ...(audioConstraints ? { audioConstraints } : {}),
       ...(videoConstraints ? { videoConstraints } : {}),
     };
 
     try {
+      await setNoiseSuppression(choices.noiseSuppression).catch(() => {});
       if (onJoin) {
         // Still evaluate beforeJoin guards even when the host provides a custom onJoin
         const guard = await registry.runBeforeJoinGuards(joinOptions);
@@ -286,6 +323,8 @@ function MeetingScreenInner({
   const handleToggleMic = () =>
     void runAction(() => toggleMic(toConstraints(choices.microphoneId)));
   const handleToggleCam = () => void runAction(() => toggleCam(toConstraints(choices.cameraId)));
+  const handleToggleNoiseSuppression = () =>
+    void runAction(() => setNoiseSuppression(!noiseSuppressionEnabled));
   const handleToggleScreen = () =>
     void runAction(async () => {
       try {
@@ -438,7 +477,12 @@ function MeetingScreenInner({
           </div>
         )}
 
-        <Stage tiles={tiles} />
+        <Stage
+          tiles={tiles}
+          layoutMode={layoutMode}
+          pinnedKey={pinnedKey}
+          onTogglePin={handleTogglePin}
+        />
 
         <div className="meet-stage__overlay" data-slot="stage.overlay">
           <PluginSlot slotId="stage.overlay" fallback={WebPluginErrorFallback} />
@@ -450,6 +494,8 @@ function MeetingScreenInner({
           connectedAt={startedAt}
           locked={locked}
           encryptionActive={encryptionActive}
+          layoutMode={layoutMode}
+          onLayoutModeChange={handleLayoutModeChange}
         />
 
         <div className="meet-banners" data-slot="banner.top">
@@ -486,6 +532,7 @@ function MeetingScreenInner({
           micMuted={micMuted}
           camOff={camOff}
           screenSharing={screenSharing}
+          noiseSuppressionEnabled={noiseSuppressionEnabled}
           canAudio={canAudio}
           canVideo={canVideo}
           canScreen={canScreen}
@@ -497,6 +544,7 @@ function MeetingScreenInner({
           onToggleMic={handleToggleMic}
           onToggleCam={handleToggleCam}
           onToggleScreen={handleToggleScreen}
+          onToggleNoiseSuppression={handleToggleNoiseSuppression}
           onSelectDevice={handleSelectDevice}
           onPressItem={handlePressItem}
           onLeave={() => void handleLeave()}

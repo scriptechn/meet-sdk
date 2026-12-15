@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   ACTION_POLICY,
+  ActiveSpeakerEventSchema,
   ClientActionSchema,
   DEFAULT_UPLOAD_POLICY,
   decryptEnvelope,
@@ -122,5 +123,29 @@ describe('Storage helpers', () => {
     expect(sanitizeFileName('...hidden.png')).toBe('hidden.png');
     expect(DEFAULT_UPLOAD_POLICY.allowedMimeTypes).not.toContain('text/html');
     expect(DEFAULT_UPLOAD_POLICY.allowedMimeTypes).not.toContain('image/svg+xml');
+  });
+});
+
+describe('ActiveSpeakerEventSchema', () => {
+  test('supports legacy { peerId } and extended { peerId, volume, levels } payloads', () => {
+    expect(ActiveSpeakerEventSchema.parse({ peerId: 'peer-1' })).toEqual({ peerId: 'peer-1' });
+    expect(ActiveSpeakerEventSchema.parse({ peerId: null })).toEqual({ peerId: null });
+    expect(
+      ActiveSpeakerEventSchema.parse({
+        peerId: 'peer-1',
+        volume: -20,
+        levels: { 'peer-1': 0.78, 'peer-2': 0.25 },
+      }),
+    ).toEqual({
+      peerId: 'peer-1',
+      volume: -20,
+      levels: { 'peer-1': 0.78, 'peer-2': 0.25 },
+    });
+    expect(
+      ActiveSpeakerEventSchema.safeParse({
+        peerId: 'peer-1',
+        levels: { 'peer-1': 1.5 },
+      }).success,
+    ).toBe(false);
   });
 });

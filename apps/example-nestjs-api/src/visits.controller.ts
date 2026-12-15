@@ -21,8 +21,17 @@ import {
   type TranscriptDocument,
 } from '@scriptechn/meet-protocol';
 import { LocalStorageService } from './storage.service.js';
-import type { CreatePrescriptionInput, TelemedRole, VisitTokenPayload } from './types.js';
+import type {
+  CreatePrescriptionInput,
+  TelemedRole,
+  VisitRecordingRecord,
+  VisitRecordingWithUrls,
+  VisitSummaryResponse,
+  VisitTokenPayload,
+} from './types.js';
 import { VisitsService } from './visits.service.js';
+
+const PRESIGNED_RECORDING_TTL_SECONDS = 3600;
 
 async function readRequestBodyBytes(
   req: IncomingMessage & { rawBody?: Buffer; body?: unknown },
@@ -84,6 +93,7 @@ export class VisitsController {
       visit,
       prescriptions: this.visitsService.listPrescriptions(visit.visitId),
       hasSummary: this.visitsService.getVisitSummary(visit.visitId) !== null,
+      recordingStatus: this.visitsService.getRecordingStatus(visit.visitId),
     };
   }
 
@@ -225,19 +235,129 @@ export class VisitsController {
     };
   }
 
+  private async signRecordingArtifacts(
+    rec: VisitRecordingRecord,
+  ): Promise<VisitRecordingWithUrls> {
+    const storage = this.storageService.getAdapter();
+    const presignOptional = async (
+      key: string | undefined,
+      fileName: string,
+    ): Promise<{ url?: string; expiresAt?: number }> => {
+      if (!key) return {};
+      try {
+        const res = await storage.createPresignedDownload({
+          key,
+          fileName,
+          expiresInSeconds: PRESIGNED_RECORDING_TTL_SECONDS,
+        });
+        return { url: res.downloadUrl, expiresAt: res.expiresAt };
+      } catch {
+        return {};
+      }
+    };
+
+    const [composite, audio, thumbnail, manifest, transcript] = await Promise.all([
+      presignOptional(rec.compositeKey, `${rec.recordingId}-composite.mp4`),
+      presignOptional(rec.mixedAudioKey, `${rec.recordingId}-audio.m4a`),
+      presignOptional(rec.thumbnailKey, `${rec.recordingId}-thumbnail.jpg`),
+      presignOptional(rec.manifestKey, `${rec.recordingId}-manifest.json`),
+      presignOptional(rec.transcriptKey, `${rec.recordingId}-transcript.json`),
+    ]);
+
+    const urlsExpiresAt =
+      composite.expiresAt ??
+      audio.expiresAt ??
+      thumbnail.expiresAt ??
+      manifest.expiresAt ??
+      transcript.expiresAt;
+
+    const primaryUrl = composite.url ?? audio.url;
+    const isVideo = Boolean(composite.url || rec.compositeKey);
+    const isAudioOnly = !isVideo && Boolean(audio.url || rec.mixedAudioKey);
+    const fileName = isVideo
+      ? `${rec.recordingId}-composite.mp4`
+      : isAudioOnly
+        ? `${rec.recordingId}-audio.m4a`
+        : `${rec.recordingId}.mp4`;
+    const kind = isVideo ? 'video' : isAudioOnly ? 'audio' : 'composite';
+    const label = isVideo
+      ? 'Consultation Video Recording'
+      : isAudioOnly
+        ? 'Consultation Audio Recording'
+        : 'Consultation Recording';
+    const mimeType = isVideo ? 'video/mp4' : isAudioOnly ? 'audio/mp4' : undefined;
+    const primaryKey = rec.compositeKey ?? rec.mixedAudioKey ?? rec.manifestKey;
+
+    return {
+      ...rec,
+      id: rec.recordingId,
+      label,
+      fileName,
+      kind,
+      ...(primaryKey ? { key: primaryKey } : {}),
+      ...(mimeType ? { mimeType } : {}),
+      ...(primaryUrl ? { url: primaryUrl, downloadUrl: primaryUrl } : {}),
+      ...(composite.url ? { compositeUrl: composite.url } : {}),
+      ...(audio.url ? { audioUrl: audio.url } : {}),
+      ...(thumbnail.url ? { thumbnailUrl: thumbnail.url } : {}),
+      ...(manifest.url ? { manifestUrl: manifest.url } : {}),
+      ...(transcript.url ? { transcriptUrl: transcript.url } : {}),
+      ...(urlsExpiresAt ? { urlsExpiresAt } : {}),
+    };
+  }
+
   @Get('visits/:visitId/summary')
-  getVisitSummary(
+  async getVisitSummary(
     @Param('visitId') visitId: string,
     @Headers('authorization') authorization?: string,
-  ) {
+  ): Promise<VisitSummaryResponse> {
     this.verifyClinicalBearerAuth(visitId, authorization);
     const summary = this.visitsService.getVisitSummary(visitId);
-    if (!summary) {
+    const status = this.visitsService.getRecordingStatus(visitId);
+    const failReason = this.visitsService.getRecordingFailure(visitId);
+    const rawRecordings = this.visitsService.listVisitRecordings(visitId);
+    const segments = this.visitsService.getVisitSegments(visitId);
+
+    if (!summary && status === 'idle') {
       throw new NotFoundException(
         `No clinical SOAP summary available yet for visit "${visitId}"`,
       );
     }
-    return { summary };
+
+    const recordings = await Promise.all(
+      rawRecordings.map((rec) => this.signRecordingArtifacts(rec)),
+    );
+
+    const transcript =
+      summary || segments.length > 0
+        ? {
+            ...(summary?.recordingId ? { recordingId: summary.recordingId } : {}),
+            ...(summary?.provider ? { provider: summary.provider } : {}),
+            ...(summary?.language ? { language: summary.language } : {}),
+            ...(summary?.generatedAt ? { generatedAt: summary.generatedAt } : {}),
+            segments,
+            ...(summary?.transcriptFullText ? { fullText: summary.transcriptFullText } : {}),
+          }
+        : null;
+
+    if (summary) {
+      return {
+        status: 'ready',
+        summary,
+        recordings,
+        segments,
+        transcript,
+      };
+    }
+
+    return {
+      status,
+      summary: null,
+      recordings,
+      segments,
+      transcript,
+      ...(failReason ? { failReason } : {}),
+    };
   }
 
   /**
@@ -245,7 +365,7 @@ export class VisitsController {
    * so developers can preview the Clinical SOAP Note Summary without a live STT key.
    */
   @Post('visits/:visitId/simulate-transcript')
-  simulateTranscript(
+  async simulateTranscript(
     @Param('visitId') visitId: string,
     @Headers('authorization') authorization?: string,
   ) {
@@ -282,8 +402,12 @@ export class VisitsController {
       fullText: `${visit.patientName}: My morning blood pressure readings have averaged around 132 over 84 with mild headaches twice this week.\n${visit.doctorName}: Your labs and renal function look reassuring. Let us continue Lisinopril 10mg daily, increase hydration, and track morning readings for two weeks.`,
     };
 
-    const summary = this.visitsService.handleTranscriptReady(sampleDoc);
-    return { summary };
+    const summary = await this.visitsService.handleTranscriptReady(sampleDoc);
+    return {
+      status: 'ready',
+      summary,
+      segments: sampleDoc.segments,
+    };
   }
 
   // --- Local HTTP Dev Storage Routes (active when S3_BUCKET is not set) ---

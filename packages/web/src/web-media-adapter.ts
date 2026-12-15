@@ -7,6 +7,11 @@ import {
   type MediaStreamLike,
   type MediaTrackLike,
 } from '@scriptechn/meet-client-core';
+import {
+  createRnnoiseAudioProcessor,
+  type WebAudioProcessorFactory,
+  type WebAudioProcessorHandle,
+} from './web-noise-suppression.js';
 
 export interface NetworkInformationLike {
   readonly effectiveType?: string;
@@ -44,6 +49,14 @@ export interface WebMediaAdapterOptions {
   readonly window?: WebWindowLike;
   /** Minimum interval in ms between network-change ICE restart notifications (default: 0). */
   readonly networkChangeThrottleMs?: number;
+  /**
+   * Optional audio processor factory applied to captured microphone streams.
+   * Defaults to the built-in RNNoise WASM `AudioWorklet` processor.
+   * Pass a custom factory to swap in a third-party processor, or `false` to use browser constraints only.
+   */
+  readonly audioProcessor?: WebAudioProcessorFactory | false;
+  /** Initial AI noise suppression state (default: `true`). */
+  readonly initialNoiseSuppression?: boolean;
 }
 
 function getNetworkConnection(nav?: WebNavigatorLike): NetworkInformationLike | undefined {
@@ -51,14 +64,33 @@ function getNetworkConnection(nav?: WebNavigatorLike): NetworkInformationLike | 
   return nav.connection ?? nav.mozConnection ?? nav.webkitConnection;
 }
 
+async function applyNativeNoiseSuppression(
+  track: MediaTrackLike | null,
+  enabled: boolean,
+): Promise<void> {
+  const apply = (
+    track as (MediaTrackLike & { applyConstraints?(c?: MediaTrackConstraints): Promise<void> }) | null
+  )?.applyConstraints;
+  if (typeof apply !== 'function') return;
+  try {
+    await apply.call(track, { noiseSuppression: enabled });
+  } catch {
+    // Ignore unsupported constraint rejections
+  }
+}
+
 /**
  * Browser `MediaEngineAdapter` powered by:
  * - `navigator.mediaDevices.getUserMedia` / `getDisplayMedia` / `enumerateDevices`
+ * - Built-in RNNoise WASM `AudioWorklet` noise suppression (with native constraint fallback)
  * - `mediasoup-client` `Device`
  * - `navigator.connection` (`change`) + `window` (`online`) listeners for proactive ICE restarts
  */
 export function createWebMediaAdapter(options: WebMediaAdapterOptions = {}): MediaEngineAdapter {
   const baseAdapter = createDefaultMediaEngineAdapter(options.deviceOptions);
+  let noiseSuppressionEnabled = options.initialNoiseSuppression ?? true;
+  let activeAudioProcessor: WebAudioProcessorHandle | null = null;
+  let activeRawAudioTrack: MediaTrackLike | null = null;
 
   const resolveNavigator = (): WebNavigatorLike | undefined =>
     options.navigator ??
@@ -66,6 +98,17 @@ export function createWebMediaAdapter(options: WebMediaAdapterOptions = {}): Med
 
   const resolveWindow = (): WebWindowLike | undefined =>
     options.window ?? (globalThis as unknown as { window?: WebWindowLike }).window;
+
+  const disposeActiveAudioProcessor = async (): Promise<void> => {
+    const prev = activeAudioProcessor;
+    activeAudioProcessor = null;
+    if (!prev) return;
+    try {
+      await prev.destroy();
+    } catch {
+      // Ignore teardown errors on stale processor
+    }
+  };
 
   return {
     createDevice(overrideOptions?: DeviceOptions) {
@@ -82,8 +125,42 @@ export function createWebMediaAdapter(options: WebMediaAdapterOptions = {}): Med
           'Browser navigator.mediaDevices.getUserMedia is not available (requires HTTPS or localhost).',
         );
       }
-      const stream = await mediaDevices.getUserMedia(constraints);
-      return stream as unknown as MediaStreamLike;
+      const rawStream = (await mediaDevices.getUserMedia(
+        constraints,
+      )) as unknown as MediaStreamLike;
+
+      const rawAudioTracks = rawStream.getAudioTracks();
+      if (!constraints.audio || rawAudioTracks.length === 0) {
+        return rawStream;
+      }
+
+      await disposeActiveAudioProcessor();
+      const rawAudioTrack = rawAudioTracks[0] ?? null;
+      activeRawAudioTrack = rawAudioTrack;
+
+      if (options.audioProcessor === false) {
+        await applyNativeNoiseSuppression(rawAudioTrack, noiseSuppressionEnabled);
+        return rawStream;
+      }
+
+      const processorFactory = options.audioProcessor ?? createRnnoiseAudioProcessor;
+      try {
+        const handle = await processorFactory(rawStream, { enabled: noiseSuppressionEnabled });
+        activeAudioProcessor = handle;
+
+        // If a custom processor returned audio-only while rawStream also included video, merge tracks
+        const rawVideoTracks = rawStream.getVideoTracks();
+        if (rawVideoTracks.length > 0 && handle.stream.getVideoTracks().length === 0) {
+          return baseAdapter.createMediaStream([
+            ...handle.stream.getAudioTracks(),
+            ...rawVideoTracks,
+          ]);
+        }
+        return handle.stream;
+      } catch {
+        await applyNativeNoiseSuppression(rawAudioTrack, noiseSuppressionEnabled);
+        return rawStream;
+      }
     },
 
     async getDisplayMedia(
@@ -117,6 +194,15 @@ export function createWebMediaAdapter(options: WebMediaAdapterOptions = {}): Med
 
     createMediaStream(tracks: MediaTrackLike[]): MediaStreamLike {
       return baseAdapter.createMediaStream(tracks);
+    },
+
+    async setNoiseSuppression(enabled: boolean): Promise<void> {
+      noiseSuppressionEnabled = enabled;
+      if (activeAudioProcessor) {
+        await activeAudioProcessor.setEnabled(enabled);
+        return;
+      }
+      await applyNativeNoiseSuppression(activeRawAudioTrack, enabled);
     },
 
     observeNetworkChange(onChange: () => void): () => void {

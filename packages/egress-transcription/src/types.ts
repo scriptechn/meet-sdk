@@ -19,35 +19,65 @@ export interface TranscriptionPipelineConfig {
 
 export interface ManifestPeer {
   peerId: string;
+  /** `@scriptechn/meet-sdk` participant id */
   participantId?: string;
+  /** `scriptechn/mediasoup-recorder:1` user id */
+  userId?: string;
+  /** `@scriptechn/meet-sdk` display name */
   displayName?: string;
+  /** `scriptechn/mediasoup-recorder:1` display name */
+  name?: string | null;
+  picture?: string | null;
+  /** `@scriptechn/meet-sdk` role */
   role?: string;
+  /** `scriptechn/mediasoup-recorder:1` free-form user type (mapped from role) */
+  userType?: string | null;
 }
 
 export interface ManifestTrack {
   trackId: string;
   peerId: string;
-  kind?: 'audio' | 'video' | string;
+  /** `'audio' | 'video'` or `mediasoup-recorder:1`'s `'mic' | 'webcam' | 'screen'` */
+  kind?: 'audio' | 'video' | 'mic' | 'webcam' | 'screen' | string;
   source?: string;
+  codec?: string;
+  clockRate?: number;
   file?: string;
   path?: string;
   key?: string;
   mimeType?: string;
   startedAt?: number | string;
   offsetMs?: number;
+  /** `mediasoup-recorder:1`: first written frame offset in ms since recording start */
+  startT?: number;
+  /** `mediasoup-recorder:1`: last written frame offset in ms since recording start */
+  endT?: number;
+  bytes?: number;
 }
 
 export interface RecordingManifest {
+  version?: number;
   recordingId?: string;
   roomId?: string;
+  scopeId?: string;
+  prefix?: string;
   startedAt?: number | string;
+  stoppedAt?: number | string;
+  durationMs?: number;
   peers?: ManifestPeer[] | Record<string, Omit<ManifestPeer, 'peerId'> & { peerId?: string }>;
   tracks?: ManifestTrack[];
+  audioMix?: { file?: string };
+  composite?: { file?: string; durationMs?: number };
+  thumbnail?: { file?: string };
 }
 
 export interface RecordingEventLine {
   type?: string;
   event?: string;
+  /** `mediasoup-recorder:1` monotonic ms since `recording.started` */
+  t?: number;
+  /** `mediasoup-recorder:1` sender wall-clock epoch ms */
+  at?: number | string;
   timestamp?: number | string;
   ts?: number | string;
   startedAt?: number | string;
@@ -55,11 +85,15 @@ export interface RecordingEventLine {
   trackOffsetMs?: number;
   peerId?: string;
   participantId?: string;
+  userId?: string;
   displayName?: string;
+  name?: string;
   role?: string;
+  userType?: string;
   trackId?: string;
   kind?: string;
   source?: string;
+  codec?: string;
   file?: string;
   path?: string;
   key?: string;

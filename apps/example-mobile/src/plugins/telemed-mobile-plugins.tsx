@@ -1,5 +1,6 @@
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import {
+  ActivityIndicator,
   MeetIcon,
   Pressable,
   ScrollView,
@@ -7,9 +8,11 @@ import {
   TextInput,
   View,
   createThemedStyles,
+  openExternalUrl,
   useChat,
   useMeetSelector,
   useMobileMeetTheme,
+  useRNPrimitives,
   type GuardResult,
   type MeetingPlugin,
   type MeetingPluginContext,
@@ -540,24 +543,551 @@ export function createTelemedConsentGuardPlugin(
 // Post-call visit summary
 // ============================================================================
 
-/** Summary preview in the `postcall` slot: prescriptions, shared files and vitals on file. */
+export type VisitSummaryStatus =
+  | 'idle'
+  | 'recording'
+  | 'composing'
+  | 'transcribing'
+  | 'ready'
+  | 'failed';
+
+export interface VisitSoapNote {
+  readonly subjective: string;
+  readonly objective: string;
+  readonly assessment: string;
+  readonly plan: string;
+  readonly provider?: string;
+  readonly generatedAt?: number;
+}
+
+export interface VisitTranscriptLine {
+  readonly id: string;
+  readonly speaker: string;
+  readonly role?: string;
+  readonly text: string;
+}
+
+export interface LiveVisitSummarySnapshot {
+  readonly status: VisitSummaryStatus;
+  readonly soap: VisitSoapNote | null;
+  readonly transcriptLines: readonly VisitTranscriptLine[];
+  readonly recordingUrl: string | null;
+  readonly errorMessage: string | null;
+}
+
+const DEFAULT_SUMMARY_POLL_MS = 3_000;
+const DEFAULT_SUMMARY_MAX_POLL_MS = 60_000;
+
+const PROCESSING_STATUSES: ReadonlySet<VisitSummaryStatus> = new Set([
+  'recording',
+  'composing',
+  'transcribing',
+]);
+
+const KNOWN_SUMMARY_STATUSES: ReadonlySet<string> = new Set<VisitSummaryStatus>([
+  'idle',
+  'recording',
+  'composing',
+  'transcribing',
+  'ready',
+  'failed',
+]);
+
+const SOAP_SECTIONS: readonly (readonly [label: string, key: keyof Pick<VisitSoapNote, 'subjective' | 'objective' | 'assessment' | 'plan'>])[] = [
+  ['Subjective', 'subjective'],
+  ['Objective', 'objective'],
+  ['Assessment', 'assessment'],
+  ['Plan', 'plan'],
+];
+
+/** Strictly permits `https://` URLs before invoking `Linking.openURL`. */
+export function isSafeHttpsUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
+}
+
+function firstString(...values: readonly unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+  return null;
+}
+
+function extractSoapNote(value: unknown): VisitSoapNote | null {
+  const obj = asRecord(value);
+  if (!obj) return null;
+  const subjective = firstString(obj.subjective);
+  const objective = firstString(obj.objective);
+  const assessment = firstString(obj.assessment);
+  const plan = firstString(obj.plan);
+  if (!subjective && !objective && !assessment && !plan) return null;
+  return {
+    subjective: subjective ?? '',
+    objective: objective ?? '',
+    assessment: assessment ?? '',
+    plan: plan ?? '',
+    ...(typeof obj.provider === 'string' ? { provider: obj.provider } : {}),
+    ...(typeof obj.generatedAt === 'number' ? { generatedAt: obj.generatedAt } : {}),
+  };
+}
+
+function extractTranscriptLines(
+  rawSegments: unknown,
+  fullText: string | null,
+): readonly VisitTranscriptLine[] {
+  if (Array.isArray(rawSegments)) {
+    const lines: VisitTranscriptLine[] = [];
+    for (let i = 0; i < rawSegments.length; i += 1) {
+      const seg = asRecord(rawSegments[i]);
+      const text = firstString(seg?.text);
+      if (!seg || !text) continue;
+      const role = typeof seg.role === 'string' ? seg.role : undefined;
+      const speaker =
+        firstString(seg.displayName, seg.speaker) ??
+        (role === 'doctor' ? 'Doctor' : role === 'patient' ? 'Patient' : 'Speaker');
+      lines.push({
+        id: firstString(seg.id) ?? `seg-${i}`,
+        speaker,
+        ...(role ? { role } : {}),
+        text,
+      });
+    }
+    if (lines.length > 0) return lines;
+  }
+
+  if (!fullText) return [];
+  return fullText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line, index) => {
+      const colonIdx = line.indexOf(':');
+      if (colonIdx > 0 && colonIdx < 48) {
+        const speaker = line.slice(0, colonIdx).trim();
+        const text = line.slice(colonIdx + 1).trim();
+        if (speaker && text) {
+          const lower = speaker.toLowerCase();
+          const role =
+            lower.startsWith('dr.') || lower.includes('doctor') || lower.includes('clinician')
+              ? 'doctor'
+              : undefined;
+          return { id: `line-${index}`, speaker, ...(role ? { role } : {}), text };
+        }
+      }
+      return { id: `line-${index}`, speaker: 'Transcript', text: line };
+    });
+}
+
+export function parseVisitSummaryResponse(raw: unknown): LiveVisitSummarySnapshot {
+  const root = asRecord(raw);
+  const summaryObj = asRecord(root?.summary);
+  const transcriptObj = asRecord(root?.transcript);
+  const recordingObj = asRecord(root?.recording);
+  const artifactObj = asRecord(root?.artifact);
+  const soap = extractSoapNote(summaryObj) ?? extractSoapNote(root);
+
+  const rawStatus = firstString(root?.status, summaryObj?.status);
+  const status: VisitSummaryStatus =
+    rawStatus && KNOWN_SUMMARY_STATUSES.has(rawStatus)
+      ? (rawStatus as VisitSummaryStatus)
+      : soap
+        ? 'ready'
+        : 'idle';
+
+  const fullText = firstString(
+    summaryObj?.transcriptFullText,
+    transcriptObj?.fullText,
+    root?.transcriptFullText,
+  );
+  const rawSegments =
+    transcriptObj?.segments ??
+    root?.segments ??
+    summaryObj?.segments ??
+    asRecord(summaryObj?.transcript)?.segments;
+  const transcriptLines = extractTranscriptLines(rawSegments, fullText);
+
+  const recordingUrl = firstString(
+    root?.recordingUrl,
+    recordingObj?.downloadUrl,
+    recordingObj?.url,
+    recordingObj?.artifactUrl,
+    root?.artifactUrl,
+    artifactObj?.downloadUrl,
+    artifactObj?.url,
+    summaryObj?.recordingUrl,
+    summaryObj?.recordingDownloadUrl,
+    summaryObj?.artifactUrl,
+  );
+
+  const errorMessage = firstString(root?.error, root?.errorMessage, summaryObj?.error);
+
+  return {
+    status,
+    soap,
+    transcriptLines,
+    recordingUrl,
+    errorMessage,
+  };
+}
+
+function describeProcessingStatus(status: VisitSummaryStatus | null): string {
+  switch (status) {
+    case 'recording':
+      return 'Finalizing visit recording…';
+    case 'composing':
+      return 'Composing recording & drafting clinical summary…';
+    case 'transcribing':
+    default:
+      return 'Transcribing & drafting clinical summary…';
+  }
+}
+
+/**
+ * Post-call summary in the `postcall` slot.
+ *
+ * When `ctx.metadata.apiBaseUrl` is configured, polls `GET /api/visits/:visitId/summary`
+ * (authenticated via `Bearer ${authToken}`) every 3s while processing (up to 60s) and renders:
+ * - Live processing status
+ * - Structured SOAP note (Subjective, Objective, Assessment, Plan)
+ * - Collapsible Doctor / Patient transcript
+ * - HTTPS-guarded "Open Recording" action when an artifact URL is available
+ *
+ * When `apiBaseUrl` is omitted, cleanly renders the local offline summary.
+ */
 export function createVisitSummaryPlugin(options: {
   readonly appointment: ScheduledVisitAppointment;
   readonly log: PrescriptionLog;
+  readonly pollIntervalMs?: number;
+  readonly maxPollMs?: number;
 }): MeetingPlugin {
   const { appointment, log } = options;
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_SUMMARY_POLL_MS;
+  const maxPollMs = options.maxPollMs ?? DEFAULT_SUMMARY_MAX_POLL_MS;
 
-  function VisitSummary(_props: PluginComponentProps): ReactNode {
+  function VisitSummary({ ctx }: PluginComponentProps): ReactNode {
     const styles = useStyles();
+    const { tokens } = useMobileMeetTheme();
+    const primitives = useRNPrimitives();
     const { messages } = useChat();
     const prescriptions = useSyncExternalStore(log.subscribe, log.getSnapshot, log.getSnapshot);
     const files = messages.flatMap((message) => message.attachments);
+
+    const apiBaseUrl =
+      typeof ctx.metadata.apiBaseUrl === 'string'
+        ? ctx.metadata.apiBaseUrl.trim().replace(/\/+$/, '')
+        : '';
+    const visitId =
+      typeof ctx.metadata.visitId === 'string' && ctx.metadata.visitId.trim()
+        ? ctx.metadata.visitId.trim()
+        : appointment.visitId;
+    const authToken =
+      typeof ctx.metadata.authToken === 'string' && ctx.metadata.authToken.trim()
+        ? ctx.metadata.authToken.trim()
+        : undefined;
+
+    const [liveData, setLiveData] = useState<LiveVisitSummarySnapshot | null>(null);
+    const [loading, setLoading] = useState<boolean>(Boolean(apiBaseUrl));
+    const [fetchError, setFetchError] = useState<string | null>(null);
+    const [pollTimedOut, setPollTimedOut] = useState(false);
+    const [pollCycle, setPollCycle] = useState(0);
+    const [transcriptOpen, setTranscriptOpen] = useState(false);
+    const [openingRecording, setOpeningRecording] = useState(false);
+    const [recordingError, setRecordingError] = useState<string | null>(null);
+    const ctxRef = useRef(ctx);
+    ctxRef.current = ctx;
+
+    useEffect(() => {
+      if (!apiBaseUrl) {
+        setLiveData(null);
+        setLoading(false);
+        setFetchError(null);
+        setPollTimedOut(false);
+        return;
+      }
+
+      let cancelled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let controller: AbortController | null = null;
+      const startedAt = Date.now();
+      const hadRecordingAtStart = ctxRef.current.state.recording.status !== 'idle';
+
+      setLoading(true);
+      setFetchError(null);
+      setPollTimedOut(false);
+
+      const scheduleNext = () => {
+        if (cancelled) return;
+        const elapsed = Date.now() - startedAt;
+        if (elapsed + pollIntervalMs > maxPollMs) {
+          setPollTimedOut(true);
+          return;
+        }
+        timer = setTimeout(() => {
+          void pollOnce();
+        }, pollIntervalMs);
+      };
+
+      const pollOnce = async () => {
+        if (cancelled) return;
+        controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        try {
+          const headers: Record<string, string> = { Accept: 'application/json' };
+          if (authToken) headers.Authorization = `Bearer ${authToken}`;
+          const res = await fetch(
+            `${apiBaseUrl}/api/visits/${encodeURIComponent(visitId)}/summary`,
+            {
+              method: 'GET',
+              headers,
+              ...(controller ? { signal: controller.signal } : {}),
+            },
+          );
+          if (cancelled) return;
+
+          if (res.status === 404) {
+            const hadRecording =
+              hadRecordingAtStart || ctxRef.current.state.recording.status !== 'idle';
+            if (hadRecording) {
+              setLiveData({
+                status: 'transcribing',
+                soap: null,
+                transcriptLines: [],
+                recordingUrl: null,
+                errorMessage: null,
+              });
+              setLoading(false);
+              scheduleNext();
+            } else {
+              setLiveData({
+                status: 'idle',
+                soap: null,
+                transcriptLines: [],
+                recordingUrl: null,
+                errorMessage: null,
+              });
+              setLoading(false);
+            }
+            return;
+          }
+
+          if (!res.ok) {
+            setFetchError(`Unable to load clinical summary (HTTP ${res.status}).`);
+            setLoading(false);
+            return;
+          }
+
+          const payload: unknown = await res.json();
+          if (cancelled) return;
+          const parsed = parseVisitSummaryResponse(payload);
+          setLiveData(parsed);
+          setFetchError(parsed.errorMessage);
+          setLoading(false);
+
+          if (PROCESSING_STATUSES.has(parsed.status)) {
+            scheduleNext();
+          }
+        } catch (err) {
+          if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
+          setFetchError(
+            err instanceof Error && err.message
+              ? err.message
+              : 'Unable to reach clinical summary service.',
+          );
+          setLoading(false);
+        }
+      };
+
+      void pollOnce();
+
+      return () => {
+        cancelled = true;
+        if (timer !== null) clearTimeout(timer);
+        controller?.abort();
+      };
+    }, [apiBaseUrl, visitId, authToken, pollCycle]);
+
+    const isProcessing =
+      Boolean(apiBaseUrl) &&
+      (loading || (liveData !== null && PROCESSING_STATUSES.has(liveData.status)));
+    const safeRecordingUrl =
+      liveData?.recordingUrl && isSafeHttpsUrl(liveData.recordingUrl)
+        ? liveData.recordingUrl
+        : null;
+
+    const handleOpenRecording = async () => {
+      const targetUrl = liveData?.recordingUrl;
+      if (!targetUrl || !isSafeHttpsUrl(targetUrl)) {
+        setRecordingError('Blocked unsafe recording link. Only HTTPS URLs are allowed.');
+        return;
+      }
+      setOpeningRecording(true);
+      setRecordingError(null);
+      try {
+        const linking = primitives.Linking;
+        if (linking?.openURL) {
+          await linking.openURL(targetUrl);
+        } else {
+          const opened = await openExternalUrl(targetUrl);
+          if (!opened) {
+            setRecordingError('Unable to open recording on this device.');
+          }
+        }
+      } catch {
+        setRecordingError('Could not open the recording link. Try again.');
+      } finally {
+        setOpeningRecording(false);
+      }
+    };
+
+    const restartPolling = () => setPollCycle((count) => count + 1);
 
     return (
       <View style={styles.summary} testID="telemed-visit-summary">
         <Text style={styles.summaryPeople}>
           {appointment.patientName} with {appointment.clinicianName}
         </Text>
+
+        {apiBaseUrl !== '' && (
+          <View style={styles.section} testID="telemed-live-summary">
+            {isProcessing && (
+              <View
+                style={styles.processingCard}
+                accessibilityLiveRegion="polite"
+                testID="telemed-summary-processing"
+              >
+                <ActivityIndicator size="small" color={tokens.colors.accent} />
+                <View style={styles.grow}>
+                  <Text style={styles.processingTitle}>
+                    {describeProcessingStatus(liveData?.status ?? null)}
+                  </Text>
+                  <Text style={styles.rowDetail}>
+                    {pollTimedOut
+                      ? 'Still processing on the server. Tap refresh to check again.'
+                      : 'Updates automatically as soon as your clinical note is ready.'}
+                  </Text>
+                </View>
+                {pollTimedOut && (
+                  <Pressable
+                    onPress={restartPolling}
+                    style={({ pressed }) => [styles.inlineBtn, pressed && styles.pressed]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Refresh clinical summary"
+                    testID="telemed-summary-refresh-btn"
+                  >
+                    <Text style={styles.inlineBtnText}>Refresh</Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
+
+            {fetchError && !isProcessing && (
+              <View style={[styles.status, styles.statusFailed]} testID="telemed-summary-error">
+                <Text style={[styles.statusText, styles.statusTextFailed]}>{fetchError}</Text>
+                <Pressable
+                  onPress={restartPolling}
+                  style={({ pressed }) => [styles.retryLink, pressed && styles.pressed]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Retry loading clinical summary"
+                  testID="telemed-summary-retry-btn"
+                >
+                  <Text style={[styles.statusText, styles.statusTextFailed]}>Try again</Text>
+                </Pressable>
+              </View>
+            )}
+
+            {liveData?.soap && (
+              <View style={styles.section} testID="telemed-soap-note">
+                <Text style={styles.sectionTitle}>Clinical SOAP note</Text>
+                <View style={styles.group}>
+                  {SOAP_SECTIONS.map(([label, key], index) => (
+                    <View
+                      key={key}
+                      style={[styles.groupRow, index > 0 && styles.groupDivider]}
+                      testID={`telemed-soap-${key}`}
+                    >
+                      <Text style={styles.soapHeading}>{label}</Text>
+                      <Text style={styles.soapBody}>{liveData.soap![key]}</Text>
+                    </View>
+                  ))}
+                </View>
+                <Text style={styles.rowDetail}>
+                  Drafted from the visit transcript. Review before signing.
+                </Text>
+              </View>
+            )}
+
+            {liveData && liveData.transcriptLines.length > 0 && (
+              <View style={styles.section} testID="telemed-transcript-section">
+                <Pressable
+                  onPress={() => setTranscriptOpen((open) => !open)}
+                  style={({ pressed }) => [styles.transcriptHeader, pressed && styles.pressed]}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: transcriptOpen }}
+                  accessibilityLabel={
+                    transcriptOpen ? 'Hide visit transcript' : 'Show visit transcript'
+                  }
+                  testID="telemed-transcript-toggle"
+                >
+                  <Text style={styles.sectionTitle}>
+                    Visit transcript ({liveData.transcriptLines.length})
+                  </Text>
+                  <Text style={styles.transcriptToggleText}>
+                    {transcriptOpen ? 'Hide' : 'Show'}
+                  </Text>
+                </Pressable>
+                {transcriptOpen && (
+                  <View style={styles.group} testID="telemed-transcript-body">
+                    {liveData.transcriptLines.map((line, index) => (
+                      <View
+                        key={line.id}
+                        style={[styles.groupRow, index > 0 && styles.groupDivider]}
+                      >
+                        <Text
+                          style={[
+                            styles.transcriptSpeaker,
+                            line.role === 'doctor' && styles.transcriptDoctor,
+                          ]}
+                        >
+                          {line.speaker}
+                        </Text>
+                        <Text style={styles.soapBody}>{line.text}</Text>
+                      </View>
+                    ))}
+                  </View>
+                )}
+              </View>
+            )}
+
+            {safeRecordingUrl && (
+              <View style={styles.section}>
+                <Button
+                  tone="secondary"
+                  label={openingRecording ? 'Opening recording…' : 'Open Recording'}
+                  disabled={openingRecording}
+                  onPress={() => void handleOpenRecording()}
+                  testID="telemed-open-recording-btn"
+                />
+                {recordingError && (
+                  <Text
+                    style={[styles.rowDetail, styles.statusTextFailed]}
+                    testID="telemed-recording-error"
+                  >
+                    {recordingError}
+                  </Text>
+                )}
+              </View>
+            )}
+          </View>
+        )}
 
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>Prescriptions</Text>
@@ -727,4 +1257,32 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
     backgroundColor: colors.surface,
   },
   summaryPeople: { ...typography.headline, color: colors.text },
+  processingCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 14,
+    borderRadius: radii.medium,
+    backgroundColor: colors.accentSoft,
+  },
+  processingTitle: { ...typography.label, color: colors.accentText },
+  inlineBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radii.pill,
+    backgroundColor: colors.surface,
+  },
+  inlineBtnText: { ...typography.caption, fontWeight: '700', color: colors.accentText },
+  retryLink: { marginTop: 6, alignSelf: 'flex-start' },
+  soapHeading: { ...typography.label, color: colors.accentText, marginBottom: 2 },
+  soapBody: { ...typography.body, color: colors.text },
+  transcriptHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 4,
+  },
+  transcriptToggleText: { ...typography.label, color: colors.accentText },
+  transcriptSpeaker: { ...typography.label, color: colors.textMuted, marginBottom: 2 },
+  transcriptDoctor: { color: colors.accentText },
 }));

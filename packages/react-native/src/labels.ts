@@ -34,6 +34,11 @@ export interface MobileMeetLabels {
   readonly muted: string;
   readonly cameraOff: string;
   readonly swapViews: string;
+  readonly switchToGallery: string;
+  readonly switchToSpeaker: string;
+  readonly pinned: string;
+  readonly pinParticipant: (name: string) => string;
+  readonly unpinParticipant: (name: string) => string;
   readonly moreParticipants: (count: number) => string;
   readonly networkQuality: (level: 'good' | 'fair' | 'poor' | 'unknown') => string;
   readonly reconnectingBanner: string;
@@ -204,6 +209,11 @@ export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<Mobile
   muted: 'Muted',
   cameraOff: 'Camera off',
   swapViews: 'Swap video views',
+  switchToGallery: 'Gallery view',
+  switchToSpeaker: 'Speaker view',
+  pinned: 'Pinned',
+  pinParticipant: (name) => `Pin ${name}`,
+  unpinParticipant: (name) => `Unpin ${name}`,
   moreParticipants: (count) => `+${count} more`,
   networkQuality: (level) => `Network quality ${level}`,
   reconnectingBanner: 'Connection changed. Reconnecting your audio and video…',

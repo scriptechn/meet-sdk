@@ -27,6 +27,13 @@ export interface PlainTransportInfo {
   srtpParameters?: Record<string, unknown>;
 }
 
+export interface MediaAudioLevelsEvent {
+  readonly roomId: string;
+  readonly activeSpeakerPeerId: string | null;
+  readonly volume?: number;
+  readonly levels: Record<string, number>;
+}
+
 /**
  * Abstraction over the Media Plane.
  * Implemented by:
@@ -139,6 +146,7 @@ export interface MediaPlaneDriver {
   }): Promise<{ pipedProducerId: string }>;
 
   onNodeLost?(handler: (nodeId: string) => void): () => void;
+  onAudioLevels?(handler: (event: MediaAudioLevelsEvent) => void): () => void;
   close(): Promise<void>;
 }
 

@@ -1,6 +1,6 @@
 # Deploying `@scriptechn/meet-sdk` in 5 Minutes
 
-Deploy the full **Telemedicine Web UI + Stateless NestJS API + Real C++ Mediasoup SFU + Redis + MinIO S3 + Optional TURN & Recording** stack on any Linux VPS (Hetzner, DigitalOcean, AWS EC2, Azure VM) with automatic Let's Encrypt HTTPS.
+Deploy the full **Telemedicine Web UI + Stateless NestJS API + Real C++ Mediasoup SFU + Redis + SeaweedFS S3 + Optional TURN, Recording (`mediasoup-recorder:1`), Self-Hosted Whisper STT & AI SOAP** stack on any Linux VPS (Hetzner, DigitalOcean, AWS EC2, Azure VM) with automatic Let's Encrypt HTTPS.
 
 ---
 
@@ -10,13 +10,14 @@ Deploy the full **Telemedicine Web UI + Stateless NestJS API + Real C++ Mediasou
   - `https://<MEET_DOMAIN>/` → Built Telemedicine Web UI (served directly from the API container)
   - `https://<MEET_DOMAIN>/api/*` → Stateless Telemedicine REST API
   - `wss://<MEET_DOMAIN>/meet-ws` → Stateless Meeting Signaling + Encrypted Chat WebSocket
-  - `https://<S3_PUBLIC_DOMAIN>/` → MinIO S3 proxy for direct browser/mobile presigned PUT/GET uploads
+  - `https://<S3_PUBLIC_DOMAIN>/` → SeaweedFS S3 proxy (`seaweedfs:8333`) for direct browser/mobile presigned PUT/GET uploads and recording downloads
 - **API (`api:3001`, `MEDIA_MODE=remote`)** — 100% stateless NestJS control plane + pre-built Vite Web UI bundle. Scale horizontally with `--scale api=3`.
 - **Media Worker (`network_mode: host`)** — Real C++ `mediasoup-worker` SFU handling UDP/TCP DTLS-SRTP media (`40000-40500`) with Redis RPC and `SIGTERM` graceful drain (`stop_grace_period: 60s`).
 - **Redis (`127.0.0.1:6379`)** — Ephemeral password-protected room state, locks, pub/sub, and worker heartbeats (AOF/RDB disabled). Never exposed to the public internet.
-- **MinIO (`127.0.0.1:9000` + Caddy HTTPS)** — S3-compatible bucket (`telemed-meet`, private, CORS configured for browser/mobile presigned PUT).
+- **SeaweedFS 4.57 (`127.0.0.1:8333` + Caddy HTTPS)** — S3-compatible object storage with generated `s3.json` credentials, private bucket (`telemed-meet`, initialized idempotently by `s3-init`), and browser CORS configured for direct presigned PUT/GET.
 - **coturn (`--profile turn`)** — Ephemeral HMAC-SHA1 (`use-auth-secret`) TURN/TURNS relay with strict SSRF IP filtering.
-- **Recorder (`--profile recording`)** — `ghcr.io/scriptechn/mediasoup-recorder:1` capturing per-participant tracks + `events.jsonl` to S3 for speaker-attributed transcription.
+- **Recorder (`--profile recording`)** — `ghcr.io/scriptechn/mediasoup-recorder:1` (control port `:3100`, RTP/RTCP `41000-41999`, spool volume `/spool`) capturing per-participant `.webm` tracks + `events.jsonl` + `manifest.json`, composing `composite.mp4` + `audio.m4a` + `thumbnail.jpg` to SeaweedFS S3, and publishing status events to Redis `0:recording-events`.
+- **Whisper (`--profile recording` or `--profile whisper`)** — Self-hosted `fedirz/faster-whisper-server:latest-cpu` exposing OpenAI-compatible `/v1/audio/transcriptions` on internal `http://whisper:8000/v1` (with persistent Hugging Face model cache).
 
 ---
 
@@ -31,7 +32,7 @@ Point both hostnames to your VPS public IPv4 address (`PUBLIC_IP`):
 | `A` | `meet.yourdomain.com` | `<YOUR_VPS_PUBLIC_IP>` |
 | `A` | `s3.yourdomain.com` | `<YOUR_VPS_PUBLIC_IP>` |
 
-*(If using external AWS S3 / Cloudflare R2 instead of bundled MinIO, you only need `meet.yourdomain.com`.)*
+*(If using external AWS S3 / Cloudflare R2 instead of bundled SeaweedFS, you only need `meet.yourdomain.com`.)*
 
 ### 1.2 Open Firewall Ports
 
@@ -46,6 +47,8 @@ Open these ports in your cloud firewall / Security Group and `ufw`:
 | `3478/udp` + `3478/tcp` | coturn STUN/TURN | If `--profile turn` |
 | `5349/tcp` | coturn TURNS (TLS) | If `--profile turn` |
 | `50000-55000/udp` | coturn relay media range | If `--profile turn` |
+
+*(Note: Recorder RTP ports `41000-41999/udp` and control port `3100/tcp` stay strictly on loopback `127.0.0.1` on a single-VPS deploy and do NOT need to be opened publicly.)*
 
 Example with Ubuntu `ufw`:
 
@@ -78,8 +81,8 @@ cp deploy/.env.example deploy/.env
 Generate fresh production secrets and edit `deploy/.env`:
 
 ```bash
-# Generate 4 random 256-bit secrets:
-for name in VISIT_TOKEN_SECRET STORAGE_SIGNING_SECRET REDIS_PASSWORD MINIO_ROOT_PASSWORD TURN_SECRET RECORDER_SECRET; do
+# Generate random 256-bit secrets:
+for name in VISIT_TOKEN_SECRET STORAGE_SIGNING_SECRET REDIS_PASSWORD S3_SECRET_ACCESS_KEY TURN_SECRET RECORDER_SECRET; do
   echo "$name=$(openssl rand -hex 32)"
 done
 ```
@@ -87,12 +90,16 @@ done
 Update `deploy/.env` with:
 - `MEET_DOMAIN=meet.yourdomain.com`
 - `S3_PUBLIC_DOMAIN=s3.yourdomain.com`
-- `S3_ENDPOINT=https://s3.yourdomain.com`
+- `S3_ENDPOINT=http://seaweedfs:8333` (internal fast S3 traffic) and `S3_PUBLIC_ENDPOINT=https://s3.yourdomain.com` (browser/mobile presigned URLs)
 - `CORS_ALLOWED_ORIGINS=https://meet.yourdomain.com`
 - `S3_CORS_ALLOWED_ORIGINS=https://meet.yourdomain.com`
 - `ACME_EMAIL=you@yourdomain.com`
 - `PUBLIC_IP=<YOUR_VPS_PUBLIC_IP>`
-- Your generated secrets (`S3_SECRET_ACCESS_KEY` must match `MINIO_ROOT_PASSWORD` when using bundled MinIO)
+- Your generated secrets
+- Optional transcription / AI SOAP keys:
+  - **Self-hosted Whisper (zero API keys!)**: keep `WHISPER_BASE_URL=http://whisper:8000/v1` and `WHISPER_MODEL=Systran/faster-whisper-tiny` (started automatically with `--profile recording`)
+  - **Cloud STT**: set `DEEPGRAM_API_KEY` (highest priority, `nova-3-medical`) OR `OPENAI_API_KEY` (clear `WHISPER_BASE_URL` for OpenAI Cloud Whisper)
+  - **AI SOAP LLM refinement**: set `LLM_API_KEY` (or `OPENAI_API_KEY`) + optional `LLM_API_BASE_URL` & `LLM_MODEL` (`gpt-4o-mini`); when unset, structured SOAP notes are synthesized directly from the real transcribed Doctor & Patient segments.
 
 Bring up the core stack:
 
@@ -100,7 +107,7 @@ Bring up the core stack:
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-Or enable **TURN** and **Recording** as well:
+Or enable **TURN**, **Recording (`mediasoup-recorder:1`)**, and **Self-Hosted Whisper STT** in one command:
 
 ```bash
 docker compose -f deploy/docker-compose.yml --profile turn --profile recording up -d --build
@@ -113,10 +120,10 @@ curl -fsS https://meet.yourdomain.com/api/health
 # {"ok":true,"service":"telemedicine-nestjs-api","mediaMode":"remote","storageMode":"s3","wsPath":"/meet-ws"}
 ```
 
-Check media worker logs to confirm the real C++ `mediasoup-worker` registered in Redis:
+Check media worker & recorder logs:
 
 ```bash
-docker compose -f deploy/docker-compose.yml logs -f media-worker
+docker compose -f deploy/docker-compose.yml logs -f media-worker recorder whisper
 ```
 
 > **Production Security Note:**
@@ -130,7 +137,7 @@ docker compose -f deploy/docker-compose.yml logs -f media-worker
 ### Desktop Web (Doctor)
 1. Open `https://meet.yourdomain.com/` in Chrome, Safari, or Firefox.
 2. Select **Doctor**, keep Visit ID `visit-101`, leave **API Base URL** empty (same-origin HTTPS + WSS!), and click **Enter Consultation Pre-Join**.
-3. Grant camera/microphone access and join the visit.
+3. Grant camera/microphone access, join the visit, and click **Record** to test live `mediasoup-recorder:1` → SeaweedFS S3 → Whisper STT → Clinical SOAP Summary (`GET /api/visits/visit-101/summary` returns presigned download links for `composite.mp4`, `audio.m4a`, `thumbnail.jpg`, and the speaker-attributed SOAP note!).
 
 ### Mobile Expo / React Native App (Patient)
 Point your React Native / Expo app to your live WSS signaling endpoint:

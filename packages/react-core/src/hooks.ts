@@ -321,6 +321,15 @@ export function useActiveSpeaker(): string | null {
   return useMeetSelector(selectActiveSpeaker);
 }
 
+/** Subscribes ONLY to a single peer's live normalized voice activity level (`0..1`). */
+export function useAudioLevel(peerId: string | undefined): number {
+  const selector = useCallback(
+    (state: MeetClientState): number => (peerId ? (state.audioLevels[peerId] ?? 0) : 0),
+    [peerId],
+  );
+  return useMeetSelector(selector);
+}
+
 /** Subscribes ONLY to a single consumer's numeric quality score (`0..10`). */
 export function useConsumerScore(consumerId: string | undefined): number | undefined {
   const selector = useCallback(

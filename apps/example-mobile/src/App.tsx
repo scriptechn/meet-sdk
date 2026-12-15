@@ -216,6 +216,7 @@ export function TelemedMobileApp({
   const [role, setRole] = useState<VisitRole>('patient');
   const [serverUrl, setServerUrl] = useState<string>(initialApiBaseUrl ?? '');
   const [visitIdInput, setVisitIdInput] = useState<string>(appointment.visitId);
+  const [authToken, setAuthToken] = useState<string | null>(null);
   const [homeError, setHomeError] = useState<string | null>(null);
   const [visit, setVisit] = useState<ActiveVisit | null>(null);
   const [ringing, setRinging] = useState<RingingCall | null>(null);
@@ -287,13 +288,20 @@ export function TelemedMobileApp({
     [appointment, consent, documentPicker, prescriptions],
   );
 
+  const normalizedApiBaseUrl = serverUrl.trim() ? normalizeBaseUrl(serverUrl) : '';
+  const activeVisitId = visit?.joinOptions.roomId ?? activeRoomId;
+  const effectiveAuthToken = authToken ?? visit?.joinOptions.token ?? undefined;
+
   const metadata = useMemo(
     () => ({
       appointmentId: appointment.visitId,
+      visitId: activeVisitId,
+      ...(normalizedApiBaseUrl ? { apiBaseUrl: normalizedApiBaseUrl } : {}),
+      ...(effectiveAuthToken ? { authToken: effectiveAuthToken } : {}),
       specialty: appointment.specialty,
       patientVitals: appointment.patientVitals,
     }),
-    [appointment],
+    [appointment, activeVisitId, normalizedApiBaseUrl, effectiveAuthToken],
   );
 
   const openVisit = useCallback(
@@ -317,6 +325,7 @@ export function TelemedMobileApp({
         roomId: appointment.roomId,
         token: appointment.tokens?.patient ?? appointment.token,
       });
+      setAuthToken(target.token);
       prescriptions.clear();
       return openVisit({
         joinOptions: { ...target, audio: true, video: snapshot.mediaType === 'video' },
@@ -364,10 +373,12 @@ export function TelemedMobileApp({
   }> => {
     const cleanServer = serverUrl.trim();
     if (!cleanServer) {
+      setAuthToken(fallbackToken);
       return { roomId: activeRoomId, token: fallbackToken };
     }
     const displayName = role === 'doctor' ? appointment.clinicianName : appointment.patientName;
     const minted = await mintVisitTokenFromApi(cleanServer, activeRoomId, { role, displayName });
+    setAuthToken(minted.token);
     return { roomId: minted.visitId, token: minted.token };
   }, [activeRoomId, appointment.clinicianName, appointment.patientName, fallbackToken, role, serverUrl]);
 
@@ -480,6 +491,7 @@ export function TelemedMobileApp({
   const closeVisit = () => {
     const callId = visit?.callId;
     setVisit(null);
+    setAuthToken(null);
     if (callId) void callKit?.end(callId, 'local-ended');
   };
 

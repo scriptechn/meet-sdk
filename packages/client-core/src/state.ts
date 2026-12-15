@@ -114,6 +114,7 @@ export interface MeetClientState {
   readonly screenSharing: boolean;
   readonly noiseSuppressionEnabled: boolean;
   readonly activeSpeakerPeerId: string | null;
+  readonly audioLevels: Readonly<Record<string, number>>;
   readonly consumerScores: Readonly<Record<string, ConsumerScore>>;
   readonly recording: MeetingRecordingState;
   readonly messages: readonly ChatMessage[];
@@ -162,6 +163,7 @@ export function createInitialMeetState(): MeetClientState {
     screenSharing: false,
     noiseSuppressionEnabled: false,
     activeSpeakerPeerId: null,
+    audioLevels: {},
     consumerScores: {},
     recording: {
       status: 'idle',

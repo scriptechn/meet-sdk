@@ -303,6 +303,13 @@ export const WorkerFailoverEventSchema = z.object({
 });
 export type WorkerFailoverEvent = z.infer<typeof WorkerFailoverEventSchema>;
 
+export const ActiveSpeakerEventSchema = z.object({
+  peerId: z.string().nullable(),
+  volume: z.number().optional(),
+  levels: z.record(z.number().min(0).max(1)).optional(),
+});
+export type ActiveSpeakerEvent = z.infer<typeof ActiveSpeakerEventSchema>;
+
 // --- Media Worker Redis RPC Protocol (Control Plane <-> Media Worker) ---
 
 export const MediaNodeHeartbeatSchema = z.object({

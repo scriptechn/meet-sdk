@@ -47,8 +47,13 @@ function isFileNotFoundError(err: unknown): boolean {
 }
 
 function resolveKeyUnderPrefix(prefix: string, fileName: string): string {
-  const cleanPrefix = prefix.replace(/\/+$/, '');
-  return cleanPrefix ? `${cleanPrefix}/${fileName}` : fileName;
+  const cleanPrefix = prefix.replace(/^\/+|\/+$/g, '');
+  const cleanFile = fileName.replace(/^\/+/, '');
+  if (!cleanPrefix) return cleanFile;
+  if (cleanFile === cleanPrefix || cleanFile.startsWith(`${cleanPrefix}/`)) {
+    return cleanFile;
+  }
+  return `${cleanPrefix}/${cleanFile}`;
 }
 
 function detectDominantLanguage(
@@ -76,7 +81,8 @@ function detectDominantLanguage(
  * `TranscriptionPipelineDriver` from `@scriptechn/meet-protocol`.
  *
  * Because each participant's audio is captured as an isolated track with an exact start
- * offset in `events.jsonl`, speaker attribution is 100% accurate with zero diarization errors.
+ * offset in `manifest.json` (`startT`) and `events.jsonl` (`t`), speaker attribution is
+ * 100% accurate with zero diarization errors.
  */
 export function createTranscriptionPipeline(
   config: TranscriptionPipelineConfig,
@@ -115,10 +121,14 @@ export function createTranscriptionPipeline(
 
       const { artifact, storage } = params;
       const languageHint = params.languageHint ?? defaultLanguageHint;
-      const prefix = artifact.prefix.replace(/\/+$/, '');
+      const prefix = artifact.prefix.replace(/^\/+|\/+$/g, '');
 
-      const manifestKey = artifact.manifestKey ?? resolveKeyUnderPrefix(prefix, 'manifest.json');
-      const eventsKey = artifact.eventsKey ?? resolveKeyUnderPrefix(prefix, 'events.jsonl');
+      const manifestKey = artifact.manifestKey
+        ? resolveKeyUnderPrefix(prefix, artifact.manifestKey)
+        : resolveKeyUnderPrefix(prefix, 'manifest.json');
+      const eventsKey = artifact.eventsKey
+        ? resolveKeyUnderPrefix(prefix, artifact.eventsKey)
+        : resolveKeyUnderPrefix(prefix, 'events.jsonl');
 
       const [manifestBytes, eventsBytes] = await Promise.all([
         readOptionalObject(storage, manifestKey),
@@ -141,6 +151,15 @@ export function createTranscriptionPipeline(
         concurrency,
         async (track): Promise<Array<Omit<TranscriptSegment, 'id'>>> => {
           const audioBytes = await storage.getObject(track.storageKey);
+          if (audioBytes.byteLength === 0) {
+            logger?.debug?.('Skipping empty audio track', {
+              recordingId: artifact.recordingId,
+              trackId: track.trackId,
+              storageKey: track.storageKey,
+            });
+            return [];
+          }
+
           const rawSegments = await sttProvider.transcribeTrack({
             recordingId: artifact.recordingId,
             roomId: artifact.roomId,

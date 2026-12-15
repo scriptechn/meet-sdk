@@ -1,4 +1,5 @@
 export * from './MobileVideoTile.js';
+export * from './MobileVoiceBars.js';
 export * from './AudioRouteSheet.js';
 export {
   MobileOverflowSheet,
@@ -9,4 +10,5 @@ export {
 } from './MobilePanelSheet.js';
 export type { MobileSafeAreaInsets } from './MeetingChrome.js';
 export type { PreviewMediaAdapter } from './MeetingPhases.js';
+export type { MobileStageLayoutMode } from './stage-layout.js';
 export * from './MobileMeetingScreen.js';

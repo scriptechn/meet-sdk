@@ -6,6 +6,7 @@ import {
   MediaNodeHeartbeatSchema,
   type CreatedConsumerInfo,
   type CreatedTransportInfo,
+  type MediaAudioLevelsEvent,
   type MediaNodeHeartbeat,
   type MediaWorkerRpcAction,
   type MediaWorkerRpcRequest,
@@ -16,6 +17,7 @@ import {
   DEFAULT_HEARTBEAT_INTERVAL_MS,
   DEFAULT_RPC_TIMEOUT_MS,
   MEDIA_NODE_KEY_PREFIX,
+  mediaAudioLevelsChannel,
   mediaRpcChannel,
   mediaRpcReplyChannel,
 } from './redis-keys.js';
@@ -119,12 +121,58 @@ export async function createRemoteMediaDriver(
   }
 
   const replyChannel = mediaRpcReplyChannel(driverId);
+  const audioLevelsChannel = mediaAudioLevelsChannel(config.keyPrefix);
   const pending = new Map<string, PendingRpc>();
   const nodeLostHandlers = new Set<(nodeId: string) => void>();
+  const audioLevelHandlers = new Set<(event: MediaAudioLevelsEvent) => void>();
   const knownNodeIds = new Set<string>();
   let closed = false;
 
   const onMessage = (channel: string, rawMessage: string) => {
+    if (channel === audioLevelsChannel) {
+      if (audioLevelHandlers.size === 0 || closed) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawMessage);
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object') return;
+      const obj = parsed as Record<string, unknown>;
+      if (typeof obj.roomId !== 'string' || !obj.roomId) return;
+
+      const activeSpeakerPeerId =
+        typeof obj.activeSpeakerPeerId === 'string' ? obj.activeSpeakerPeerId : null;
+      const volume =
+        typeof obj.volume === 'number' && Number.isFinite(obj.volume) ? obj.volume : undefined;
+      const levels: Record<string, number> = {};
+      if (obj.levels && typeof obj.levels === 'object' && !Array.isArray(obj.levels)) {
+        for (const [k, v] of Object.entries(obj.levels as Record<string, unknown>)) {
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            levels[k] = v;
+          }
+        }
+      }
+
+      const event: MediaAudioLevelsEvent = {
+        roomId: obj.roomId,
+        activeSpeakerPeerId,
+        ...(volume !== undefined ? { volume } : {}),
+        levels,
+      };
+      for (const handler of Array.from(audioLevelHandlers)) {
+        try {
+          handler(event);
+        } catch (err) {
+          logger?.error('onAudioLevels handler threw error', {
+            roomId: event.roomId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      return;
+    }
+
     if (channel !== replyChannel) return;
 
     let res: MediaWorkerRpcResponse;
@@ -149,7 +197,7 @@ export async function createRemoteMediaDriver(
   };
 
   subRedis.on('message', onMessage);
-  await subRedis.subscribe(replyChannel);
+  await subRedis.subscribe(replyChannel, audioLevelsChannel);
 
   const readAllLiveHeartbeats = async (): Promise<MediaNodeHeartbeat[]> => {
     const keys = await listNodeKeys(cmdRedis);
@@ -544,6 +592,13 @@ export async function createRemoteMediaDriver(
       };
     },
 
+    onAudioLevels(handler) {
+      audioLevelHandlers.add(handler);
+      return () => {
+        audioLevelHandlers.delete(handler);
+      };
+    },
+
     async close() {
       if (closed) return;
       closed = true;
@@ -560,11 +615,12 @@ export async function createRemoteMediaDriver(
       }
 
       nodeLostHandlers.clear();
+      audioLevelHandlers.clear();
       knownNodeIds.clear();
 
       removeRedisMessageListener(subRedis, onMessage);
       try {
-        await subRedis.unsubscribe(replyChannel);
+        await subRedis.unsubscribe(replyChannel, audioLevelsChannel);
       } catch {
         // Ignore shutdown errors
       }

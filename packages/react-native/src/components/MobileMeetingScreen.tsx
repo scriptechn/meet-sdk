@@ -48,6 +48,10 @@ import {
 import { LobbyView, PostCallView, PrejoinView, type PreviewMediaAdapter } from './MeetingPhases.js';
 import { MeetingStage } from './MeetingStage.js';
 import {
+  resolveEffectiveLayoutMode,
+  type MobileStageLayoutMode,
+} from './stage-layout.js';
+import {
   MobileOverflowSheet,
   MobilePanelSheet,
   renderDefaultPluginError,
@@ -98,6 +102,12 @@ export interface MobileMeetingScreenProps {
   readonly onSelectAudioRoute?: (route: AudioRoute) => void | Promise<void>;
   /** Bottom sheet vs near full-height drawer for `panel.side` (default: `'bottom-sheet'`). */
   readonly panelPresentation?: MobilePanelPresentation;
+  /** Controlled stage layout mode (`'auto'`, `'gallery'`, or `'speaker'`). */
+  readonly layoutMode?: MobileStageLayoutMode;
+  /** Initial uncontrolled stage layout mode (default: `'auto'`). */
+  readonly defaultLayoutMode?: MobileStageLayoutMode;
+  /** Called whenever the user toggles between Gallery and Speaker layout. */
+  readonly onLayoutModeChange?: (mode: MobileStageLayoutMode) => void;
   /**
    * Insets from `react-native-safe-area-context`'s `useSafeAreaInsets()`. Recommended on
    * Android 15+ edge-to-edge. Without it, iOS `SafeAreaView` and the Android status bar height apply.
@@ -168,6 +178,9 @@ function MobileMeetingScreenInner({
   currentAudioRouteId,
   onSelectAudioRoute,
   panelPresentation = 'bottom-sheet',
+  layoutMode: controlledLayoutMode,
+  defaultLayoutMode = 'auto',
+  onLayoutModeChange,
   safeAreaInsets,
   previewMediaAdapter,
   joinOptions,
@@ -198,6 +211,9 @@ function MobileMeetingScreenInner({
 
   const [audioSheetVisible, setAudioSheetVisible] = useState(false);
   const [toolsVisible, setToolsVisible] = useState(false);
+  const [internalLayoutMode, setInternalLayoutMode] =
+    useState<MobileStageLayoutMode>(defaultLayoutMode);
+  const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joiningBusy, setJoiningBusy] = useState(false);
   const [micOn, setMicOn] = useState(joinOptions?.audio ?? false);
@@ -246,6 +262,55 @@ function MobileMeetingScreenInner({
   const remoteParticipants = useMemo(
     () => participants.filter((p) => p.peerId !== me?.peerId),
     [participants, me?.peerId],
+  );
+
+  const activeLayoutMode = controlledLayoutMode ?? internalLayoutMode;
+  const effectivePinnedPeerId = useMemo(
+    () =>
+      pinnedPeerId && participants.some((peer) => peer.peerId === pinnedPeerId)
+        ? pinnedPeerId
+        : null,
+    [pinnedPeerId, participants],
+  );
+  const hasScreenShare = useMemo(
+    () => remoteParticipants.some((peer) => Boolean(remoteStreamsByPeer[peer.peerId]?.screen)),
+    [remoteParticipants, remoteStreamsByPeer],
+  );
+  const effectiveLayout = resolveEffectiveLayoutMode(
+    activeLayoutMode,
+    remoteParticipants.length,
+    hasScreenShare,
+  );
+
+  const onLayoutModeChangeRef = useRef(onLayoutModeChange);
+  onLayoutModeChangeRef.current = onLayoutModeChange;
+  const effectiveLayoutRef = useRef(effectiveLayout);
+  effectiveLayoutRef.current = effectiveLayout;
+  const effectivePinnedRef = useRef(effectivePinnedPeerId);
+  effectivePinnedRef.current = effectivePinnedPeerId;
+
+  const setLayoutMode = useCallback((next: MobileStageLayoutMode) => {
+    setInternalLayoutMode(next);
+    onLayoutModeChangeRef.current?.(next);
+  }, []);
+
+  const handleToggleLayout = useCallback(() => {
+    const next: MobileStageLayoutMode =
+      effectiveLayoutRef.current === 'gallery' ? 'speaker' : 'gallery';
+    if (next === 'gallery') setPinnedPeerId(null);
+    setLayoutMode(next);
+  }, [setLayoutMode]);
+
+  const handleTogglePinPeer = useCallback(
+    (peerId: string) => {
+      if (effectivePinnedRef.current === peerId) {
+        setPinnedPeerId(null);
+        return;
+      }
+      setPinnedPeerId(peerId);
+      setLayoutMode('speaker');
+    },
+    [setLayoutMode],
   );
 
   const currentRoute = useMemo(
@@ -428,6 +493,9 @@ function MobileMeetingScreenInner({
           localTrack={localMedia.localTracks.webcam}
           localStream={localMedia.localStreams.webcam}
           micMuted={localMedia.micMuted}
+          layoutMode={activeLayoutMode}
+          pinnedPeerId={effectivePinnedPeerId}
+          onTogglePinPeer={handleTogglePinPeer}
           showWaiting={connectionState === 'connected'}
           insetTop={topHeight}
           insetBottom={bottomHeight}
@@ -480,6 +548,9 @@ function MobileMeetingScreenInner({
             encrypted={meeting.encryptionActive}
             currentRoute={currentRoute}
             onOpenAudio={openAudioSheet}
+            effectiveLayout={effectiveLayout}
+            showLayoutToggle={participants.length >= 2}
+            onToggleLayout={handleToggleLayout}
           />
           <View style={styles.banners} pointerEvents="box-none" testID="slot-banner-top">
             {connectionState === 'reconnecting' && (

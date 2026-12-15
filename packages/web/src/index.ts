@@ -7,6 +7,33 @@ export {
 } from './web-media-adapter.js';
 
 export {
+  RNNOISE_WORKLET_PROCESSOR_NAME,
+  createRnnoiseAudioProcessor,
+  isAudioWorkletNoiseSuppressionSupported,
+  loadRnnoiseWasmBytes,
+  type RnnoiseAudioProcessorOptions,
+  type WebAudioProcessorFactory,
+  type WebAudioProcessorHandle,
+} from './web-noise-suppression.js';
+
+export {
+  computeGridTileSize,
+  resolveSpotlightKey,
+  resolveStageLayout,
+  type GridTileSize,
+  type ResolveStageLayoutOptions,
+  type StageLayout,
+  type StageLayoutMode,
+  type StageLayoutTile,
+} from './stage-layout.js';
+
+export {
+  VoiceLevelBars,
+  usePeerAudioLevel,
+  type VoiceLevelBarsProps,
+} from './components/VoiceLevelBars.js';
+
+export {
   VideoTile,
   type VideoTileProps,
   type VideoTileSlotExtra,
@@ -77,6 +104,7 @@ export {
   PluginSlot,
   shallowEqual,
   useActiveSpeaker,
+  useAudioLevel,
   useChat,
   useConsumerScore,
   useLocalMedia,

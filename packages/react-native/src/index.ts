@@ -35,6 +35,7 @@ export {
   runBeforeJoinGuards,
   runBeforeRecordingStartGuards,
   useActiveSpeaker,
+  useAudioLevel,
   useChat,
   useConsumerScore,
   useLocalMedia,

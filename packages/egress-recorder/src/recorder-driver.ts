@@ -11,24 +11,35 @@ import {
   type RecordingStopReason,
 } from '@scriptechn/meet-protocol';
 import {
-  DEFAULT_RECORDING_EVENTS_CHANNEL,
   discoverRecorderEndpoint,
   normalizeRecordingArtifact,
+  resolveRecordingEventsChannels,
 } from './discovery.js';
 import type {
   AllocateTrackAck,
   AllocateTrackPayload,
   CaptureEndedPayload,
+  CaptureEventPayload,
   CaptureStartAck,
   CaptureStartPayload,
+  CaptureStopPayload,
   NeedKeyFramePayload,
   RecorderEgressConfig,
+  RecorderNotificationEnvelope,
+  RecorderPeerInfo,
   RecorderRedisCommandClientLike,
   RecorderRedisSubClientLike,
   RecorderSocketFactory,
   RecorderSocketLike,
+  RecorderTrackKind,
+  ReleaseTrackPayload,
   TrackConnectedPayload,
+  WireStopReason,
 } from './types.js';
+
+const RECORDER_VIDEO_CODECS = new Set(['video/vp8', 'video/vp9', 'video/h264']);
+const RECORDER_AUDIO_CODECS = new Set(['audio/opus']);
+const VIDEO_ORIENTATION_EXT_URI = 'urn:3gpp:video-orientation';
 
 interface ActiveTrack {
   trackId: string;
@@ -36,6 +47,7 @@ interface ActiveTrack {
   peerId: string;
   kind: MediaKind;
   source: MediaSource;
+  recorderKind: RecorderTrackKind;
   transportId: string;
   consumerId: string;
 }
@@ -51,10 +63,97 @@ interface ActiveRecordingSession {
   recorderId: string;
   socket: RecorderSocketLike;
   mediaDriver: MediaPlaneDriver;
-  recorderRtpCapabilities?: Record<string, unknown>;
+  recorderRtpCapabilities: Record<string, unknown>;
   tracks: Map<string, ActiveTrack>; // keyed by producerId
   socketCleanups: Array<() => void>;
   stopping: boolean;
+}
+
+interface RtpCodecCapabilityLike {
+  kind?: string;
+  mimeType?: string;
+  clockRate?: number;
+  channels?: number;
+  preferredPayloadType?: number;
+  parameters?: Record<string, unknown>;
+  rtcpFeedback?: Array<{ type: string; parameter?: string }>;
+  [key: string]: unknown;
+}
+
+interface RtpHeaderExtensionLike {
+  uri?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Derives recorder-safe mediasoup RTP capabilities from the router's capabilities,
+ * matching `scriptechn/mediasoup-recorder`'s `docs/mediasoup.md` requirements:
+ * - Only VP8, VP9, H264, and Opus codecs (strictly NO RTX codec!).
+ * - `nack` / `nack pli` / `ccm fir` feedback for video, `nack` for audio
+ *   (NO `transport-cc` or `goog-remb` bandwidth estimation).
+ * - Only `urn:3gpp:video-orientation` header extension.
+ */
+export function buildRecorderRtpCapabilities(
+  routerCapabilities: Record<string, unknown>,
+): Record<string, unknown> {
+  const rawCodecs = Array.isArray(routerCapabilities.codecs)
+    ? (routerCapabilities.codecs as RtpCodecCapabilityLike[])
+    : [];
+
+  const codecs = rawCodecs
+    .filter((c) => {
+      const mime = typeof c?.mimeType === 'string' ? c.mimeType.toLowerCase() : '';
+      return RECORDER_VIDEO_CODECS.has(mime) || RECORDER_AUDIO_CODECS.has(mime);
+    })
+    .map((c) => {
+      const mime = typeof c.mimeType === 'string' ? c.mimeType.toLowerCase() : '';
+      const isVideo = c.kind === 'video' || mime.startsWith('video/');
+      return {
+        ...c,
+        rtcpFeedback: isVideo
+          ? [
+              { type: 'nack' },
+              { type: 'nack', parameter: 'pli' },
+              { type: 'ccm', parameter: 'fir' },
+            ]
+          : [{ type: 'nack' }],
+      };
+    });
+
+  const rawHeaderExtensions = Array.isArray(routerCapabilities.headerExtensions)
+    ? (routerCapabilities.headerExtensions as RtpHeaderExtensionLike[])
+    : [];
+
+  const headerExtensions = rawHeaderExtensions.filter(
+    (ext) => ext?.uri === VIDEO_ORIENTATION_EXT_URI,
+  );
+
+  return { codecs, headerExtensions };
+}
+
+export function mapToRecorderTrackKind(
+  kind: MediaKind,
+  source: MediaSource,
+): RecorderTrackKind {
+  if (source === 'screen' && kind === 'video') return 'screen';
+  if (kind === 'video' || source === 'webcam') return 'webcam';
+  return 'mic';
+}
+
+export function mapToRecorderStopReason(reason: RecordingStopReason): WireStopReason {
+  switch (reason) {
+    case 'server_lost':
+      return 'room_server_lost';
+    case 'consent_denied':
+      return 'user';
+    case 'user':
+    case 'room_closed':
+    case 'media_node_lost':
+    case 'recorder_lost':
+    case 'disk_full':
+    case 'max_duration':
+      return reason;
+  }
 }
 
 function removeSocketListener(
@@ -90,24 +189,35 @@ function defaultSocketFactory(): RecorderSocketFactory {
     }) as unknown as RecorderSocketLike;
 }
 
-function waitForSocketConnect(
+/**
+ * Waits for the recorder to accept the handshake and emit
+ * `notification { method: 'recorderReady', data: { load } }`.
+ * Rejects immediately on `connect_error` or premature `disconnect` (e.g. bad secret).
+ */
+function waitForRecorderReady(
   socket: RecorderSocketLike,
   timeoutMs: number,
-): Promise<void> {
-  if (socket.connected) return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
+): Promise<{ load: number }> {
+  return new Promise<{ load: number }>((resolve, reject) => {
     let settled = false;
     const cleanup = () => {
       clearTimeout(timer);
-      removeSocketListener(socket, 'connect', onConnect);
+      removeSocketListener(socket, 'notification', onNotification);
       removeSocketListener(socket, 'connect_error', onError);
+      removeSocketListener(socket, 'disconnect', onDisconnect);
     };
-    const onConnect = () => {
-      if (settled) return;
+
+    const onNotification = (envelope: RecorderNotificationEnvelope<{ load?: number }>) => {
+      if (settled || !envelope || envelope.method !== 'recorderReady') return;
       settled = true;
       cleanup();
-      resolve();
+      const load =
+        typeof envelope.data?.load === 'number' && Number.isFinite(envelope.data.load)
+          ? envelope.data.load
+          : 0;
+      resolve({ load });
     };
+
     const onError = (err: unknown) => {
       if (settled) return;
       settled = true;
@@ -119,6 +229,19 @@ function waitForSocketConnect(
         ),
       );
     };
+
+    const onDisconnect = (reason: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new MeetProtocolError(
+          'INTERNAL_ERROR',
+          `Recorder disconnected before recorderReady (check RECORDER_SECRET / clientId): ${String(reason ?? 'disconnected')}`,
+        ),
+      );
+    };
+
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -126,22 +249,28 @@ function waitForSocketConnect(
       reject(
         new MeetProtocolError(
           'INTERNAL_ERROR',
-          `Recorder socket connection timed out after ${timeoutMs}ms`,
+          `Timed out after ${timeoutMs}ms waiting for recorderReady`,
         ),
       );
     }, timeoutMs);
     if (typeof timer.unref === 'function') {
       timer.unref();
     }
-    socket.on('connect', onConnect);
+
+    socket.on('notification', onNotification);
     socket.on('connect_error', onError);
+    socket.on('disconnect', onDisconnect);
   });
 }
 
-function emitWithAck<TRes>(
+/**
+ * Sends a `scriptechn/mediasoup-recorder:1` Socket.IO `request` envelope
+ * `{ method, data }` and handles its two-argument ack `(serverError, response)`.
+ */
+function sendRecorderRequest<TRes>(
   socket: RecorderSocketLike,
-  event: string,
-  payload: unknown,
+  method: string,
+  data: unknown,
   timeoutMs: number,
 ): Promise<TRes> {
   return new Promise<TRes>((resolve, reject) => {
@@ -152,7 +281,7 @@ function emitWithAck<TRes>(
       reject(
         new MeetProtocolError(
           'INTERNAL_ERROR',
-          `Recorder Socket.IO event "${event}" timed out after ${timeoutMs}ms`,
+          `Recorder request "${method}" timed out after ${timeoutMs}ms`,
         ),
       );
     }, timeoutMs);
@@ -160,11 +289,24 @@ function emitWithAck<TRes>(
       timer.unref();
     }
 
-    socket.emit(event, payload, (response: TRes) => {
+    socket.emit('request', { method, data }, (serverError: unknown, response: unknown) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(response);
+
+      if (serverError) {
+        reject(
+          new MeetProtocolError(
+            'INTERNAL_ERROR',
+            `Recorder request "${method}" failed: ${
+              serverError instanceof Error ? serverError.message : String(serverError)
+            }`,
+          ),
+        );
+        return;
+      }
+
+      resolve(response as TRes);
     });
   });
 }
@@ -173,17 +315,72 @@ function shouldSkipProducerForAudioOnly(kind: MediaKind, source: MediaSource): b
   return kind === 'video' || source === 'webcam' || source === 'screen';
 }
 
+function extractPrimaryCodec(
+  rtpParameters: Record<string, unknown>,
+  fallbackKind: MediaKind,
+): { codec: string; clockRate: number } {
+  const codecs = Array.isArray(rtpParameters.codecs)
+    ? (rtpParameters.codecs as Array<{ mimeType?: string; clockRate?: number }>)
+    : [];
+  const first = codecs[0];
+  const codec =
+    typeof first?.mimeType === 'string' && first.mimeType.trim()
+      ? first.mimeType.trim()
+      : fallbackKind === 'audio'
+        ? 'audio/opus'
+        : 'video/VP8';
+  const clockRate =
+    typeof first?.clockRate === 'number' && Number.isFinite(first.clockRate) && first.clockRate > 0
+      ? Math.round(first.clockRate)
+      : fallbackKind === 'audio'
+        ? 48_000
+        : 90_000;
+  return { codec, clockRate };
+}
+
+function normalizeCaptureEvent(event: Record<string, unknown>): CaptureEventPayload['event'] {
+  const { timestamp, at, displayName, participantId, role, ...rest } = event;
+  const type = typeof rest.type === 'string' && rest.type.trim() ? rest.type.trim() : 'custom.event';
+  const normalizedAt =
+    typeof at === 'number' && Number.isFinite(at)
+      ? Math.round(at)
+      : typeof timestamp === 'number' && Number.isFinite(timestamp)
+        ? Math.round(timestamp)
+        : Date.now();
+
+  const mapped: CaptureEventPayload['event'] = {
+    ...rest,
+    type,
+    at: normalizedAt,
+  };
+
+  if (typeof displayName === 'string' && displayName && mapped.name === undefined) {
+    mapped.name = displayName;
+  }
+  if (typeof participantId === 'string' && participantId && mapped.userId === undefined) {
+    mapped.userId = participantId;
+  }
+  if (typeof role === 'string' && role && mapped.userType === undefined) {
+    mapped.userType = role;
+  }
+
+  return mapped;
+}
+
 /**
- * Creates a production `RecorderEgressDriver` speaking the `scriptechn/mediasoup-recorder`
- * Socket.IO v5 + Redis protocol.
+ * Creates a production `RecorderEgressDriver` speaking the real
+ * `ghcr.io/scriptechn/mediasoup-recorder:1` Socket.IO v5 + Redis protocol.
  *
- * Security & Reliability guarantees:
- * - Handshake sends `{ clientId, secret }` via query and NEVER logs `secret` or `redisUrl`.
- * - Supports Redis discovery (`recorders:` hash, lowest load) OR direct `recorderUrl`.
- * - Enforces `audioOnly: true` by skipping `webcam` / `screen` / `video` producers.
- * - `handleMediaNodeLost(mediaNodeId)` cleanly aborts affected recordings instead of
- *   leaving recordings stuck forever.
- * - Subscribes to Redis `recording-events` and emits normalized `RecordingArtifact` events.
+ * Protocol guarantees (verified against `scriptechn/mediasoup-recorder` v1):
+ * - Handshake sends `{ clientId, secret }` via query and waits for `notification { method: 'recorderReady' }`.
+ * - NEVER logs `secret` or `redisUrl`.
+ * - All controller → recorder RPCs use Socket.IO `request` `{ method, data }` with 2-arg ack `(serverError, response)`.
+ * - All recorder → controller events arrive via `notification` `{ method, data }` (`needKeyFrame`, `captureEnded`).
+ * - Consumes using recorder-safe RTP capabilities (VP8/VP9/H264/Opus, no RTX, only `urn:3gpp:video-orientation`),
+ *   creates `PlainTransport` (`rtcpMux: false, comedia: false`), allocates track with `consumer.rtpParameters`,
+ *   connects `PlainTransport`, resumes consumer, requests initial video keyframe, and reports SFU RTCP target.
+ * - Subscribes to Redis `<db>:recording-events` (and `recording-events`) and normalizes `audio.m4a`,
+ *   `composite.mp4`, `thumbnail.jpg`, `manifest.json`, `events.jsonl` resolved under the recording `prefix`.
  */
 export function createRecorderEgressDriver(
   config: RecorderEgressConfig,
@@ -199,10 +396,12 @@ export function createRecorderEgressDriver(
   const secret = config.secret;
   const enableSrtp = config.enableSrtp ?? false;
   const rtcpMux = config.rtcpMux ?? false;
+  const sfuRtcpIpOverride = config.sfuRtcpIp?.trim() || undefined;
+  const policy = config.policy ?? { name: 'auto', version: 1 };
   const connectTimeoutMs = config.connectTimeoutMs ?? 8_000;
   const ackTimeoutMs = config.ackTimeoutMs ?? 8_000;
-  const recordingEventsChannel =
-    config.recordingEventsChannel ?? DEFAULT_RECORDING_EVENTS_CHANNEL;
+  const recordingEventsChannels = resolveRecordingEventsChannels(config);
+  const recordingEventsChannelSet = new Set(recordingEventsChannels);
   const socketFactory = config.socketFactory ?? defaultSocketFactory();
   const logger = config.logger;
 
@@ -246,12 +445,12 @@ export function createRecorderEgressDriver(
   };
 
   const onRedisMessage = (channel: string, rawMessage: string) => {
-    if (channel !== recordingEventsChannel || closed) return;
+    if (!recordingEventsChannelSet.has(channel) || closed) return;
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(rawMessage) as Record<string, unknown>;
     } catch {
-      logger?.warn('Malformed JSON received on recording-events channel');
+      logger?.warn('Malformed JSON received on recording-events channel', { channel });
       return;
     }
 
@@ -275,13 +474,13 @@ export function createRecorderEgressDriver(
   if (subRedis) {
     subRedis.on('message', onRedisMessage);
     void subRedis
-      .subscribe(recordingEventsChannel)
+      .subscribe(...recordingEventsChannels)
       .then(() => {
         redisSubscribed = true;
       })
       .catch((err) => {
-        logger?.warn('Failed to subscribe to recording-events Redis channel', {
-          channel: recordingEventsChannel,
+        logger?.warn('Failed to subscribe to recording-events Redis channels', {
+          channels: recordingEventsChannels,
           error: err instanceof Error ? err.message : String(err),
         });
       });
@@ -324,6 +523,29 @@ export function createRecorderEgressDriver(
     }
   };
 
+  const sendCaptureEventBestEffort = (
+    session: ActiveRecordingSession,
+    event: Record<string, unknown>,
+  ): void => {
+    if (session.stopping) return;
+    const payload: CaptureEventPayload = {
+      recordingId: session.recordingId,
+      event: normalizeCaptureEvent(event),
+    };
+    void sendRecorderRequest(
+      session.socket,
+      'capture.event',
+      payload,
+      Math.min(ackTimeoutMs, 4_000),
+    ).catch((err) => {
+      logger?.debug?.('capture.event request failed', {
+        recordingId: session.recordingId,
+        type: payload.event.type,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  };
+
   const attachProducerToSession = async (
     session: ActiveRecordingSession,
     params: {
@@ -340,10 +562,13 @@ export function createRecorderEgressDriver(
       return;
     }
 
+    const trackId = params.producerId;
+    const recorderKind = mapToRecorderTrackKind(params.kind, params.source);
     let plainTransportId: string | undefined;
     let consumerId: string | undefined;
 
     try {
+      // 1. Create PlainTransport (`rtcpMux: false`, `comedia: false`) per docs/mediasoup.md
       const plainTransport = await session.mediaDriver.createPlainTransport({
         nodeId: session.mediaNodeId,
         routerId: session.routerId,
@@ -353,96 +578,123 @@ export function createRecorderEgressDriver(
       });
       plainTransportId = plainTransport.id;
 
-      const allocatePayload: AllocateTrackPayload = {
-        recordingId: session.recordingId,
-        peerId: params.peerId,
-        producerId: params.producerId,
-        kind: params.kind,
-        source: params.source,
-        enableSrtp,
-        ...(plainTransport.srtpParameters
-          ? { srtpParameters: plainTransport.srtpParameters }
-          : {}),
-      };
-
-      const allocated = await emitWithAck<AllocateTrackAck>(
-        session.socket,
-        'capture.allocateTrack',
-        allocatePayload,
-        ackTimeoutMs,
-      );
-      if (!allocated || allocated.ok === false || !allocated.trackId || !allocated.ip || !allocated.port) {
-        throw new MeetProtocolError(
-          'INTERNAL_ERROR',
-          allocated?.error ?? `Recorder rejected capture.allocateTrack for producer ${params.producerId}`,
-        );
-      }
-
-      const rtpCapabilities =
-        allocated.rtpCapabilities ??
-        session.recorderRtpCapabilities ??
-        (await session.mediaDriver.getRouterRtpCapabilities({
-          nodeId: session.mediaNodeId,
-          routerId: session.routerId,
-        }));
-
+      // 2. Consume paused using recorder-safe RTP capabilities (no RTX, only video-orientation ext)
       const consumer = await session.mediaDriver.consume({
         nodeId: session.mediaNodeId,
         routerId: session.routerId,
         transportId: plainTransport.id,
         producerId: params.producerId,
-        rtpCapabilities,
+        rtpCapabilities: session.recorderRtpCapabilities,
         paused: true,
       });
       consumerId = consumer.id;
 
+      // Pin top simulcast/SVC layer on video consumers (best-effort for non-simulcast streams)
+      if (consumer.kind === 'video') {
+        await session.mediaDriver
+          .setConsumerPreferredLayers({
+            nodeId: session.mediaNodeId,
+            consumerId: consumer.id,
+            spatialLayer: 2,
+            temporalLayer: 2,
+          })
+          .catch(() => {});
+      }
+
+      // 3. Allocate RTP/RTCP ports on recorder using consumer's exact rtpParameters
+      const { codec, clockRate } = extractPrimaryCodec(consumer.rtpParameters, consumer.kind);
+      const allocatePayload: AllocateTrackPayload = {
+        recordingId: session.recordingId,
+        trackId,
+        peerId: params.peerId,
+        kind: recorderKind,
+        codec,
+        clockRate,
+        rtpParameters: consumer.rtpParameters,
+      };
+
+      const allocated = await sendRecorderRequest<AllocateTrackAck>(
+        session.socket,
+        'capture.allocateTrack',
+        allocatePayload,
+        ackTimeoutMs,
+      );
+      if (
+        !allocated ||
+        !allocated.ip ||
+        !Number.isFinite(allocated.port) ||
+        allocated.port <= 0
+      ) {
+        throw new MeetProtocolError(
+          'INTERNAL_ERROR',
+          `Recorder returned invalid capture.allocateTrack response for producer ${params.producerId}`,
+        );
+      }
+
+      // 4. Connect PlainTransport to recorder's returned { ip, port, rtcpPort }
       await session.mediaDriver.connectPlainTransport({
         nodeId: session.mediaNodeId,
         transportId: plainTransport.id,
         ip: allocated.ip,
         port: allocated.port,
         ...(allocated.rtcpPort !== undefined ? { rtcpPort: allocated.rtcpPort } : {}),
-        ...(allocated.srtpParameters ? { srtpParameters: allocated.srtpParameters } : {}),
       });
+
+      // 5. Resume consumer and request initial keyframe for video tracks
+      await session.mediaDriver.resumeConsumer({
+        nodeId: session.mediaNodeId,
+        consumerId: consumer.id,
+      });
+      if (consumer.kind === 'video') {
+        await session.mediaDriver
+          .requestConsumerKeyFrame({
+            nodeId: session.mediaNodeId,
+            consumerId: consumer.id,
+          })
+          .catch(() => {});
+      }
+
+      // 6. Tell recorder where the SFU listens for RTCP NACK/PLI feedback
+      const rtcpIp =
+        sfuRtcpIpOverride ??
+        (plainTransport.ip && plainTransport.ip !== '0.0.0.0' ? plainTransport.ip : '127.0.0.1');
+      const rtcpPort = plainTransport.rtcpPort ?? plainTransport.port;
 
       const connectedPayload: TrackConnectedPayload = {
         recordingId: session.recordingId,
-        trackId: allocated.trackId,
-        peerId: params.peerId,
-        producerId: params.producerId,
+        trackId,
         consumerId: consumer.id,
-        kind: params.kind,
-        source: params.source,
-        rtpParameters: consumer.rtpParameters,
+        rtcp: {
+          ip: rtcpIp,
+          port: rtcpPort,
+        },
       };
 
-      const connectedAck = await emitWithAck<{ ok?: boolean; error?: string }>(
+      await sendRecorderRequest<{ ok?: boolean }>(
         session.socket,
         'capture.trackConnected',
         connectedPayload,
         ackTimeoutMs,
       );
-      if (connectedAck && connectedAck.ok === false) {
-        throw new MeetProtocolError(
-          'INTERNAL_ERROR',
-          connectedAck.error ?? `Recorder rejected capture.trackConnected for track ${allocated.trackId}`,
-        );
-      }
-
-      await session.mediaDriver.resumeConsumer({
-        nodeId: session.mediaNodeId,
-        consumerId: consumer.id,
-      });
 
       session.tracks.set(params.producerId, {
-        trackId: allocated.trackId,
+        trackId,
         producerId: params.producerId,
         peerId: params.peerId,
         kind: params.kind,
         source: params.source,
+        recorderKind,
         transportId: plainTransport.id,
         consumerId: consumer.id,
       });
+
+      if (recorderKind === 'screen') {
+        sendCaptureEventBestEffort(session, {
+          type: 'share.started',
+          peerId: params.peerId,
+          trackId,
+        });
+      }
     } catch (err) {
       await Promise.allSettled([
         consumerId
@@ -472,17 +724,22 @@ export function createRecorderEgressDriver(
     session.stopping = true;
     activeSessions.delete(recordingId);
 
+    const stopPayload: CaptureStopPayload = {
+      recordingId,
+      reason: mapToRecorderStopReason(reason),
+    };
+
     try {
-      await emitWithAck(
+      await sendRecorderRequest(
         session.socket,
         'capture.stop',
-        { recordingId, reason },
+        stopPayload,
         Math.min(ackTimeoutMs, 5_000),
       );
     } catch (err) {
-      logger?.warn('capture.stop ack failed during recording teardown', {
+      logger?.warn('capture.stop request failed during recording teardown', {
         recordingId,
-        reason,
+        reason: stopPayload.reason,
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -509,30 +766,47 @@ export function createRecorderEgressDriver(
       const socket = socketFactory(endpoint.url, {
         query: { clientId, secret },
         transports: ['websocket'],
-        reconnection: true,
+        reconnection: false,
       });
 
       const startedAt = Date.now();
       const prefix = (
         params.prefix ?? `recordings/${params.roomId}/${params.recordingId}`
-      ).replace(/\/+$/, '');
+      ).replace(/^\/+|\/+$/g, '');
 
       try {
-        await waitForSocketConnect(socket, connectTimeoutMs);
+        await waitForRecorderReady(socket, connectTimeoutMs);
+
+        const routerRtpCapabilities = await mediaDriver.getRouterRtpCapabilities({
+          nodeId: params.mediaNodeId,
+          routerId: params.routerId,
+        });
+        const recorderRtpCapabilities = buildRecorderRtpCapabilities(routerRtpCapabilities);
+
+        const peers: RecorderPeerInfo[] = params.peers.map((p) => ({
+          peerId: p.peerId,
+          userId: p.participantId,
+          name: p.displayName,
+          ...(p.role ? { userType: p.role } : {}),
+        }));
 
         const startPayload: CaptureStartPayload = {
           recordingId: params.recordingId,
-          roomId: params.roomId,
           startedAt,
           prefix,
+          scopeId: params.roomId,
+          policy,
           ...(params.title !== undefined ? { title: params.title } : {}),
           ...(params.startedByName !== undefined ? { startedByName: params.startedByName } : {}),
-          audioOnly: Boolean(params.audioOnly),
-          ...(params.metadata !== undefined ? { metadata: params.metadata } : {}),
-          peers: params.peers,
+          metadata: {
+            ...(params.metadata ?? {}),
+            roomId: params.roomId,
+            audioOnly: Boolean(params.audioOnly),
+          },
+          peers,
         };
 
-        const startAck = await emitWithAck<CaptureStartAck>(
+        const startAck = await sendRecorderRequest<CaptureStartAck>(
           socket,
           'capture.start',
           startPayload,
@@ -556,7 +830,7 @@ export function createRecorderEgressDriver(
           recorderId: endpoint.id,
           socket,
           mediaDriver,
-          recorderRtpCapabilities: startAck?.rtpCapabilities,
+          recorderRtpCapabilities,
           tracks: new Map(),
           socketCleanups: [],
           stopping: false,
@@ -571,7 +845,7 @@ export function createRecorderEgressDriver(
           session.socketCleanups.push(() => removeSocketListener(socket, event, listener));
         };
 
-        trackSocketListener('needKeyFrame', (payload: NeedKeyFramePayload) => {
+        const handleNeedKeyFrame = (payload?: NeedKeyFramePayload) => {
           if (!payload) return;
           if (payload.recordingId && payload.recordingId !== session.recordingId) return;
 
@@ -601,9 +875,9 @@ export function createRecorderEgressDriver(
                 error: err instanceof Error ? err.message : String(err),
               });
             });
-        });
+        };
 
-        trackSocketListener('captureEnded', (payload: CaptureEndedPayload) => {
+        const handleCaptureEnded = (payload?: CaptureEndedPayload) => {
           if (!payload) return;
           if (payload.recordingId && payload.recordingId !== session.recordingId) return;
 
@@ -626,6 +900,30 @@ export function createRecorderEgressDriver(
           if (artifact) {
             emitArtifact(artifact);
           }
+        };
+
+        trackSocketListener('notification', (envelope: RecorderNotificationEnvelope) => {
+          if (!envelope || typeof envelope.method !== 'string') return;
+          if (
+            envelope.method === 'needKeyFrame' ||
+            envelope.method === 'capture.requestKeyFrame'
+          ) {
+            handleNeedKeyFrame(envelope.data as NeedKeyFramePayload | undefined);
+          } else if (envelope.method === 'captureEnded') {
+            handleCaptureEnded(envelope.data as CaptureEndedPayload | undefined);
+          }
+        });
+
+        trackSocketListener('disconnect', (reason: unknown) => {
+          const active = activeSessions.get(session.recordingId);
+          if (!active || active.stopping) return;
+          active.stopping = true;
+          activeSessions.delete(session.recordingId);
+          logger?.warn('Recorder control socket disconnected during active recording', {
+            recordingId: session.recordingId,
+            reason: String(reason ?? 'disconnect'),
+          });
+          void cleanupSessionMediaAndSocket(active, false);
         });
 
         activeSessions.set(params.recordingId, session);
@@ -678,21 +976,6 @@ export function createRecorderEgressDriver(
       if (!track) return;
       session.tracks.delete(params.producerId);
 
-      try {
-        await emitWithAck(
-          session.socket,
-          'capture.detachTrack',
-          {
-            recordingId: session.recordingId,
-            trackId: track.trackId,
-            producerId: track.producerId,
-          },
-          Math.min(ackTimeoutMs, 4_000),
-        );
-      } catch {
-        // Best-effort notify recorder
-      }
-
       await Promise.allSettled([
         session.mediaDriver.closeConsumer({
           nodeId: session.mediaNodeId,
@@ -703,17 +986,55 @@ export function createRecorderEgressDriver(
           transportId: track.transportId,
         }),
       ]);
+
+      if (track.recorderKind === 'screen') {
+        sendCaptureEventBestEffort(session, {
+          type: 'share.stopped',
+          peerId: track.peerId,
+          trackId: track.trackId,
+        });
+      }
+      sendCaptureEventBestEffort(session, {
+        type: 'track.stopped',
+        peerId: track.peerId,
+        trackId: track.trackId,
+      });
+
+      const releasePayload: ReleaseTrackPayload = {
+        recordingId: session.recordingId,
+        trackId: track.trackId,
+      };
+      try {
+        await sendRecorderRequest(
+          session.socket,
+          'capture.releaseTrack',
+          releasePayload,
+          Math.min(ackTimeoutMs, 4_000),
+        );
+      } catch {
+        // Best-effort notify recorder
+      }
     },
 
     async emitEvent(recordingId, event) {
       const session = activeSessions.get(recordingId);
       if (!session || session.stopping) return;
-      const payload = {
+      const payload: CaptureEventPayload = {
         recordingId,
-        timestamp: typeof event.timestamp === 'number' ? event.timestamp : Date.now(),
-        ...event,
+        event: normalizeCaptureEvent(event),
       };
-      session.socket.emit('capture.event', payload);
+      await sendRecorderRequest(
+        session.socket,
+        'capture.event',
+        payload,
+        Math.min(ackTimeoutMs, 4_000),
+      ).catch((err) => {
+        logger?.debug?.('capture.event failed', {
+          recordingId,
+          type: payload.event.type,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     },
 
     async stopRecording(recordingId, reason) {
@@ -766,7 +1087,7 @@ export function createRecorderEgressDriver(
         removeRedisListener(subRedis, onRedisMessage);
         if (redisSubscribed) {
           try {
-            await subRedis.unsubscribe(recordingEventsChannel);
+            await subRedis.unsubscribe(...recordingEventsChannels);
           } catch {
             // Ignore shutdown errors
           }

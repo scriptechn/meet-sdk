@@ -210,6 +210,29 @@ function hasWebCryptoSubtle(): boolean {
   return Boolean(globalThis.crypto?.subtle);
 }
 
+function areAudioLevelsEqual(
+  a: Readonly<Record<string, number>>,
+  b: Readonly<Record<string, number>>,
+): boolean {
+  if (a === b) return true;
+  let countA = 0;
+  for (const key in a) {
+    if (Object.prototype.hasOwnProperty.call(a, key)) {
+      countA += 1;
+      if (!Object.prototype.hasOwnProperty.call(b, key) || !Object.is(a[key], b[key])) {
+        return false;
+      }
+    }
+  }
+  let countB = 0;
+  for (const key in b) {
+    if (Object.prototype.hasOwnProperty.call(b, key)) {
+      countB += 1;
+    }
+  }
+  return countA === countB;
+}
+
 interface TrackedConsumer {
   consumer: MediaConsumerLike;
   peerId: string;
@@ -519,6 +542,7 @@ export class MeetClient {
       remoteStreams: {},
       remoteStreamsByPeer: {},
       consumerScores: {},
+      audioLevels: {},
       localTracks: { mic: null, webcam: null, screen: null, screenAudio: null },
       localStreams: { webcam: null, screen: null },
       micMuted: true,
@@ -1742,6 +1766,8 @@ export class MeetClient {
       remoteStreams: {},
       remoteStreamsByPeer: {},
       consumerScores: {},
+      audioLevels: {},
+      activeSpeakerPeerId: null,
     }));
 
     const nextCaps = payload.routerRtpCapabilities ?? payload.rtpCapabilities;
@@ -2023,12 +2049,18 @@ export class MeetClient {
           this.store.setState((prev) => {
             const { [peerId]: _removedP, ...participants } = prev.participants;
             const { [peerId]: _removedL, ...lobbyPeers } = prev.lobbyPeers;
+            let audioLevels = prev.audioLevels;
+            if (Object.prototype.hasOwnProperty.call(prev.audioLevels, peerId)) {
+              const { [peerId]: _removedAudio, ...restLevels } = prev.audioLevels;
+              audioLevels = restLevels;
+            }
             return {
               ...prev,
               participants,
               lobbyPeers,
               activeSpeakerPeerId:
                 prev.activeSpeakerPeerId === peerId ? null : prev.activeSpeakerPeerId,
+              audioLevels,
             };
           });
         }
@@ -2270,7 +2302,42 @@ export class MeetClient {
 
       case 'media.activeSpeaker': {
         const peerId = (payload.peerId as string | null | undefined) ?? null;
-        this.store.setState({ activeSpeakerPeerId: peerId });
+        const hasLevelsField =
+          'levels' in payload &&
+          payload.levels !== null &&
+          typeof payload.levels === 'object' &&
+          !Array.isArray(payload.levels);
+
+        this.store.setState((prev) => {
+          let nextLevels = prev.audioLevels;
+          if (hasLevelsField) {
+            const rawLevels = payload.levels as Record<string, unknown>;
+            const parsedLevels: Record<string, number> = {};
+            for (const key in rawLevels) {
+              if (Object.prototype.hasOwnProperty.call(rawLevels, key)) {
+                const val = rawLevels[key];
+                if (typeof val === 'number' && Number.isFinite(val)) {
+                  parsedLevels[key] = Math.max(0, Math.min(1, val));
+                }
+              }
+            }
+            nextLevels = areAudioLevelsEqual(prev.audioLevels, parsedLevels)
+              ? prev.audioLevels
+              : parsedLevels;
+          } else if (peerId === null && Object.keys(prev.audioLevels).length > 0) {
+            nextLevels = {};
+          }
+
+          if (prev.activeSpeakerPeerId === peerId && nextLevels === prev.audioLevels) {
+            return prev;
+          }
+
+          return {
+            ...prev,
+            activeSpeakerPeerId: peerId,
+            audioLevels: nextLevels,
+          };
+        });
         this.emitClientEvent(event, data);
         return;
       }

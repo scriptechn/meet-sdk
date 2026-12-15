@@ -22,6 +22,7 @@ import {
   PluginSlot,
   shallowEqual,
   useActiveSpeaker,
+  useAudioLevel,
   useChat,
   useConsumerScore,
   useLocalMedia,
@@ -1084,6 +1085,163 @@ describe('react-core zero-waste selector-based subscriptions', () => {
     client.store.setState({ recording: { status: 'recording', recordingId: 'rec-99' } });
     expect(hookOnlyPluginRenders).toBe(2);
     expect(msgPluginRenders).toBe(2);
+
+    root.unmount();
+    await client.destroy();
+  });
+
+  test('50 rapid audioLevels ticks update ONLY useAudioLevel("peer-a") while causing 0 re-renders in useParticipants, useChat, useMeeting, useParticipant, and useAudioLevel("peer-b")', async () => {
+    const client = new MeetClient({
+      transport: new StubTransport(),
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    const peerA = makePeer('peer-a', 'Dr. Ada', 'doctor');
+    const peerB = makePeer('peer-b', 'Patient Sam', 'patient');
+    const streamA = makeRemoteStream('cons-a', 'peer-a');
+    const streamB = makeRemoteStream('cons-b', 'peer-b');
+    const initialRemoteStreams = { 'cons-a': streamA, 'cons-b': streamB };
+
+    client.store.setState({
+      roomId: 'room-audio-perf',
+      sessionId: 'sess-audio-perf',
+      connectionState: 'connected',
+      me: peerA,
+      participants: { 'peer-a': peerA, 'peer-b': peerB },
+      remoteStreams: initialRemoteStreams,
+      remoteStreamsByPeer: syncPeerRemoteStreams({}, initialRemoteStreams),
+      activeSpeakerPeerId: 'peer-a',
+      audioLevels: {},
+    });
+
+    const counts = {
+      participants: 0,
+      chat: 0,
+      meeting: 0,
+      participantA: 0,
+      participantB: 0,
+      activeSpeaker: 0,
+      audioLevelA: 0,
+      audioLevelB: 0,
+    };
+
+    const observed = {
+      levelA: -1,
+      levelB: -1,
+    };
+
+    function ParticipantsGrid(): ReactNode {
+      counts.participants += 1;
+      useParticipants();
+      return null;
+    }
+
+    function ChatView(): ReactNode {
+      counts.chat += 1;
+      useChat();
+      return null;
+    }
+
+    function MeetingHeader(): ReactNode {
+      counts.meeting += 1;
+      useMeeting();
+      return null;
+    }
+
+    function ParticipantCardA(): ReactNode {
+      counts.participantA += 1;
+      useParticipant('peer-a');
+      return null;
+    }
+
+    function ParticipantCardB(): ReactNode {
+      counts.participantB += 1;
+      useParticipant('peer-b');
+      return null;
+    }
+
+    function ActiveSpeakerBadge(): ReactNode {
+      counts.activeSpeaker += 1;
+      useActiveSpeaker();
+      return null;
+    }
+
+    function VoiceBarA(): ReactNode {
+      counts.audioLevelA += 1;
+      observed.levelA = useAudioLevel('peer-a');
+      return null;
+    }
+
+    function VoiceBarB(): ReactNode {
+      counts.audioLevelB += 1;
+      observed.levelB = useAudioLevel('peer-b');
+      return null;
+    }
+
+    const root = new HeadlessReactRoot();
+    root.render(
+      <MeetingProvider client={client}>
+        <ParticipantsGrid />
+        <ChatView />
+        <MeetingHeader />
+        <ParticipantCardA />
+        <ParticipantCardB />
+        <ActiveSpeakerBadge />
+        <VoiceBarA />
+        <VoiceBarB />
+      </MeetingProvider>,
+    );
+
+    expect(counts).toEqual({
+      participants: 1,
+      chat: 1,
+      meeting: 1,
+      participantA: 1,
+      participantB: 1,
+      activeSpeaker: 1,
+      audioLevelA: 1,
+      audioLevelB: 1,
+    });
+    expect(observed).toEqual({ levelA: 0, levelB: 0 });
+
+    // Fire 50 rapid audioLevels ticks updating ONLY peer-a
+    for (let i = 1; i <= 50; i += 1) {
+      const nextLevel = Number((i / 50).toFixed(2));
+      client.store.setState((prev) => ({
+        ...prev,
+        audioLevels: { 'peer-a': nextLevel },
+      }));
+    }
+
+    // ONLY VoiceBarA re-rendered (1 mount + 50 updates); EVERY other hook had ZERO re-renders!
+    expect(counts.audioLevelA).toBe(51);
+    expect(observed.levelA).toBe(1);
+    expect(counts.audioLevelB).toBe(1);
+    expect(observed.levelB).toBe(0);
+    expect(counts.participants).toBe(1);
+    expect(counts.chat).toBe(1);
+    expect(counts.meeting).toBe(1);
+    expect(counts.participantA).toBe(1);
+    expect(counts.participantB).toBe(1);
+    expect(counts.activeSpeaker).toBe(1);
+
+    // Repeated same-value audioLevels tick causes 0 re-renders even in VoiceBarA
+    client.store.setState((prev) => ({
+      ...prev,
+      audioLevels: { 'peer-a': 1 },
+    }));
+    expect(counts.audioLevelA).toBe(51);
+
+    // Silence clears peer-a back to 0 without affecting any other hook
+    client.store.setState((prev) => ({
+      ...prev,
+      audioLevels: {},
+    }));
+    expect(counts.audioLevelA).toBe(52);
+    expect(observed.levelA).toBe(0);
+    expect(counts.audioLevelB).toBe(1);
+    expect(counts.participants).toBe(1);
 
     root.unmount();
     await client.destroy();
