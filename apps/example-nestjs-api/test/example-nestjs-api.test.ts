@@ -1,7 +1,11 @@
 import 'reflect-metadata';
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import {
   decryptEnvelope,
   deriveSessionAesKey,
@@ -18,6 +22,7 @@ import {
 import { AppModule } from '../src/app.module.js';
 import { LocalStorageService } from '../src/storage.service.js';
 import { VisitsService } from '../src/visits.service.js';
+import { configureStaticWebUi } from '../src/web-static.js';
 import type { MintedVisitToken, PrescriptionRecord, SoapNoteSummary } from '../src/types.js';
 
 interface TestWsClient {
@@ -348,6 +353,238 @@ describe('Telemedicine NestJS API (apps/example-nestjs-api)', () => {
       doctorWs?.close();
       patientWs?.close();
       await app.close();
+    }
+  });
+
+  test('enforces Bearer visit token auth on clinical endpoints: invalid Bearer returns 401, patient prescribing returns 403, and production requires Bearer header', async () => {
+    const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+      logger: false,
+      rawBody: true,
+    });
+    await app.listen(0, '127.0.0.1');
+
+    const address = app.getHttpServer().address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const visitId = 'visit-auth-101';
+    const otherVisitId = 'visit-auth-999';
+
+    const visitsService = app.get(VisitsService);
+    const doctorToken = visitsService.mintVisitToken(visitId, {
+      role: 'doctor',
+      displayName: 'Dr. Sarah Chen',
+    });
+    const patientToken = visitsService.mintVisitToken(visitId, {
+      role: 'patient',
+      displayName: 'Alex Rivera',
+    });
+    const otherVisitDoctorToken = visitsService.mintVisitToken(otherVisitId, {
+      role: 'doctor',
+      displayName: 'Dr. Other',
+    });
+
+    // Seed summary so GET /summary returns 200 when authorized
+    visitsService.handleTranscriptReady({
+      recordingId: 'rec-auth-1',
+      roomId: visitId,
+      generatedAt: Date.now(),
+      provider: 'mock',
+      language: 'en',
+      segments: [],
+      fullText: 'Visit complete.',
+    });
+
+    const originalNodeEnv = process.env.NODE_ENV;
+    try {
+      // 1. Invalid Bearer token -> 401 Unauthorized on all clinical endpoints (even in dev/test!)
+      const invalidHeaders = {
+        Authorization: 'Bearer invalid.forged-signature',
+        'Content-Type': 'application/json',
+      };
+      expect(
+        (await fetch(`${baseUrl}/api/visits/${visitId}/messages`, { headers: invalidHeaders }))
+          .status,
+      ).toBe(401);
+      expect(
+        (
+          await fetch(`${baseUrl}/api/visits/${visitId}/prescriptions`, {
+            headers: invalidHeaders,
+          })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await fetch(`${baseUrl}/api/visits/${visitId}/prescriptions`, {
+            method: 'POST',
+            headers: invalidHeaders,
+            body: JSON.stringify({
+              medication: 'Amoxicillin',
+              dosage: '500 mg',
+              frequency: 'TID',
+            }),
+          })
+        ).status,
+      ).toBe(401);
+      expect(
+        (await fetch(`${baseUrl}/api/visits/${visitId}/summary`, { headers: invalidHeaders }))
+          .status,
+      ).toBe(401);
+
+      // 2. Patient trying to prescribe with a valid patient Bearer token -> 403 Forbidden
+      const patientRxRes = await fetch(`${baseUrl}/api/visits/${visitId}/prescriptions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${patientToken.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          medication: 'Amoxicillin',
+          dosage: '500 mg',
+          frequency: 'TID',
+        }),
+      });
+      expect(patientRxRes.status).toBe(403);
+
+      // 3. Valid doctor token scoped to a DIFFERENT visit -> 403 Forbidden
+      const crossVisitRes = await fetch(`${baseUrl}/api/visits/${visitId}/messages`, {
+        headers: { Authorization: `Bearer ${otherVisitDoctorToken.token}` },
+      });
+      expect(crossVisitRes.status).toBe(403);
+
+      // 4. Doctor Bearer token succeeds on POST /prescriptions, Patient succeeds on read endpoints
+      const doctorRxRes = await fetch(`${baseUrl}/api/visits/${visitId}/prescriptions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${doctorToken.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          medication: 'Amoxicillin',
+          dosage: '500 mg',
+          frequency: 'TID',
+        }),
+      });
+      expect(doctorRxRes.status).toBe(201);
+
+      expect(
+        (
+          await fetch(`${baseUrl}/api/visits/${visitId}/prescriptions`, {
+            headers: { Authorization: `Bearer ${patientToken.token}` },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await fetch(`${baseUrl}/api/visits/${visitId}/messages`, {
+            headers: { Authorization: `Bearer ${patientToken.token}` },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await fetch(`${baseUrl}/api/visits/${visitId}/summary`, {
+            headers: { Authorization: `Bearer ${patientToken.token}` },
+          })
+        ).status,
+      ).toBe(200);
+
+      // 5. In production (`NODE_ENV === 'production'`), missing Bearer header MUST return 401
+      process.env.NODE_ENV = 'production';
+      expect((await fetch(`${baseUrl}/api/visits/${visitId}/messages`)).status).toBe(401);
+      expect((await fetch(`${baseUrl}/api/visits/${visitId}/prescriptions`)).status).toBe(401);
+      expect(
+        (
+          await fetch(`${baseUrl}/api/visits/${visitId}/prescriptions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              medication: 'Metformin',
+              dosage: '500 mg',
+              frequency: 'BID',
+            }),
+          })
+        ).status,
+      ).toBe(401);
+      expect((await fetch(`${baseUrl}/api/visits/${visitId}/summary`)).status).toBe(401);
+
+      // And valid Doctor Bearer token still succeeds in production!
+      const prodDocRx = await fetch(`${baseUrl}/api/visits/${visitId}/prescriptions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${doctorToken.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          medication: 'Metformin',
+          dosage: '500 mg',
+          frequency: 'BID',
+        }),
+      });
+      expect(prodDocRx.status).toBe(201);
+    } finally {
+      if (originalNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = originalNodeEnv;
+      }
+      await app.close();
+    }
+  });
+
+  test('serves built Web UI static assets & SPA fallback without hijacking /api or missing /assets', async () => {
+    const tmpDist = mkdtempSync(path.join(os.tmpdir(), 'meet-web-dist-'));
+    mkdirSync(path.join(tmpDist, 'assets'), { recursive: true });
+    writeFileSync(
+      path.join(tmpDist, 'index.html'),
+      '<!doctype html><html><body><div id="root">PulseCare SPA</div></body></html>',
+      'utf8',
+    );
+    writeFileSync(
+      path.join(tmpDist, 'assets', 'app-1234.js'),
+      'console.log("pulsecare-bundle");',
+      'utf8',
+    );
+
+    const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+      logger: false,
+      rawBody: true,
+    });
+    const mountedDir = configureStaticWebUi(app, tmpDist);
+    expect(mountedDir).toBe(tmpDist);
+    await app.listen(0, '127.0.0.1');
+
+    const address = app.getHttpServer().address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      // Root serves index.html
+      const rootRes = await fetch(`${baseUrl}/`);
+      expect(rootRes.status).toBe(200);
+      expect(await rootRes.text()).toContain('PulseCare SPA');
+
+      // Hashed asset serves JS with immutable cache header
+      const assetRes = await fetch(`${baseUrl}/assets/app-1234.js`);
+      expect(assetRes.status).toBe(200);
+      expect(await assetRes.text()).toContain('pulsecare-bundle');
+      expect(assetRes.headers.get('cache-control')).toContain('immutable');
+
+      // SPA route falls back to index.html
+      const spaRes = await fetch(`${baseUrl}/consultations/visit-101`);
+      expect(spaRes.status).toBe(200);
+      expect(await spaRes.text()).toContain('PulseCare SPA');
+
+      // /api/* routes continue reaching NestJS controllers cleanly
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as { ok: boolean; wsPath: string };
+      expect(health.ok).toBe(true);
+      expect(health.wsPath).toBe('/meet-ws');
+
+      // Missing /assets/* returns 404 (not index.html)
+      const missingAssetRes = await fetch(`${baseUrl}/assets/does-not-exist.js`);
+      expect(missingAssetRes.status).toBe(404);
+    } finally {
+      await app.close();
+      rmSync(tmpDist, { recursive: true, force: true });
     }
   });
 });

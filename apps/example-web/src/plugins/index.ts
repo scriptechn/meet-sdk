@@ -5,3 +5,4 @@ export {
   createTelemedConsentPlugin,
   telemedConsentPlugin,
 } from './telemed-consent-plugin.js';
+export { createVisitWrapUpPlugin } from './visit-wrap-up-plugin.js';

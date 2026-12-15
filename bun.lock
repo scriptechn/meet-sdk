@@ -228,6 +228,9 @@
       },
     },
   },
+  "trustedDependencies": [
+    "mediasoup",
+  ],
   "packages": {
     "@aws-sdk/checksums": ["@aws-sdk/checksums@3.1002.10", "", { "dependencies": { "@aws-sdk/core": "^3.982.0", "@aws-sdk/types": "^3.975.2", "@smithy/core": "^3.42.0", "@smithy/types": "^4.21.0", "tslib": "^2.6.2" } }, "sha512-AIjpFxaRHjfiRFWpGUWiz6sssKaP0FR0Ehfkldf0xFaETvuhW/9cGN2x10wJfgiABLu8Evt9w8v/xMZe1uYLtQ=="],
 

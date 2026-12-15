@@ -34,34 +34,25 @@ export function createTelemedConsentPlugin(): MeetingPlugin & {
 } {
   const store = new ConsentStore();
 
-  function TelehealthConsentCard({ ctx }: PluginComponentProps): ReactNode {
+  function TelehealthConsentCard(_props: PluginComponentProps): ReactNode {
     const accepted = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-    const visitId = String(ctx.metadata.visitId ?? ctx.state.roomId ?? 'visit-101');
-    const role = String(ctx.metadata.role ?? 'participant');
 
     return (
-      <div className="tm-consent-card" data-telemed-consent="true">
-        <div className="tm-consent-card__header">
-          <strong>Telehealth Informed Consent</strong>
-          <span className="meet-pill meet-pill--muted">{visitId}</span>
-        </div>
-        <p className="tm-consent-card__body">
-          You are joining an encrypted clinical consultation as <strong>{role}</strong>. Media and
-          chat are encrypted in transit; clinical recording requires explicit consent from all
-          participants before capture begins.
-        </p>
-        <label className="tm-consent-card__checkbox">
-          <input
-            type="checkbox"
-            checked={accepted}
-            onChange={(ev) => store.setAccepted(ev.target.checked)}
-            data-consent-checkbox="true"
-          />
-          <span>
-            I acknowledge and consent to participate in this telehealth video consultation.
+      <label className="tm-consent" data-telemed-consent="true">
+        <input
+          type="checkbox"
+          checked={accepted}
+          onChange={(ev) => store.setAccepted(ev.target.checked)}
+          data-consent-checkbox="true"
+        />
+        <span>
+          <strong>I consent to a telehealth visit</strong>
+          <span className="tm-note">
+            Care by video has limits compared with an exam in person, and you can stop at any time.
+            The visit is recorded only if everyone agrees.
           </span>
-        </label>
-      </div>
+        </span>
+      </label>
     );
   }
 
@@ -82,8 +73,7 @@ export function createTelemedConsentPlugin(): MeetingPlugin & {
         if (!store.getSnapshot()) {
           return {
             allow: false,
-            reason:
-              'Please check the Telehealth Informed Consent box before joining the consultation.',
+            reason: 'Tick the telehealth consent box to join the consultation.',
           };
         }
         return { allow: true };

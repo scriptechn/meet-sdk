@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import {
   MeetClient,
   type JoinMeetingOptions,
@@ -11,27 +11,29 @@ import {
   type MeetCallKit,
 } from '@scriptechn/meet-react-native-callkit';
 import {
-  MeetingProvider,
+  MobileMeetThemeProvider,
   MobileMeetingScreen,
-  Pressable,
-  SafeAreaView,
-  ScrollView,
-  Text,
-  View,
   createDefaultMobilePlugins,
   createNitroWebRTCMediaAdapter,
-  createStyleSheet,
   loadOptionalModule,
-  openExternalUrl,
+  type NitroWebRTCAdapterOptions,
   type MeetingPlugin,
+  type NitroRTCVideoViewProps,
 } from '@scriptechn/meet-react-native';
+import { pulseCareBrand, pulseCareLabels, pulseCareThemes, type ThemeMode } from './branding.js';
+import { HomeScreen } from './HomeScreen.js';
+import { IncomingVisitCall } from './IncomingVisitCall.js';
 import {
   createEPrescriptionMobilePlugin,
   createPatientVitalsBadgePlugin,
+  createPrescriptionLog,
   createTelemedConsentController,
   createTelemedConsentGuardPlugin,
-  type PatientVitalsSnapshot,
+  createVisitSummaryPlugin,
 } from './plugins/telemed-mobile-plugins.js';
+import { DEMO_APPOINTMENT, type ScheduledVisitAppointment, type VisitRole } from './visits.js';
+
+export type { ScheduledVisitAppointment } from './visits.js';
 
 // ============================================================================
 // Expo Document Picker -> S3 Presigned PUT Upload Bridge
@@ -102,19 +104,8 @@ export function createExpoDocumentPickerHandler(
 }
 
 // ============================================================================
-// Telemedicine Appointment Configuration & Incoming Call Routing
+// PulseCare Mobile
 // ============================================================================
-
-export interface ScheduledVisitAppointment {
-  readonly visitId: string;
-  readonly roomId: string;
-  readonly token: string;
-  readonly clinicianName: string;
-  readonly patientName: string;
-  readonly specialty: string;
-  readonly scheduledTimeLabel: string;
-  readonly patientVitals: PatientVitalsSnapshot;
-}
 
 export interface TelemedAppProps {
   /** Signaling WebSocket endpoint (e.g. `wss://meet.yourclinic.com/ws`). */
@@ -125,93 +116,85 @@ export interface TelemedAppProps {
   readonly callKit?: MeetCallKit | null;
   /** Optional `expo-document-picker` override. */
   readonly documentPicker?: ExpoDocumentPickerModule;
+  /** Native WebRTC modules for the media adapter. Metro can't find them by name (see README). */
+  readonly mediaAdapterOptions?: NitroWebRTCAdapterOptions;
+  /** `RTCVideoView` from `@scriptechn/react-native-nitro-webrtc-view`. */
+  readonly videoViewComponent?: ComponentType<NitroRTCVideoViewProps>;
 }
 
-const DEMO_APPOINTMENT: ScheduledVisitAppointment = {
-  visitId: 'visit-2026-0419',
-  roomId: 'room-telemed-0419',
-  token: 'demo-signed-visit-jwt',
-  clinicianName: 'Dr. Nadia Mansour, MD',
-  patientName: 'Layla Hassan',
-  specialty: 'Cardiology Follow-up',
-  scheduledTimeLabel: 'Today • 14:30',
-  patientVitals: {
-    heartRateBpm: 72,
-    bloodPressure: '118/76',
-    spo2Percent: 99,
-    temperatureC: 36.7,
-    recordedAtLabel: '2m ago',
-  },
-};
+interface ActiveVisit {
+  readonly joinOptions: JoinMeetingOptions;
+  /** System call that owns audio and the lock screen, when native calling is available. */
+  readonly callId: string | null;
+  /** Skips pre-join. Only for an answered call whose consent is already on file. */
+  readonly autoJoin: boolean;
+}
 
-function parseIncomingCallRoom(snapshot: CallSnapshot, fallbackRoomId: string): {
-  roomId: string;
-  token: string;
-} {
+interface RingingCall {
+  readonly snapshot: CallSnapshot;
+  /** Rings inside the app only, because this build has no native calling. */
+  readonly preview: boolean;
+}
+
+function parseIncomingCall(
+  snapshot: CallSnapshot,
+  fallback: { readonly roomId: string; readonly token: string },
+): { readonly roomId: string; readonly token: string } {
   if (snapshot.opaqueContext) {
     try {
-      const parsed = JSON.parse(snapshot.opaqueContext) as {
-        roomId?: string;
-        token?: string;
-      };
-      if (parsed.roomId && parsed.token) {
+      const parsed = JSON.parse(snapshot.opaqueContext) as { roomId?: unknown; token?: unknown };
+      if (typeof parsed.roomId === 'string' && typeof parsed.token === 'string') {
         return { roomId: parsed.roomId, token: parsed.token };
       }
     } catch {
-      // Fall back to default visit credentials
+      // Not our payload: use the scheduled visit
     }
   }
-  return {
-    roomId: snapshot.handle || fallbackRoomId,
-    token: DEMO_APPOINTMENT.token,
-  };
+  return { roomId: snapshot.handle || fallback.roomId, token: fallback.token };
 }
 
+const uniqueId = () => Date.now().toString(36);
+
 /**
- * Full React Native 0.88+ (SwiftPM) Telemedicine Example App.
+ * PulseCare Mobile: a telemedicine app built on `@scriptechn/meet-react-native`.
  *
- * Showcases:
- * - **Flow A — Scheduled Appointment**: "Join Visit" starts a CallKit / Core Telecom
- *   managed call (`startScheduledCall`) with zero PushKit requirement.
- * - **Flow B — Incoming VoIP Call**: Listens to `callKit.onTransition` (including cold-start
- *   lock-screen answer replay) so when the doctor rings the patient, answering transitions
- *   straight into `<MobileMeetingScreen />`.
- * - **DeepFilterNet3 AI Noise Suppression** enabled by default for noisy home & clinic audio.
- * - **Encrypted S3 medical file attachments** wired with `expo-document-picker`.
- * - **Custom Telemedicine Plugins**: Doctor e-Prescription bottom sheet (`keepMounted: true`),
- *   Patient Vitals `tile.badge`, and Pre-Join Telehealth Informed Consent guard.
+ * - **Flow A, scheduled visit**: "Join visit" starts a CallKit / Core Telecom managed call
+ *   (`startScheduledCall`, no PushKit needed) and opens the pre-join consent gate.
+ * - **Flow B, the doctor rings**: follows `callKit.onTransition`, including an answer from the
+ *   lock screen that cold-started the app. Without native calling, the home screen previews it.
+ * - The meeting UI is branded entirely through `theme`, `brand`, `labels` and `plugins`.
  */
 export function TelemedMobileApp({
   signalingUrl = 'wss://meet.example.clinic/meet-ws',
   appointment = DEMO_APPOINTMENT,
   callKit: injectedCallKit,
   documentPicker,
+  mediaAdapterOptions,
+  videoViewComponent,
 }: TelemedAppProps): ReactNode {
-  const [activeCallId, setActiveCallId] = useState<string | null>(null);
-  const [ringingCall, setRingingCall] = useState<CallSnapshot | null>(null);
-  const [inMeetingFlow, setInMeetingFlow] = useState(false);
-  const [activeJoinOptions, setActiveJoinOptions] = useState<JoinMeetingOptions>({
-    roomId: appointment.roomId,
-    token: appointment.token,
-    audio: true,
-    video: true,
-  });
+  const [themeMode, setThemeMode] = useState<ThemeMode>('light');
+  const [role, setRole] = useState<VisitRole>('patient');
+  const [visit, setVisit] = useState<ActiveVisit | null>(null);
+  const [ringing, setRinging] = useState<RingingCall | null>(null);
+  const [opening, setOpening] = useState(false);
 
-  // Resolve CallKit safely when running inside a native RN 0.88+ build (null in pure preview/tests)
+  const theme = pulseCareThemes[themeMode];
+  const token = appointment.tokens?.[role] ?? appointment.token;
+
+  // Null in builds without the native module (previews, tests, Expo Go)
   const callKit = useMemo<MeetCallKit | null>(() => {
-    if (injectedCallKit !== undefined) {
-      return injectedCallKit;
-    }
+    if (injectedCallKit !== undefined) return injectedCallKit;
     return isMeetCallKitAvailable() ? getMeetCallKit() : null;
   }, [injectedCallKit]);
 
-  // 1. Nitro WebRTC + DeepFilterNet3 adapter + Headless MeetClient (StrictMode-safe lifecycle!)
-  //    Escape hatch: swap `createNitroWebRTCMediaAdapter` to `createFallbackRNWebRTCMediaAdapter()` if blocked on Nitro.
+  // Nitro WebRTC + DeepFilterNet3. If Nitro is not an option yet, swap in
+  // `createFallbackRNWebRTCMediaAdapter()`: nothing else changes.
   const [{ mediaAdapter, client }] = useState(() => {
     const adapter = createNitroWebRTCMediaAdapter({
       handlerName: 'Chrome111',
       initialNoiseSuppression: true,
       captureTimeoutMs: 10_000,
+      ...mediaAdapterOptions,
     });
     const meetClient = new MeetClient({
       url: signalingUrl,
@@ -222,7 +205,8 @@ export function TelemedMobileApp({
     return { mediaAdapter: adapter, client: meetClient };
   });
 
-  // Enable DeepFilterNet3 by default; only tear down on real unmount (not StrictMode double-invoke)
+  // Noise suppression is on by default. Tear down on a real unmount only, because StrictMode
+  // runs effects twice.
   useEffect(() => {
     let active = true;
     void client.setNoiseSuppression(true);
@@ -237,339 +221,252 @@ export function TelemedMobileApp({
     };
   }, [client, mediaAdapter]);
 
-  // 3. Shared Pre-Join Informed Consent controller
-  const consentController = useMemo(() => createTelemedConsentController(false), []);
+  const [consent] = useState(() => createTelemedConsentController(false));
+  const [prescriptions] = useState(createPrescriptionLog);
 
-  // 4. Built-in mobile plugins + Telemedicine clinical plugins
   const plugins = useMemo<readonly MeetingPlugin[]>(
     () => [
       ...createDefaultMobilePlugins({
-        chat: {
-          pickFile: createExpoDocumentPickerHandler(documentPicker),
-          openUrl: async (url) => {
-            await openExternalUrl(url);
-          },
-        },
-        recording: {
-          requireConsent: true,
-        },
+        chat: { pickFile: createExpoDocumentPickerHandler(documentPicker) },
+        recording: { requireConsent: true },
       }),
-      createEPrescriptionMobilePlugin(),
-      createPatientVitalsBadgePlugin({
-        defaultVitals: appointment.patientVitals,
-      }),
-      createTelemedConsentGuardPlugin(consentController),
+      createEPrescriptionMobilePlugin({ log: prescriptions }),
+      createPatientVitalsBadgePlugin({ defaultVitals: appointment.patientVitals }),
+      createTelemedConsentGuardPlugin(consent),
+      createVisitSummaryPlugin({ appointment, log: prescriptions }),
     ],
-    [appointment.patientVitals, consentController, documentPicker],
+    [appointment, consent, documentPicker, prescriptions],
   );
 
-  // 5. Flow B — Incoming Call Handler (Doctor Rings Patient via VoIP Push / FCM -> CallKit Answer)
+  const metadata = useMemo(
+    () => ({
+      appointmentId: appointment.visitId,
+      specialty: appointment.specialty,
+      patientVitals: appointment.patientVitals,
+    }),
+    [appointment],
+  );
+
+  const openVisit = useCallback(
+    async (next: ActiveVisit) => {
+      const state = client.getSnapshot().connectionState;
+      if (state !== 'idle' && state !== 'prejoin' && state !== 'ended') {
+        await client.leave('switched_visit');
+      }
+      client.enterPrejoin(next.joinOptions.roomId);
+      setRinging(null);
+      setVisit(next);
+      // With a system call, the CallKit binding joins. A failure shows on the meeting screen.
+      if (next.autoJoin && !next.callId) client.join(next.joinOptions).catch(() => undefined);
+    },
+    [client],
+  );
+
+  const answerVisit = useCallback(
+    (snapshot: CallSnapshot, callId: string | null) => {
+      const target = parseIncomingCall(snapshot, {
+        roomId: appointment.roomId,
+        token: appointment.tokens?.patient ?? appointment.token,
+      });
+      prescriptions.clear();
+      return openVisit({
+        joinOptions: { ...target, audio: true, video: snapshot.mediaType === 'video' },
+        callId,
+        // Answering is not consent: first-time callers still see the consent gate.
+        autoJoin: consent.isConsentAccepted(),
+      });
+    },
+    [appointment, consent, openVisit, prescriptions],
+  );
+
+  // Flow B: the doctor rings through VoIP push / FCM
+  const answeredCallId = useRef<string | null>(null);
   useEffect(() => {
-    if (!callKit) {
-      return;
-    }
+    if (!callKit) return;
 
     const handleSnapshot = (snapshot: CallSnapshot) => {
-      if (snapshot.direction === 'incoming' && snapshot.system === 'ringing') {
-        setRingingCall(snapshot);
-        return;
-      }
-
-      if (snapshot.direction === 'incoming' && snapshot.system === 'accepted') {
-        // Patient answered on iOS CallKit / Android lock screen -> transition straight into call!
-        const target = parseIncomingCallRoom(snapshot, appointment.roomId);
-        consentController.setConsentAccepted(true);
-        setRingingCall(null);
-        setActiveCallId(snapshot.callId);
-        setActiveJoinOptions({
-          roomId: target.roomId,
-          token: target.token,
-          audio: true,
-          video: snapshot.mediaType === 'video',
-        });
-        setInMeetingFlow(true);
-        return;
-      }
-
       if (snapshot.system === 'ended') {
-        setRingingCall((prev) => (prev?.callId === snapshot.callId ? null : prev));
-        setActiveCallId((prev) => (prev === snapshot.callId ? null : prev));
+        setRinging((prev) => (prev?.snapshot.callId === snapshot.callId ? null : prev));
+        // Once joined, the meeting screen leaves and shows the summary by itself. Before that
+        // there was no visit to summarise.
+        if (client.getSnapshot().connectionState === 'prejoin') {
+          setVisit((prev) => (prev?.callId === snapshot.callId ? null : prev));
+        }
+        return;
+      }
+      if (snapshot.direction !== 'incoming') return;
+      if (snapshot.system === 'ringing') {
+        setRinging({ snapshot, preview: false });
+      } else if (snapshot.system === 'accepted' && answeredCallId.current !== snapshot.callId) {
+        // Later mute and hold transitions are `accepted` too, so open each call only once
+        answeredCallId.current = snapshot.callId;
+        void answerVisit(snapshot, snapshot.callId);
       }
     };
 
-    // Replay any call answered from a killed app before JS booted
-    for (const existing of callKit.getCalls()) {
-      handleSnapshot(existing);
-    }
+    // Replay a call answered from the lock screen before JavaScript started
+    for (const existing of callKit.getCalls()) handleSnapshot(existing);
+    return callKit.onTransition((transition) => handleSnapshot(transition.snapshot));
+  }, [callKit, answerVisit, client]);
 
-    return callKit.onTransition((transition) => {
-      handleSnapshot(transition.snapshot);
-    });
-  }, [callKit, appointment.roomId, consentController]);
-
-  // 6. Flow A — Scheduled Appointment ("Join Visit" button)
-  const handleStartScheduledVisit = useCallback(async () => {
-    const joinOpts: JoinMeetingOptions = {
-      roomId: appointment.roomId,
-      token: appointment.token,
-      audio: true,
-      video: true,
-    };
-    setActiveJoinOptions(joinOpts);
-
-    if (callKit) {
-      await callKit.startScheduledCall({
-        callId: appointment.visitId,
-        displayName: appointment.clinicianName,
-        handle: appointment.roomId,
-        mediaType: 'video',
-        opaqueContext: JSON.stringify({
-          roomId: appointment.roomId,
-          token: appointment.token,
-        }),
+  // Flow A: the scheduled visit
+  const scheduledCalls = useRef(0);
+  const joinScheduledVisit = useCallback(async () => {
+    setOpening(true);
+    try {
+      let callId: string | null = null;
+      if (callKit) {
+        // The first attempt uses the visit id, so it converges with a doctor ringing the same
+        // visit. Ended call ids are not reused.
+        scheduledCalls.current += 1;
+        const id =
+          scheduledCalls.current === 1
+            ? appointment.visitId
+            : `${appointment.visitId}-${uniqueId()}`;
+        try {
+          await callKit.startScheduledCall({
+            callId: id,
+            displayName: role === 'doctor' ? appointment.patientName : appointment.clinicianName,
+            handle: appointment.roomId,
+            mediaType: 'video',
+            opaqueContext: JSON.stringify({ roomId: appointment.roomId, token }),
+          });
+          callId = id;
+        } catch {
+          // The visit still works without system call integration
+        }
+      }
+      await openVisit({
+        joinOptions: { roomId: appointment.roomId, token, audio: true, video: true },
+        callId,
+        autoJoin: false,
       });
-      setActiveCallId(appointment.visitId);
+    } finally {
+      setOpening(false);
     }
+  }, [appointment, callKit, openVisit, role, token]);
 
-    client.enterPrejoin(appointment.roomId);
-    setInMeetingFlow(true);
-  }, [appointment, callKit, client]);
+  const startScheduledVisit = () => {
+    prescriptions.clear();
+    void joinScheduledVisit();
+  };
 
-  const handleAnswerIncomingInApp = useCallback(async () => {
-    if (!ringingCall || !callKit) return;
-    await callKit.answerCall(ringingCall.callId);
-  }, [ringingCall, callKit]);
+  const simulateIncomingCall = async () => {
+    const descriptor = {
+      callId: `${appointment.visitId}-ring-${uniqueId()}`,
+      displayName: appointment.clinicianName,
+      handle: appointment.roomId,
+      mediaType: 'video' as const,
+      opaqueContext: JSON.stringify({ roomId: appointment.roomId, token }),
+    };
+    if (callKit) {
+      try {
+        await callKit.reportIncomingCall(descriptor);
+        return;
+      } catch {
+        // The system refused (for example Do Not Disturb), so preview inside the app
+      }
+    }
+    setRinging({
+      preview: true,
+      snapshot: {
+        ...descriptor,
+        direction: 'incoming',
+        system: 'ringing',
+        session: 'idle',
+        isMuted: false,
+        isHeld: false,
+        seq: 0,
+        createdAt: Date.now(),
+      },
+    });
+  };
 
-  const handleDeclineIncomingInApp = useCallback(async () => {
-    if (!ringingCall || !callKit) return;
-    await callKit.end(ringingCall.callId, 'declined');
-    setRingingCall(null);
-  }, [ringingCall, callKit]);
+  const answerRinging = () => {
+    if (!ringing) return;
+    if (ringing.preview) void answerVisit(ringing.snapshot, null);
+    else void callKit?.answerCall(ringing.snapshot.callId);
+  };
 
-  const handleExitMeeting = useCallback(() => {
-    setInMeetingFlow(false);
-    setActiveCallId(null);
-  }, []);
+  const declineRinging = () => {
+    if (!ringing) return;
+    if (!ringing.preview) void callKit?.end(ringing.snapshot.callId, 'declined');
+    setRinging(null);
+  };
 
-  // --- Active Meeting Screen (Prejoin -> Lobby -> Connected -> Post-call) ---
-  if (inMeetingFlow) {
+  const changeRole = (next: VisitRole) => {
+    if (next === role) return;
+    // Consent belongs to a person, not to the device
+    consent.setConsentAccepted(false);
+    setRole(next);
+  };
+
+  const closeVisit = () => {
+    const callId = visit?.callId;
+    setVisit(null);
+    if (callId) void callKit?.end(callId, 'local-ended');
+  };
+
+  const callKitBinding = useMemo(
+    () =>
+      callKit && visit?.callId
+        ? {
+            callKit,
+            callId: visit.callId,
+            autoJoin: visit.autoJoin,
+            joinOptions: visit.joinOptions,
+          }
+        : null,
+    [callKit, visit],
+  );
+
+  if (visit) {
     return (
-      <MeetingProvider
+      <MobileMeetingScreen
         client={client}
         plugins={plugins}
-        metadata={{
-          appointmentId: appointment.visitId,
-          specialty: appointment.specialty,
-          patientVitals: appointment.patientVitals,
-        }}
-      >
-        <MobileMeetingScreen
-          title={appointment.specialty}
-          joinOptions={activeJoinOptions}
-          callKit={
-            callKit && activeCallId
-              ? {
-                  callKit,
-                  callId: activeCallId,
-                  // For Flow B (already answered on CallKit), autoJoin connects immediately;
-                  // for Flow A (scheduled visit), prejoin lets user sign Telehealth Consent first.
-                  autoJoin: consentController.isConsentAccepted(),
-                  joinOptions: activeJoinOptions,
-                }
-              : null
-          }
-          onLeave={handleExitMeeting}
-        />
-      </MeetingProvider>
+        metadata={metadata}
+        theme={theme}
+        brand={pulseCareBrand}
+        labels={pulseCareLabels}
+        title={appointment.specialty}
+        joinOptions={visit.joinOptions}
+        callKit={callKitBinding}
+        // An answered call joins at once, so leave the camera free for it
+        previewMediaAdapter={visit.autoJoin ? undefined : mediaAdapter}
+        videoViewComponent={videoViewComponent}
+        onCancelJoin={closeVisit}
+        onRejoin={joinScheduledVisit}
+        onPostCallDone={closeVisit}
+      />
     );
   }
 
-  // --- Home / Upcoming Telemedicine Visit Screen ---
   return (
-    <SafeAreaView style={styles.homeScreen} testID="telemed-home-screen">
-      <ScrollView contentContainerStyle={styles.homeContent}>
-        <Text style={styles.brandTag}>SCRIPTECH TELEMED • RN 0.88+ SWIFTPM</Text>
-        <Text style={styles.homeTitle}>Your Upcoming Visit</Text>
-
-        {/* Flow B: In-app Incoming Ringing Banner (synced with CallKit / FCM) */}
-        {ringingCall && (
-          <View style={styles.incomingCard} testID="telemed-incoming-ring-banner">
-            <Text style={styles.incomingLabel}>INCOMING TELEMEDICINE CALL</Text>
-            <Text style={styles.incomingCaller}>{ringingCall.displayName}</Text>
-            <View style={styles.incomingActions}>
-              <Pressable
-                onPress={() => {
-                  void handleAnswerIncomingInApp();
-                }}
-                style={styles.answerBtn}
-                testID="telemed-incoming-answer-btn"
-              >
-                <Text style={styles.answerBtnText}>Answer Visit</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => {
-                  void handleDeclineIncomingInApp();
-                }}
-                style={styles.declineBtn}
-                testID="telemed-incoming-decline-btn"
-              >
-                <Text style={styles.declineBtnText}>Decline</Text>
-              </Pressable>
-            </View>
-          </View>
-        )}
-
-        {/* Flow A: Scheduled Appointment Card */}
-        <View style={styles.appointmentCard}>
-          <Text style={styles.specialtyBadge}>{appointment.specialty}</Text>
-          <Text style={styles.clinicianName}>{appointment.clinicianName}</Text>
-          <Text style={styles.visitTime}>{appointment.scheduledTimeLabel}</Text>
-
-          <View style={styles.featurePills}>
-            <View style={styles.featurePill}>
-              <Text style={styles.featurePillText}>Nitro WebRTC • Chrome111 L3T3</Text>
-            </View>
-            <View style={styles.featurePill}>
-              <Text style={styles.featurePillText}>DeepFilterNet3 Noise Suppression: ON</Text>
-            </View>
-            <View style={styles.featurePill}>
-              <Text style={styles.featurePillText}>
-                {callKit ? 'CallKit / Core Telecom: Ready' : 'CallKit: Preview Mode'}
-              </Text>
-            </View>
-          </View>
-
-          <Pressable
-            onPress={() => {
-              void handleStartScheduledVisit();
-            }}
-            style={styles.joinVisitBtn}
-            testID="telemed-join-visit-btn"
-          >
-            <Text style={styles.joinVisitBtnText}>Join Visit</Text>
-          </Pressable>
-        </View>
-      </ScrollView>
-    </SafeAreaView>
+    <MobileMeetThemeProvider theme={theme} brand={pulseCareBrand} labels={pulseCareLabels}>
+      {ringing ? (
+        <IncomingVisitCall
+          callerName={ringing.snapshot.displayName}
+          specialty={appointment.specialty}
+          isVideo={ringing.snapshot.mediaType === 'video'}
+          onAnswer={answerRinging}
+          onDecline={declineRinging}
+        />
+      ) : (
+        <HomeScreen
+          appointment={appointment}
+          role={role}
+          onRoleChange={changeRole}
+          themeMode={themeMode}
+          onToggleTheme={() => setThemeMode((mode) => (mode === 'light' ? 'dark' : 'light'))}
+          systemCallsAvailable={callKit !== null}
+          joining={opening}
+          onJoin={startScheduledVisit}
+          onSimulateIncomingCall={() => void simulateIncomingCall()}
+        />
+      )}
+    </MobileMeetThemeProvider>
   );
 }
 
 export default TelemedMobileApp;
-
-const styles = createStyleSheet({
-  homeScreen: {
-    flex: 1,
-    backgroundColor: '#020617',
-  },
-  homeContent: {
-    padding: 20,
-    gap: 16,
-  },
-  brandTag: {
-    color: '#38bdf8',
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 1,
-  },
-  homeTitle: {
-    color: '#f8fafc',
-    fontSize: 26,
-    fontWeight: '800',
-  },
-  incomingCard: {
-    backgroundColor: '#052e16',
-    borderRadius: 16,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: '#22c55e',
-    gap: 10,
-  },
-  incomingLabel: {
-    color: '#86efac',
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 0.8,
-  },
-  incomingCaller: {
-    color: '#ffffff',
-    fontSize: 19,
-    fontWeight: '700',
-  },
-  incomingActions: {
-    flexDirection: 'row',
-    gap: 10,
-  },
-  answerBtn: {
-    flex: 1,
-    backgroundColor: '#16a34a',
-    borderRadius: 10,
-    paddingVertical: 12,
-    alignItems: 'center',
-  },
-  answerBtnText: {
-    color: '#ffffff',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  declineBtn: {
-    flex: 1,
-    backgroundColor: '#991b1b',
-    borderRadius: 10,
-    paddingVertical: 12,
-    alignItems: 'center',
-  },
-  declineBtnText: {
-    color: '#ffffff',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  appointmentCard: {
-    backgroundColor: '#0f172a',
-    borderRadius: 18,
-    padding: 18,
-    borderWidth: 1,
-    borderColor: '#1e293b',
-    gap: 10,
-  },
-  specialtyBadge: {
-    color: '#7dd3fc',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  clinicianName: {
-    color: '#f8fafc',
-    fontSize: 20,
-    fontWeight: '800',
-  },
-  visitTime: {
-    color: '#94a3b8',
-    fontSize: 14,
-  },
-  featurePills: {
-    gap: 6,
-    marginVertical: 6,
-  },
-  featurePill: {
-    backgroundColor: '#1e293b',
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  featurePillText: {
-    color: '#cbd5e1',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  joinVisitBtn: {
-    marginTop: 6,
-    backgroundColor: '#0284c7',
-    borderRadius: 12,
-    paddingVertical: 14,
-    alignItems: 'center',
-  },
-  joinVisitBtnText: {
-    color: '#ffffff',
-    fontSize: 16,
-    fontWeight: '800',
-  },
-});

@@ -1,23 +1,33 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import {
+  MeetIcon,
   Pressable,
   ScrollView,
   Text,
   TextInput,
   View,
-  createStyleSheet,
+  createThemedStyles,
+  useChat,
+  useMeetSelector,
+  useMobileMeetTheme,
+  type GuardResult,
   type MeetingPlugin,
+  type MeetingPluginContext,
   type MobileTileSlotExtra,
   type PluginComponentProps,
 } from '@scriptechn/meet-react-native';
+import { Button, VitalsRow } from '../ui.js';
+import {
+  isVitalsSnapshot,
+  type PatientVitalsSnapshot,
+  type ScheduledVisitAppointment,
+} from '../visits.js';
 
-export interface PatientVitalsSnapshot {
-  readonly heartRateBpm: number;
-  readonly bloodPressure: string;
-  readonly spo2Percent: number;
-  readonly temperatureC: number;
-  readonly recordedAtLabel?: string;
-}
+export type { PatientVitalsSnapshot } from '../visits.js';
+
+// ============================================================================
+// Doctor e-Prescription
+// ============================================================================
 
 export interface IssuedPrescriptionPayload {
   readonly prescriptionId: string;
@@ -30,166 +40,234 @@ export interface IssuedPrescriptionPayload {
   readonly issuedAt: number;
 }
 
+/** Prescriptions issued or received during a visit, shared by the Rx sheet and the summary. */
+export interface PrescriptionLog {
+  getSnapshot(): readonly IssuedPrescriptionPayload[];
+  subscribe(listener: () => void): () => void;
+  add(prescription: IssuedPrescriptionPayload): void;
+  clear(): void;
+}
+
+export function createPrescriptionLog(): PrescriptionLog {
+  let items: readonly IssuedPrescriptionPayload[] = [];
+  const listeners = new Set<() => void>();
+  const update = (next: readonly IssuedPrescriptionPayload[]) => {
+    items = next;
+    for (const listener of listeners) listener();
+  };
+  return {
+    getSnapshot: () => items,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    add(prescription) {
+      if (items.some((item) => item.prescriptionId === prescription.prescriptionId)) return;
+      update([...items, prescription]);
+    },
+    clear() {
+      if (items.length > 0) update([]);
+    },
+  };
+}
+
+function isPrescription(value: unknown): value is IssuedPrescriptionPayload {
+  if (typeof value !== 'object' || value === null) return false;
+  const rx = value as Record<string, unknown>;
+  return ['prescriptionId', 'medication', 'dosage', 'frequency', 'durationDays'].every(
+    (key) => typeof rx[key] === 'string',
+  );
+}
+
 export interface EPrescriptionPluginOptions {
   /** Optional host backend hook invoked when the doctor signs and sends a prescription. */
   readonly onPrescriptionIssued?: (rx: IssuedPrescriptionPayload) => void | Promise<void>;
+  /** Share one log with `createVisitSummaryPlugin` to list prescriptions after the call. */
+  readonly log?: PrescriptionLog;
 }
+
+interface RxDraft {
+  readonly medication: string;
+  readonly dosage: string;
+  readonly frequency: string;
+  readonly durationDays: string;
+  readonly pharmacyNote: string;
+}
+
+const EMPTY_DRAFT: RxDraft = {
+  medication: '',
+  dosage: '',
+  frequency: '',
+  durationDays: '',
+  pharmacyNote: '',
+};
+
+/** Frequently prescribed by this clinic. Picking one fills the form; nothing is sent. */
+const FAVOURITES: readonly RxDraft[] = [
+  {
+    ...EMPTY_DRAFT,
+    medication: 'Bisoprolol',
+    dosage: '2.5 mg',
+    frequency: 'Once daily, in the morning',
+    durationDays: '30 days',
+  },
+  {
+    ...EMPTY_DRAFT,
+    medication: 'Atorvastatin',
+    dosage: '20 mg',
+    frequency: 'Once daily, in the evening',
+    durationDays: '90 days',
+  },
+];
 
 /**
  * Doctor-only e-Prescription bottom sheet plugin (`keepMounted: true`).
  *
- * Because `keepMounted: true` is set, the doctor's in-progress medication, dosage,
- * frequency, and pharmacy notes remain mounted and intact when collapsing the bottom
- * sheet to inspect the patient's camera or opening Chat/Participants.
+ * Because the sheet stays mounted, a half-written prescription survives collapsing it to look at
+ * the patient, or switching to Chat.
  *
- * When issued, broadcasts the signed e-Prescription over the session's AES-256-GCM
- * encrypted plugin message channel (`ctx.messages.send('telemed.rx', 'prescription.issued', ...)`),
- * surfacing a live confirmation toast in the patient's `floating` slot.
+ * Issuing one first calls `onPrescriptionIssued` (the system of record), then notifies the
+ * patient over the session's encrypted plugin channel, which shows a toast in `floating`.
  */
 export function createEPrescriptionMobilePlugin(
   options: EPrescriptionPluginOptions = {},
 ): MeetingPlugin {
+  const log = options.log ?? createPrescriptionLog();
+
   function EPrescriptionSheet({ ctx }: PluginComponentProps): ReactNode {
-    const [medication, setMedication] = useState('Amoxicillin');
-    const [dosage, setDosage] = useState('500 mg');
-    const [frequency, setFrequency] = useState('3 times daily after meals');
-    const [durationDays, setDurationDays] = useState('7 days');
-    const [pharmacyNote, setPharmacyNote] = useState('Send electronically to preferred pharmacy');
+    const styles = useStyles();
+    const { tokens } = useMobileMeetTheme();
+    const [draft, setDraft] = useState<RxDraft>(EMPTY_DRAFT);
     const [submitting, setSubmitting] = useState(false);
-    const [issuedHistory, setIssuedHistory] = useState<readonly IssuedPrescriptionPayload[]>([]);
-    const [statusMessage, setStatusMessage] = useState<string | null>(null);
+    const [status, setStatus] = useState<{ text: string; failed: boolean } | null>(null);
+    const issued = useSyncExternalStore(log.subscribe, log.getSnapshot, log.getSnapshot);
+
+    const ready = Boolean(draft.medication.trim() && draft.dosage.trim() && draft.frequency.trim());
 
     const handleIssue = async () => {
-      const med = medication.trim();
-      const dose = dosage.trim();
-      if (!med || !dose || submitting) return;
+      if (!ready || submitting) return;
+      const payload: IssuedPrescriptionPayload = {
+        prescriptionId: `rx_${Date.now().toString(36)}`,
+        medication: draft.medication.trim(),
+        dosage: draft.dosage.trim(),
+        frequency: draft.frequency.trim(),
+        durationDays: draft.durationDays.trim(),
+        pharmacyNote: draft.pharmacyNote.trim(),
+        issuedBy: ctx.state.me?.displayName ?? 'Clinician',
+        issuedAt: Date.now(),
+      };
+      const name = `${payload.medication} ${payload.dosage}`;
 
       setSubmitting(true);
-      setStatusMessage(null);
+      setStatus(null);
       try {
-        const payload: IssuedPrescriptionPayload = {
-          prescriptionId: `rx_${Date.now().toString(36)}`,
-          medication: med,
-          dosage: dose,
-          frequency: frequency.trim() || 'As directed',
-          durationDays: durationDays.trim() || '7 days',
-          pharmacyNote: pharmacyNote.trim(),
-          issuedBy: ctx.state.me?.displayName ?? 'Clinician',
-          issuedAt: Date.now(),
-        };
-
         await options.onPrescriptionIssued?.(payload);
-        await ctx.messages.send('telemed.rx', 'prescription.issued', payload);
-        setIssuedHistory((prev) => [payload, ...prev]);
-        setStatusMessage(`Issued ${payload.medication} ${payload.dosage} to patient chart.`);
       } catch (err) {
-        setStatusMessage(err instanceof Error ? err.message : 'Unable to send prescription');
+        const reason = err instanceof Error ? ` ${err.message}` : '';
+        setStatus({ text: `${name} was not issued. Try again.${reason}`, failed: true });
+        setSubmitting(false);
+        return;
+      }
+
+      // It is on record from here on, so clear the draft: a failed notification must not lead
+      // to the same medication being issued twice.
+      log.add(payload);
+      setDraft(EMPTY_DRAFT);
+      try {
+        await ctx.messages.send('telemed.rx', 'prescription.issued', payload);
+        setStatus({ text: `${name} sent to the patient.`, failed: false });
+      } catch {
+        setStatus({
+          text: `${name} was issued, but the patient did not get the notification.`,
+          failed: true,
+        });
       } finally {
         setSubmitting(false);
       }
     };
 
+    const field = (
+      key: keyof RxDraft,
+      label: string,
+      placeholder: string,
+      testID: string,
+      multiline = false,
+    ) => (
+      <View style={styles.field}>
+        <Text style={styles.fieldLabel}>{label}</Text>
+        <TextInput
+          value={draft[key]}
+          onChangeText={(text) => setDraft((prev) => ({ ...prev, [key]: text }))}
+          placeholder={placeholder}
+          placeholderTextColor={tokens.colors.textMuted}
+          accessibilityLabel={label}
+          multiline={multiline}
+          style={[styles.input, multiline && styles.inputMultiline]}
+          testID={testID}
+        />
+      </View>
+    );
+
     return (
-      <ScrollView style={styles.rxContainer} contentContainerStyle={styles.rxContent}>
-        <Text style={styles.rxHint}>
-          Draft stays preserved when you collapse this sheet to view the patient.
-        </Text>
-
-        <View style={styles.fieldGroup}>
-          <Text style={styles.fieldLabel}>Medication</Text>
-          <TextInput
-            value={medication}
-            onChangeText={setMedication}
-            placeholder="e.g. Amoxicillin"
-            placeholderTextColor="#64748b"
-            style={styles.input}
-            testID="telemed-rx-medication"
-          />
+      <ScrollView
+        style={styles.fill}
+        contentContainerStyle={styles.rxContent}
+        keyboardShouldPersistTaps="handled"
+      >
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Often prescribed</Text>
+          <View style={styles.favourites}>
+            {FAVOURITES.map((favourite) => (
+              <Pressable
+                key={favourite.medication}
+                onPress={() => setDraft(favourite)}
+                style={({ pressed }) => [styles.favourite, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel={`Fill in ${favourite.medication} ${favourite.dosage}`}
+                testID={`telemed-rx-favourite-${favourite.medication.toLowerCase()}`}
+              >
+                <MeetIcon name="plus" size={14} color={tokens.colors.accentText} />
+                <Text style={styles.favouriteText}>
+                  {favourite.medication} {favourite.dosage}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
         </View>
 
+        {field('medication', 'Medication', 'Name', 'telemed-rx-medication')}
         <View style={styles.fieldRow}>
-          <View style={styles.fieldHalf}>
-            <Text style={styles.fieldLabel}>Dosage</Text>
-            <TextInput
-              value={dosage}
-              onChangeText={setDosage}
-              placeholder="500 mg"
-              placeholderTextColor="#64748b"
-              style={styles.input}
-              testID="telemed-rx-dosage"
-            />
-          </View>
-          <View style={styles.fieldHalf}>
-            <Text style={styles.fieldLabel}>Duration</Text>
-            <TextInput
-              value={durationDays}
-              onChangeText={setDurationDays}
-              placeholder="7 days"
-              placeholderTextColor="#64748b"
-              style={styles.input}
-              testID="telemed-rx-duration"
-            />
-          </View>
+          {field('dosage', 'Dosage', '500 mg', 'telemed-rx-dosage')}
+          {field('durationDays', 'Duration', '7 days', 'telemed-rx-duration')}
         </View>
+        {field('frequency', 'Instructions', 'One capsule every 8 hours', 'telemed-rx-frequency')}
+        {field('pharmacyNote', 'Note to pharmacist', 'Optional', 'telemed-rx-notes', true)}
 
-        <View style={styles.fieldGroup}>
-          <Text style={styles.fieldLabel}>Instructions / Frequency</Text>
-          <TextInput
-            value={frequency}
-            onChangeText={setFrequency}
-            placeholder="Take 1 capsule every 8 hours"
-            placeholderTextColor="#64748b"
-            style={styles.input}
-            testID="telemed-rx-frequency"
-          />
-        </View>
-
-        <View style={styles.fieldGroup}>
-          <Text style={styles.fieldLabel}>Pharmacy Notes</Text>
-          <TextInput
-            value={pharmacyNote}
-            onChangeText={setPharmacyNote}
-            multiline
-            numberOfLines={2}
-            placeholder="Optional pharmacist instructions"
-            placeholderTextColor="#64748b"
-            style={[styles.input, styles.multilineInput]}
-            testID="telemed-rx-notes"
-          />
-        </View>
-
-        {statusMessage && (
-          <View style={styles.statusBanner} testID="telemed-rx-status">
-            <Text style={styles.statusBannerText}>{statusMessage}</Text>
+        {status && (
+          <View
+            style={[styles.status, status.failed && styles.statusFailed]}
+            accessibilityLiveRegion="polite"
+            testID="telemed-rx-status"
+          >
+            <Text style={[styles.statusText, status.failed && styles.statusTextFailed]}>
+              {status.text}
+            </Text>
           </View>
         )}
 
-        <Pressable
-          disabled={submitting || !medication.trim() || !dosage.trim()}
-          onPress={() => {
-            void handleIssue();
-          }}
-          style={[styles.issueBtn, submitting && styles.issueBtnDisabled]}
+        <Button
+          label={submitting ? 'Signing…' : 'Sign and send'}
+          disabled={submitting || !ready}
+          onPress={() => void handleIssue()}
           testID="telemed-rx-issue-btn"
-        >
-          <Text style={styles.issueBtnText}>
-            {submitting ? 'Signing & Sending...' : 'Sign & Send e-Prescription'}
-          </Text>
-        </Pressable>
+        />
 
-        {issuedHistory.length > 0 && (
-          <View style={styles.historyBlock}>
-            <Text style={styles.fieldLabel}>ISSUED THIS VISIT ({issuedHistory.length})</Text>
-            {issuedHistory.map((item) => (
-              <View key={item.prescriptionId} style={styles.historyCard}>
-                <Text style={styles.historyTitle}>
-                  {item.medication} • {item.dosage}
-                </Text>
-                <Text style={styles.historySub}>
-                  {item.frequency} ({item.durationDays})
-                </Text>
-              </View>
-            ))}
+        {issued.length > 0 && (
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>Issued in this visit</Text>
+            <PrescriptionList items={issued} />
           </View>
         )}
       </ScrollView>
@@ -197,32 +275,45 @@ export function createEPrescriptionMobilePlugin(
   }
 
   function PatientRxReceivedToast({ ctx }: PluginComponentProps): ReactNode {
-    const [latestRx, setLatestRx] = useState<IssuedPrescriptionPayload | null>(null);
+    const styles = useStyles();
+    const { tokens } = useMobileMeetTheme();
+    const [latest, setLatest] = useState<IssuedPrescriptionPayload | null>(null);
 
-    useEffect(() => {
-      return ctx.messages.on<IssuedPrescriptionPayload>(
-        'telemed.rx',
-        'prescription.issued',
-        (event) => {
-          setLatestRx(event.payload);
-        },
-      );
-    }, [ctx.messages]);
+    useEffect(
+      () =>
+        ctx.messages.on('telemed.rx', 'prescription.issued', (event) => {
+          // Anyone with `plugin:message` can send on this channel, so check who it came from.
+          const sender = ctx.state.participants[event.senderPeerId];
+          if (sender?.role !== 'doctor' || !isPrescription(event.payload)) return;
+          log.add(event.payload);
+          if (event.senderPeerId !== ctx.state.me?.peerId) setLatest(event.payload);
+        }),
+      [ctx],
+    );
 
-    if (!latestRx) {
-      return null;
-    }
-
+    if (!latest) return null;
     return (
-      <View style={styles.rxToast} testID="telemed-rx-received-toast">
-        <View style={styles.rxToastCopy}>
-          <Text style={styles.rxToastTitle}>New e-Prescription Issued</Text>
-          <Text style={styles.rxToastBody}>
-            {latestRx.medication} {latestRx.dosage} — {latestRx.frequency}
+      <View
+        style={styles.toast}
+        accessibilityLiveRegion="polite"
+        testID="telemed-rx-received-toast"
+      >
+        <MeetIcon name="file" size={22} color={tokens.colors.accentText} />
+        <View style={styles.grow}>
+          <Text style={styles.toastTitle}>New prescription</Text>
+          <Text style={styles.toastText}>
+            {latest.medication} {latest.dosage}. {latest.frequency}
           </Text>
         </View>
-        <Pressable onPress={() => setLatestRx(null)} style={styles.rxToastDismiss}>
-          <Text style={styles.rxToastDismissText}>OK</Text>
+        <Pressable
+          onPress={() => setLatest(null)}
+          style={({ pressed }) => [styles.toastDismiss, pressed && styles.pressed]}
+          accessibilityRole="button"
+          accessibilityLabel="Dismiss"
+          hitSlop={8}
+          testID="telemed-rx-toast-dismiss"
+        >
+          <MeetIcon name="close" size={16} color={tokens.colors.controlIcon} />
         </Pressable>
       </View>
     );
@@ -234,6 +325,7 @@ export function createEPrescriptionMobilePlugin(
       {
         id: 'telemed-rx',
         title: 'e-Prescription',
+        icon: 'file',
         order: 5,
         keepMounted: true, // Preserves draft prescription across sheet collapse!
         visible: (ctx) => ctx.state.me?.role === 'doctor',
@@ -243,7 +335,8 @@ export function createEPrescriptionMobilePlugin(
     toolbar: [
       {
         id: 'telemed-rx-btn',
-        label: 'Rx',
+        label: 'Prescribe',
+        icon: 'file',
         placement: 'primary',
         order: 5,
         visible: (ctx) => ctx.state.me?.role === 'doctor',
@@ -252,47 +345,85 @@ export function createEPrescriptionMobilePlugin(
       },
     ],
     slots: {
-      floating: [
-        {
-          id: 'patient-rx-toast',
-          order: 1,
-          component: PatientRxReceivedToast,
-        },
-      ],
+      floating: [{ id: 'patient-rx-toast', order: 1, component: PatientRxReceivedToast }],
     },
   };
 }
 
+function PrescriptionList({
+  items,
+}: {
+  readonly items: readonly IssuedPrescriptionPayload[];
+}): ReactNode {
+  const styles = useStyles();
+  return (
+    <View style={styles.group}>
+      {items.map((item, index) => (
+        <View
+          key={item.prescriptionId}
+          style={[styles.groupRow, index > 0 && styles.groupDivider]}
+        >
+          <Text style={styles.rowTitle}>
+            {item.medication} {item.dosage}
+          </Text>
+          <Text style={styles.rowDetail}>
+            {[item.frequency, item.durationDays].filter(Boolean).join(', ')}
+          </Text>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+// ============================================================================
+// Patient vitals badge
+// ============================================================================
+
+const countPatients = (state: MeetingPluginContext['state']): number =>
+  Object.values(state.participants).filter((peer) => peer.role === 'patient').length;
+
 /**
- * Renders live patient vitals (Heart Rate, Blood Pressure, SpO2, Temperature) inside the
- * `tile.badge` slot on the patient's mobile video tile for the clinician.
+ * Shows the patient's vitals (heart rate, blood pressure, SpO₂, temperature) in the `tile.badge`
+ * slot of the patient's tile, for the clinician. Inside the small self-view it collapses to the
+ * heart rate.
  */
 export function createPatientVitalsBadgePlugin(options?: {
   readonly defaultVitals?: PatientVitalsSnapshot;
   readonly visibleToPatient?: boolean;
 }): MeetingPlugin {
   function PatientVitalsTileBadge({ ctx, extra }: PluginComponentProps): ReactNode {
-    const tileExtra = extra as MobileTileSlotExtra | undefined;
-    const peer = tileExtra?.peer;
-    if (!peer || peer.role !== 'patient') {
-      return null;
-    }
+    const styles = useStyles();
+    const patientCount = useMeetSelector(countPatients);
+    const tile = extra as MobileTileSlotExtra | undefined;
+    const peer = tile?.peer;
+    if (!peer || peer.role !== 'patient' || tile.isScreenShare) return null;
 
-    const fromPeerMeta = peer.publicMetadata?.vitals as PatientVitalsSnapshot | undefined;
-    const fromMeetingMeta = ctx.metadata.patientVitals as PatientVitalsSnapshot | undefined;
-    const vitals = fromPeerMeta ?? fromMeetingMeta ?? options?.defaultVitals;
-    if (!vitals) {
-      return null;
-    }
+    // Appointment vitals carry no participant id. With two patients in the call they could end
+    // up on the wrong person, so only the participant's own metadata is trusted then.
+    const vitals = [
+      peer.publicMetadata?.vitals,
+      ...(patientCount === 1 ? [ctx.metadata.patientVitals, options?.defaultVitals] : []),
+    ].find(isVitalsSnapshot);
+    if (!vitals) return null;
 
+    const compact = tile.variant === 'floating';
     return (
-      <View style={styles.vitalsBadge} testID={`telemed-vitals-badge-${peer.peerId}`}>
-        <Text style={styles.vitalsLine}>
-          HR {vitals.heartRateBpm} • BP {vitals.bloodPressure}
+      <View
+        style={styles.vitalsBadge}
+        testID={`telemed-vitals-badge-${peer.peerId}`}
+        accessible
+        accessibilityLabel={`Heart rate ${vitals.heartRateBpm}, blood pressure ${vitals.bloodPressure}, oxygen ${vitals.spo2Percent} percent, temperature ${vitals.temperatureC.toFixed(1)} degrees`}
+      >
+        <Text style={styles.vitalsMain}>
+          {compact
+            ? `${vitals.heartRateBpm} bpm`
+            : `${vitals.heartRateBpm} bpm   ${vitals.bloodPressure}`}
         </Text>
-        <Text style={styles.vitalsSubLine}>
-          SpO2 {vitals.spo2Percent}% • {vitals.temperatureC.toFixed(1)}°C
-        </Text>
+        {!compact && (
+          <Text style={styles.vitalsMore}>
+            {`SpO₂ ${vitals.spo2Percent}%   ${vitals.temperatureC.toFixed(1)} °C`}
+          </Text>
+        )}
       </View>
     );
   }
@@ -312,6 +443,10 @@ export function createPatientVitalsBadgePlugin(options?: {
     },
   };
 }
+
+// ============================================================================
+// Pre-join informed consent
+// ============================================================================
 
 export interface TelemedConsentGuardController {
   isConsentAccepted(): boolean;
@@ -344,282 +479,252 @@ export function createTelemedConsentController(
 /**
  * Pre-Join Telehealth Informed Consent plugin.
  *
- * - Renders an interactive consent checkbox in the `prejoin.content` slot.
- * - Enforces an async `guards.beforeJoin` guard blocking `commands.join()` until the
- *   participant confirms telehealth consent.
- * - Also provides a `guards.beforeRecordingStart` check ensuring consent is acknowledged
- *   before clinical recording begins.
+ * - Renders a consent checkbox in the `prejoin.content` slot.
+ * - `guards.beforeJoin` blocks joining until the participant accepts.
+ * - `guards.beforeRecordingStart` applies the same check before a clinical recording.
  */
 export function createTelemedConsentGuardPlugin(
   controller: TelemedConsentGuardController = createTelemedConsentController(false),
 ): MeetingPlugin {
   function PreJoinConsentCard(_props: PluginComponentProps): ReactNode {
-    const [accepted, setAccepted] = useState(() => controller.isConsentAccepted());
-
-    useEffect(() => {
-      return controller.subscribe(() => {
-        setAccepted(controller.isConsentAccepted());
-      });
-    }, []);
-
-    const toggle = () => {
-      controller.setConsentAccepted(!accepted);
-    };
+    const styles = useStyles();
+    const { tokens } = useMobileMeetTheme();
+    const accepted = useSyncExternalStore(
+      controller.subscribe,
+      controller.isConsentAccepted,
+      controller.isConsentAccepted,
+    );
 
     return (
-      <View style={styles.consentCard} testID="telemed-prejoin-consent-card">
-        <Text style={styles.consentHeading}>Telehealth Informed Consent</Text>
-        <Text style={styles.consentBody}>
-          I understand this visit is conducted over encrypted live audio and video, and that
-          I may decline session recording at any time.
-        </Text>
-        <Pressable
-          onPress={toggle}
-          style={[styles.consentToggleRow, accepted && styles.consentToggleRowChecked]}
-          accessibilityRole="checkbox"
-          accessibilityState={{ checked: accepted }}
-          testID="telemed-prejoin-consent-checkbox"
-        >
-          <View style={[styles.checkboxBox, accepted && styles.checkboxBoxChecked]}>
-            <Text style={styles.checkboxMark}>{accepted ? '✓' : ''}</Text>
-          </View>
-          <Text style={styles.consentToggleLabel}>
-            I agree to the Telehealth Informed Consent & Privacy Notice
+      <Pressable
+        onPress={() => controller.setConsentAccepted(!accepted)}
+        style={[styles.consent, accepted && styles.consentAccepted]}
+        accessibilityRole="checkbox"
+        accessibilityState={{ checked: accepted }}
+        testID="telemed-prejoin-consent-checkbox"
+      >
+        <View style={[styles.checkbox, accepted && styles.checkboxChecked]}>
+          {accepted && <MeetIcon name="check" size={16} color={tokens.colors.onAccent} />}
+        </View>
+        <View style={styles.grow}>
+          <Text style={styles.consentTitle}>I agree to a telehealth visit</Text>
+          <Text style={styles.consentText}>
+            My visit takes place over live video, with the same privacy rules as a clinic visit. I
+            can decline recording at any time.
           </Text>
-        </Pressable>
-      </View>
+        </View>
+      </Pressable>
     );
   }
+
+  const requireConsent = (reason: string) => async (): Promise<GuardResult> =>
+    controller.isConsentAccepted() ? { allow: true } : { allow: false, reason };
 
   return {
     id: 'telemed.mobile.consent',
     slots: {
       'prejoin.content': [
-        {
-          id: 'telehealth-consent-form',
-          order: 1,
-          component: PreJoinConsentCard,
-        },
+        { id: 'telehealth-consent-form', order: 1, component: PreJoinConsentCard },
       ],
     },
     guards: {
-      beforeJoin: async () => {
-        if (!controller.isConsentAccepted()) {
-          return {
-            allow: false,
-            reason: 'Please accept the Telehealth Informed Consent before joining the visit.',
-          };
-        }
-        return { allow: true };
-      },
-      beforeRecordingStart: async () => {
-        if (!controller.isConsentAccepted()) {
-          return {
-            allow: false,
-            reason: 'Telehealth Informed Consent must be accepted before starting a recording.',
-          };
-        }
-        return { allow: true };
-      },
+      beforeJoin: requireConsent('Please accept the telehealth consent before joining.'),
+      beforeRecordingStart: requireConsent(
+        'Accept the telehealth consent before starting a recording.',
+      ),
     },
   };
 }
 
-const styles = createStyleSheet({
-  rxContainer: {
-    flex: 1,
-  },
-  rxContent: {
-    gap: 12,
-    paddingBottom: 16,
-  },
-  rxHint: {
-    color: '#7dd3fc',
-    fontSize: 12,
-    backgroundColor: '#132436',
-    borderRadius: 8,
-    padding: 8,
-  },
-  fieldGroup: {
-    gap: 4,
-  },
-  fieldRow: {
+// ============================================================================
+// Post-call visit summary
+// ============================================================================
+
+/** Summary preview in the `postcall` slot: prescriptions, shared files and vitals on file. */
+export function createVisitSummaryPlugin(options: {
+  readonly appointment: ScheduledVisitAppointment;
+  readonly log: PrescriptionLog;
+}): MeetingPlugin {
+  const { appointment, log } = options;
+
+  function VisitSummary(_props: PluginComponentProps): ReactNode {
+    const styles = useStyles();
+    const { messages } = useChat();
+    const prescriptions = useSyncExternalStore(log.subscribe, log.getSnapshot, log.getSnapshot);
+    const files = messages.flatMap((message) => message.attachments);
+
+    return (
+      <View style={styles.summary} testID="telemed-visit-summary">
+        <Text style={styles.summaryPeople}>
+          {appointment.patientName} with {appointment.clinicianName}
+        </Text>
+
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Prescriptions</Text>
+          {prescriptions.length > 0 ? (
+            <PrescriptionList items={prescriptions} />
+          ) : (
+            <Text style={styles.rowDetail}>None issued in this visit</Text>
+          )}
+        </View>
+
+        {files.length > 0 && (
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>Shared files</Text>
+            <View style={styles.group}>
+              {files.map((file, index) => (
+                <View
+                  key={file.fileId}
+                  style={[styles.groupRow, index > 0 && styles.groupDivider]}
+                >
+                  <Text style={styles.rowTitle} numberOfLines={1}>
+                    {file.fileName}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </View>
+        )}
+
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Vitals on file</Text>
+          <VitalsRow vitals={appointment.patientVitals} />
+        </View>
+      </View>
+    );
+  }
+
+  return {
+    id: 'telemed.mobile.summary',
+    slots: {
+      postcall: [
+        {
+          id: 'visit-summary',
+          order: 1,
+          // A visit that never connected has nothing to summarise.
+          visible: (ctx) => ctx.state.error === null && ctx.state.me !== null,
+          component: VisitSummary,
+        },
+      ],
+    },
+  };
+}
+
+const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) => ({
+  fill: { flex: 1 },
+  grow: { flex: 1, gap: 2 },
+  pressed: { opacity: 0.7 },
+
+  section: { gap: 8 },
+  sectionTitle: { ...typography.label, color: colors.textMuted },
+  group: { borderRadius: radii.medium, backgroundColor: colors.surfaceMuted },
+  groupRow: { paddingHorizontal: 16, paddingVertical: 12, gap: 2 },
+  groupDivider: { borderTopWidth: 1, borderTopColor: colors.hairline },
+  rowTitle: { ...typography.headline, color: colors.text },
+  rowDetail: { ...typography.footnote, color: colors.textMuted },
+
+  rxContent: { gap: 16, paddingBottom: 24 },
+  favourites: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  favourite: {
     flexDirection: 'row',
-    gap: 10,
-  },
-  fieldHalf: {
-    flex: 1,
-    gap: 4,
-  },
-  fieldLabel: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.5,
-  },
-  input: {
-    backgroundColor: '#1e293b',
-    color: '#f8fafc',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 14,
-    borderWidth: 1,
-    borderColor: '#334155',
-  },
-  multilineInput: {
-    minHeight: 62,
-  },
-  statusBanner: {
-    backgroundColor: '#14532d',
-    borderRadius: 8,
-    padding: 10,
-  },
-  statusBannerText: {
-    color: '#dcfce7',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  issueBtn: {
-    backgroundColor: '#0284c7',
-    borderRadius: 10,
-    paddingVertical: 12,
     alignItems: 'center',
-  },
-  issueBtnDisabled: {
-    opacity: 0.5,
-  },
-  issueBtnText: {
-    color: '#ffffff',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  historyBlock: {
     gap: 8,
-    marginTop: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    borderRadius: radii.small,
+    borderWidth: 1,
+    borderColor: colors.hairline,
   },
-  historyCard: {
-    backgroundColor: '#1e293b',
-    borderRadius: 10,
-    padding: 10,
-    gap: 2,
+  favouriteText: { ...typography.label, color: colors.text },
+  fieldRow: { flexDirection: 'row', gap: 12 },
+  field: { flexGrow: 1, flexShrink: 1, gap: 6 },
+  fieldLabel: { ...typography.label, color: colors.text },
+  input: {
+    ...typography.body,
+    // A fixed line height misaligns single-line text on iOS.
+    lineHeight: undefined,
+    minHeight: 48,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: radii.medium,
+    color: colors.text,
+    backgroundColor: colors.surfaceMuted,
   },
-  historyTitle: {
-    color: '#f8fafc',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  historySub: {
-    color: '#94a3b8',
-    fontSize: 12,
-  },
-  rxToast: {
+  inputMultiline: { minHeight: 76, textAlignVertical: 'top' },
+  status: { padding: 14, borderRadius: radii.medium, backgroundColor: colors.successSoft },
+  statusFailed: { backgroundColor: colors.dangerSoft },
+  statusText: { ...typography.label, color: colors.successText },
+  statusTextFailed: { color: colors.dangerText },
+
+  toast: {
+    ...shadows.floating,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: '#0c4a6e',
-    borderRadius: 12,
-    padding: 12,
+    gap: 12,
+    padding: 14,
+    borderRadius: radii.large,
     borderWidth: 1,
-    borderColor: '#38bdf8',
-    gap: 10,
+    borderColor: colors.hairline,
+    backgroundColor: colors.surface,
   },
-  rxToastCopy: {
-    flex: 1,
-    gap: 2,
+  toastTitle: { ...typography.headline, color: colors.text },
+  toastText: { ...typography.footnote, color: colors.textMuted },
+  toastDismiss: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.control,
   },
-  rxToastTitle: {
-    color: '#e0f2fe',
-    fontSize: 12,
-    fontWeight: '800',
-  },
-  rxToastBody: {
-    color: '#f8fafc',
-    fontSize: 12,
-  },
-  rxToastDismiss: {
-    backgroundColor: '#0284c7',
-    borderRadius: 8,
+
+  vitalsBadge: {
     paddingHorizontal: 10,
     paddingVertical: 6,
+    borderRadius: radii.small,
+    backgroundColor: colors.mediaGlass,
   },
-  rxToastDismissText: {
-    color: '#ffffff',
-    fontSize: 12,
-    fontWeight: '700',
+  vitalsMain: {
+    ...typography.label,
+    color: colors.mediaText,
+    fontVariant: ['tabular-nums'],
   },
-  vitalsBadge: {
-    backgroundColor: 'rgba(15, 23, 42, 0.85)',
-    borderRadius: 8,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderWidth: 1,
-    borderColor: '#0ea5e9',
+  vitalsMore: {
+    ...typography.caption,
+    color: colors.mediaText,
+    fontVariant: ['tabular-nums'],
   },
-  vitalsLine: {
-    color: '#e0f2fe',
-    fontSize: 10,
-    fontWeight: '800',
-  },
-  vitalsSubLine: {
-    color: '#7dd3fc',
-    fontSize: 10,
-    fontWeight: '600',
-  },
-  consentCard: {
-    backgroundColor: '#0f172a',
-    borderRadius: 14,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: '#1e293b',
-    gap: 10,
-  },
-  consentHeading: {
-    color: '#f8fafc',
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  consentBody: {
-    color: '#cbd5e1',
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  consentToggleRow: {
+
+  consent: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: '#1e293b',
-    borderRadius: 10,
-    padding: 12,
+    gap: 14,
+    padding: 16,
+    borderRadius: radii.large,
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: colors.hairline,
+    backgroundColor: colors.surface,
   },
-  consentToggleRowChecked: {
-    borderColor: '#22c55e',
-    backgroundColor: '#052e16',
-  },
-  checkboxBox: {
-    width: 22,
-    height: 22,
-    borderRadius: 6,
+  consentAccepted: { borderColor: colors.accent },
+  checkbox: {
+    width: 26,
+    height: 26,
+    borderRadius: 8,
     borderWidth: 2,
-    borderColor: '#64748b',
+    borderColor: colors.textMuted,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  checkboxBoxChecked: {
-    backgroundColor: '#16a34a',
-    borderColor: '#22c55e',
+  checkboxChecked: { borderColor: colors.accentStrong, backgroundColor: colors.accentStrong },
+  consentTitle: { ...typography.headline, color: colors.text },
+  consentText: { ...typography.footnote, color: colors.textMuted },
+
+  summary: {
+    gap: 18,
+    padding: 18,
+    borderRadius: radii.large,
+    borderWidth: 1,
+    borderColor: colors.hairline,
+    backgroundColor: colors.surface,
   },
-  checkboxMark: {
-    color: '#ffffff',
-    fontSize: 13,
-    fontWeight: '800',
-  },
-  consentToggleLabel: {
-    color: '#f8fafc',
-    fontSize: 13,
-    fontWeight: '600',
-    flex: 1,
-  },
-});
+  summaryPeople: { ...typography.headline, color: colors.text },
+}));

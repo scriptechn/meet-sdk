@@ -7,6 +7,9 @@
     "packages/*",
     "apps/*"
   ],
+  "trustedDependencies": [
+    "mediasoup"
+  ],
   "scripts": {
     "typecheck": "bun run --filter './packages/*' --if-present typecheck",
     "test": "bun run --filter './packages/*' --if-present test",

@@ -116,6 +116,9 @@ export class MediaWorkerEngine {
   private readonly transports = new Map<string, TransportRecord>();
   private readonly producers = new Map<string, ProducerRecord>();
   private readonly consumers = new Map<string, ConsumerRecord>();
+  // O(1) secondary indices so closing a producer or router never scans all entities on the node
+  private readonly consumerIdsByProducer = new Map<string, Set<string>>();
+  private readonly pipedProducerIdsByRouter = new Map<string, Set<string>>();
 
   private status: 'ready' | 'draining' = 'ready';
   private initialized = false;
@@ -691,6 +694,8 @@ export class MediaWorkerEngine {
     this.transports.clear();
     this.producers.clear();
     this.consumers.clear();
+    this.consumerIdsByProducer.clear();
+    this.pipedProducerIdsByRouter.clear();
     this.workers.clear();
     this.checkDrainComplete();
   }
@@ -745,6 +750,13 @@ export class MediaWorkerEngine {
     this.producers.set(producer.id, rec);
     if (transportId) {
       this.transports.get(transportId)?.producerIds.add(producer.id);
+    } else {
+      let set = this.pipedProducerIdsByRouter.get(routerId);
+      if (!set) {
+        set = new Set();
+        this.pipedProducerIdsByRouter.set(routerId, set);
+      }
+      set.add(producer.id);
     }
 
     this.trackListener(
@@ -773,6 +785,12 @@ export class MediaWorkerEngine {
     };
     this.consumers.set(consumer.id, rec);
     this.transports.get(transportId)?.consumerIds.add(consumer.id);
+    let prodConsumers = this.consumerIdsByProducer.get(consumer.producerId);
+    if (!prodConsumers) {
+      prodConsumers = new Set();
+      this.consumerIdsByProducer.set(consumer.producerId, prodConsumers);
+    }
+    prodConsumers.add(consumer.id);
 
     this.trackListener(
       consumer.observer,
@@ -799,6 +817,13 @@ export class MediaWorkerEngine {
     if (!rec) return;
     this.consumers.delete(consumerId);
     this.transports.get(rec.transportId)?.consumerIds.delete(consumerId);
+    const prodConsumers = this.consumerIdsByProducer.get(rec.producerId);
+    if (prodConsumers) {
+      prodConsumers.delete(consumerId);
+      if (prodConsumers.size === 0) {
+        this.consumerIdsByProducer.delete(rec.producerId);
+      }
+    }
     this.runCleanups(rec.cleanups);
   }
 
@@ -808,15 +833,28 @@ export class MediaWorkerEngine {
     this.producers.delete(producerId);
     if (rec.transportId) {
       this.transports.get(rec.transportId)?.producerIds.delete(producerId);
+    } else {
+      const pipedSet = this.pipedProducerIdsByRouter.get(rec.routerId);
+      if (pipedSet) {
+        pipedSet.delete(producerId);
+        if (pipedSet.size === 0) {
+          this.pipedProducerIdsByRouter.delete(rec.routerId);
+        }
+      }
     }
     this.runCleanups(rec.cleanups);
-    // Clean up any consumers bound to this producer
-    for (const [cid, consumerRec] of Array.from(this.consumers.entries())) {
-      if (consumerRec.producerId === producerId) {
-        if (!consumerRec.consumer.closed) {
-          consumerRec.consumer.close();
+    // Clean up any consumers bound to this producer in O(k) via secondary index
+    const boundConsumers = this.consumerIdsByProducer.get(producerId);
+    if (boundConsumers) {
+      this.consumerIdsByProducer.delete(producerId);
+      for (const cid of Array.from(boundConsumers)) {
+        const consumerRec = this.consumers.get(cid);
+        if (consumerRec) {
+          if (!consumerRec.consumer.closed) {
+            consumerRec.consumer.close();
+          }
+          this.cleanupConsumerRecord(cid);
         }
-        this.cleanupConsumerRecord(cid);
       }
     }
   }
@@ -858,13 +896,18 @@ export class MediaWorkerEngine {
       }
       this.cleanupTransportRecord(transportId);
     }
-    // Also clean any piped producers created directly on this router without a user transport
-    for (const [producerId, prodRec] of Array.from(this.producers.entries())) {
-      if (prodRec.routerId === routerId) {
-        if (!prodRec.producer.closed) {
-          prodRec.producer.close();
+    // Also clean any piped producers created directly on this router without a user transport in O(k)
+    const pipedProducers = this.pipedProducerIdsByRouter.get(routerId);
+    if (pipedProducers) {
+      this.pipedProducerIdsByRouter.delete(routerId);
+      for (const producerId of Array.from(pipedProducers)) {
+        const prodRec = this.producers.get(producerId);
+        if (prodRec) {
+          if (!prodRec.producer.closed) {
+            prodRec.producer.close();
+          }
+          this.cleanupProducerRecord(producerId);
         }
-        this.cleanupProducerRecord(producerId);
       }
     }
 

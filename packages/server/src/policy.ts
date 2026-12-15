@@ -181,12 +181,27 @@ export function parseWireRequest(rawText: string): ParseWireRequestResult {
     };
   }
 
-  const actionCheck = ClientActionSchema.safeParse(obj.action);
+  const isCloseConsumer = obj.action === 'media.closeConsumer';
+  const actionCheck = isCloseConsumer
+    ? { success: true as const }
+    : ClientActionSchema.safeParse(obj.action);
   if (!actionCheck.success) {
     return {
       ok: false,
       id,
       error: new MeetProtocolError('UNKNOWN_ACTION', `Unknown action`),
+    };
+  }
+
+  if (isCloseConsumer) {
+    return {
+      ok: true,
+      frame: {
+        type: 'req',
+        id,
+        action: 'media.closeConsumer' as unknown as ClientAction,
+        data: obj.data,
+      },
     };
   }
 
@@ -214,14 +229,23 @@ export function authorizeAndValidateAction(params: {
     throw new MeetProtocolError('RATE_LIMITED', 'Rate limit exceeded');
   }
 
-  const rule = ACTION_POLICY[frame.action];
+  const actionName = frame.action as string;
+  const isCloseConsumer = actionName === 'media.closeConsumer';
+  const rule = isCloseConsumer ? ({ kind: 'member' } as const) : ACTION_POLICY[frame.action];
   if (!rule) {
     throw new MeetProtocolError('UNKNOWN_ACTION', 'Unknown action');
   }
 
   // Pre-check authentication & static permissions before validating payload details
   // so unauthenticated/lobby/unauthorized callers never probe payload schemas.
-  if (rule.kind !== 'media_source') {
+  if (isCloseConsumer) {
+    if (state !== 'joined') {
+      throw new MeetProtocolError(
+        state === 'unauthenticated' ? 'UNAUTHORIZED' : 'FORBIDDEN',
+        'NOT_JOINED',
+      );
+    }
+  } else if (rule.kind !== 'media_source') {
     const auth = isActionAuthorized({
       action: frame.action,
       state,
@@ -241,7 +265,7 @@ export function authorizeAndValidateAction(params: {
   }
 
   // Strictly validate payload with the exact protocol Zod schema
-  const schema = ACTION_PAYLOAD_SCHEMAS[frame.action];
+  const schema = isCloseConsumer ? ConsumerIdPayloadSchema : ACTION_PAYLOAD_SCHEMAS[frame.action];
   const parsed = schema.safeParse(frame.data ?? {});
   if (!parsed.success) {
     throw new MeetProtocolError('INVALID_PAYLOAD', 'Invalid request payload', {

@@ -195,16 +195,38 @@ export class RedisRoomStateStore implements RoomStateStore {
   }
 
   async listRoomIdsByMediaNode(mediaNodeId: string): Promise<string[]> {
-    const ids = await this.redis.smembers(this.nodeRoomsKey(mediaNodeId));
+    const nodeKey = this.nodeRoomsKey(mediaNodeId);
+    const ids = await this.redis.smembers(nodeKey);
+    if (ids.length === 0) return [];
+
+    let rooms: Array<RoomRecord | null>;
+    if (typeof this.redis.mget === 'function') {
+      const rawValues = await this.redis.mget(...ids.map((id) => this.roomMetaKey(id)));
+      rooms = rawValues.map((raw) => this.parseJson<RoomRecord>(raw));
+    } else {
+      rooms = await Promise.all(ids.map((id) => this.getRoom(id)));
+    }
+
     const active: string[] = [];
-    for (const roomId of ids) {
-      const room = await this.getRoom(roomId);
+    const stale: string[] = [];
+    for (let i = 0; i < ids.length; i += 1) {
+      const roomId = ids[i]!;
+      const room = rooms[i];
       if (room && !room.closed && room.mediaNodeId === mediaNodeId) {
         active.push(roomId);
       } else {
-        await this.redis.srem(this.nodeRoomsKey(mediaNodeId), roomId);
+        stale.push(roomId);
       }
     }
+
+    if (stale.length > 0) {
+      const pipeline = this.redis.pipeline();
+      for (const roomId of stale) {
+        pipeline.srem(nodeKey, roomId);
+      }
+      await pipeline.exec();
+    }
+
     return active;
   }
 
@@ -617,6 +639,103 @@ export class RedisRoomStateStore implements RoomStateStore {
         }
       }
     };
+  }
+
+  // --- Batch / Pipeline operations ---
+
+  async getRoomSnapshotData(
+    roomId: string,
+    includeLobby: boolean,
+  ): Promise<{
+    participants: ParticipantSnapshot[];
+    lobbyPeers: ParticipantSnapshot[];
+    producers: ProducerRecord[];
+    recording: RoomRecordingRecord | null;
+  }> {
+    const pipeline = this.redis.pipeline();
+    if (typeof pipeline.hvals === 'function' && typeof pipeline.get === 'function') {
+      pipeline.hvals(this.participantsKey(roomId));
+      if (includeLobby) {
+        pipeline.hvals(this.lobbyKey(roomId));
+      }
+      pipeline.hvals(this.producersKey(roomId));
+      pipeline.get(this.recordingKey(roomId));
+      const results = await pipeline.exec();
+      const expectedLen = includeLobby ? 4 : 3;
+      if (Array.isArray(results) && results.length === expectedLen) {
+        let cursor = 0;
+        const rawParticipants = (results[cursor++]?.[1] as string[] | null) ?? [];
+        const rawLobby = includeLobby ? ((results[cursor++]?.[1] as string[] | null) ?? []) : [];
+        const rawProducers = (results[cursor++]?.[1] as string[] | null) ?? [];
+        const rawRecording = (results[cursor]?.[1] as string | null | undefined) ?? null;
+
+        const participants: ParticipantSnapshot[] = [];
+        for (const raw of rawParticipants) {
+          const parsed = this.parseJson<ParticipantSnapshot>(raw);
+          if (parsed) participants.push(parsed);
+        }
+        const lobbyPeers: ParticipantSnapshot[] = [];
+        for (const raw of rawLobby) {
+          const parsed = this.parseJson<ParticipantSnapshot>(raw);
+          if (parsed) lobbyPeers.push(parsed);
+        }
+        const producers: ProducerRecord[] = [];
+        for (const raw of rawProducers) {
+          const parsed = this.parseJson<ProducerRecord>(raw);
+          if (parsed) producers.push(parsed);
+        }
+        return {
+          participants,
+          lobbyPeers,
+          producers,
+          recording: this.parseJson<RoomRecordingRecord>(rawRecording),
+        };
+      }
+    }
+
+    const [participants, lobbyPeers, producers, recording] = await Promise.all([
+      this.listParticipants(roomId),
+      includeLobby ? this.listLobbyPeers(roomId) : Promise.resolve([]),
+      this.listProducers(roomId),
+      this.getRecording(roomId),
+    ]);
+    return { participants, lobbyPeers, producers, recording };
+  }
+
+  async deleteMediaObjectsBatch(
+    roomId: string,
+    ids: {
+      producerIds?: readonly string[];
+      consumerIds?: readonly string[];
+      transportIds?: readonly string[];
+    },
+  ): Promise<void> {
+    const pipeline = this.redis.pipeline();
+    let count = 0;
+    if (ids.producerIds && ids.producerIds.length > 0) {
+      const key = this.producersKey(roomId);
+      for (const id of ids.producerIds) {
+        pipeline.hdel(key, id);
+        count += 1;
+      }
+    }
+    if (ids.consumerIds && ids.consumerIds.length > 0) {
+      const key = this.consumersKey(roomId);
+      for (const id of ids.consumerIds) {
+        pipeline.hdel(key, id);
+        count += 1;
+      }
+    }
+    if (ids.transportIds && ids.transportIds.length > 0) {
+      const key = this.transportsKey(roomId);
+      for (const id of ids.transportIds) {
+        pipeline.hdel(key, id);
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      await pipeline.exec();
+    }
   }
 
   async close(): Promise<void> {

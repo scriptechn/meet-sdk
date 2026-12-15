@@ -96,6 +96,25 @@ export interface RoomStateStore {
   publishRoomEvent(roomId: string, envelope: RoomEventEnvelope): Promise<void>;
   subscribeRoom(roomId: string, handler: RoomEventHandler): Promise<() => Promise<void>>;
 
+  // Optional batch/pipeline operations for high-throughput stores (Redis pipeline / in-memory batch)
+  getRoomSnapshotData?(
+    roomId: string,
+    includeLobby: boolean,
+  ): Promise<{
+    participants: ParticipantSnapshot[];
+    lobbyPeers: ParticipantSnapshot[];
+    producers: ProducerRecord[];
+    recording: RoomRecordingRecord | null;
+  }>;
+  deleteMediaObjectsBatch?(
+    roomId: string,
+    ids: {
+      producerIds?: readonly string[];
+      consumerIds?: readonly string[];
+      transportIds?: readonly string[];
+    },
+  ): Promise<void>;
+
   // Cleanup
   close(): Promise<void>;
 }

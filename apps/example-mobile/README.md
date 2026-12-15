@@ -1,6 +1,6 @@
-# Scriptech Meet — React Native 0.88+ Telemedicine Example App
+# PulseCare Mobile — React Native 0.88+ Telemedicine Example App
 
-This example demonstrates a complete mobile telemedicine application built on **React Native 0.88+ (SwiftPM)** / **Expo 58+** using:
+PulseCare Mobile is a fictional clinic app built on the Meet SDK. It is a complete mobile telemedicine flow on **React Native 0.88+ (SwiftPM)** / **Expo 58+** using:
 
 - `@scriptechn/meet-react-native` — Drop-in `<MobileMeetingScreen />`, `<MobileVideoTile />`, `<AudioRouteSheet />`, built-in plugins, and WebRTC media adapters
 - `@scriptechn/react-native-nitro-webrtc` (+ `-view`, `-web-compat`, `-noise-suppression` DeepFilterNet3) — High-performance Nitro JSI WebRTC engine with `handlerName: 'Chrome111'` (`L3T3` simulcast) and real-time DeepFilterNet3 AI noise suppression
@@ -8,22 +8,26 @@ This example demonstrates a complete mobile telemedicine application built on **
 
 ---
 
-## Key Features Demonstrated
+## What It Shows
 
-1. **Flow A — Scheduled Appointment (`enableVoipPush: false`)**
-   - Patient taps **Join Visit** (`src/App.tsx`) -> calls `callKit.startScheduledCall(...)`.
-   - Provides OS call audio session ownership, background audio survival, lock-screen mute/end controls, and Bluetooth/Speaker routing **without** requiring PushKit VoIP certificates or Play Store `USE_FULL_SCREEN_INTENT` review.
-2. **Flow B — Doctor-Rings-Patient (`enableVoipPush: true`)**
-   - Handles incoming VoIP push (iOS PushKit) and high-priority FCM data messages (Android) via `callKit.onTransition(...)` (including cold-start lock-screen answer replay).
-   - Answering on the native lock screen automatically joins the room and mounts `<MobileMeetingScreen />`.
-3. **DeepFilterNet3 Noise Suppression Enabled by Default**
-   - `createNitroWebRTCMediaAdapter({ handlerName: 'Chrome111', initialNoiseSuppression: true })` automatically attaches DeepFilterNet3 to the local mic track and exposes a live toggle in both the toolbar and `<AudioRouteSheet />`.
-4. **Telemedicine Plugins (`src/plugins/telemed-mobile-plugins.tsx`)**
-   - **e-Prescription Bottom Sheet (`keepMounted: true`)**: Doctor-only panel whose draft medication/dosage/pharmacy notes never reset when collapsing the bottom sheet.
-   - **Patient Vitals `tile.badge`**: Displays live HR, BP, SpO2, and Temp directly on the patient's video tile for clinicians.
-   - **Pre-Join Telehealth Informed Consent**: Renders in `prejoin.content` and enforces `guards.beforeJoin` + `guards.beforeRecordingStart`.
-5. **Encrypted S3 Medical File Uploads**
-   - `createExpoDocumentPickerHandler()` bridges `expo-document-picker` into `createMobileChatPlugin({ pickFile, openUrl })` for presigned S3 PUT uploads with live progress, cancel, and presigned download links.
+1. **White-label branding (`src/branding.tsx`)**
+   - The whole look comes from `theme`, `brand`, `labels` and `plugins` on `<MobileMeetingScreen />`. Light mode is the stock `mobileClinicalLightTheme`; dark mode is `createMobileMeetTheme({ base: mobileMeetDarkTheme, ... })` with a teal accent. Switch between them from the home screen.
+   - The home and ringing screens use the same tokens through `MobileMeetThemeProvider` and `createThemedStyles`.
+2. **Flow A — Scheduled visit (`enableVoipPush: false`)**
+   - **Join visit** calls `callKit.startScheduledCall(...)`, then opens the pre-join screen with camera preview and consent. You get an OS-owned audio session, background audio, lock-screen controls and Bluetooth/Speaker routing **without** PushKit certificates or Play Store `USE_FULL_SCREEN_INTENT` review.
+3. **Flow B — The doctor rings (`enableVoipPush: true`)**
+   - Follows `callKit.onTransition(...)`, including an answer from the lock screen that cold-started the app.
+   - Answering is not consent. The call joins immediately when the patient has already accepted the telehealth consent, and otherwise opens pre-join so they can.
+   - **Simulate incoming doctor call** rings through CallKit / Core Telecom when the native module is linked, and previews the ringing screen inside the app when it is not.
+4. **DeepFilterNet3 noise suppression on by default**, with toggles in pre-join, the dock and the audio sheet.
+5. **Telemedicine plugins (`src/plugins/telemed-mobile-plugins.tsx`)**
+   - **e-Prescription sheet (`keepMounted: true`)**: doctor-only; a draft survives collapsing the sheet. Connect your system of record through `onPrescriptionIssued`.
+   - **Patient vitals `tile.badge`**: shown to the doctor on the patient's tile. With more than one patient in the call, only vitals in a participant's own `publicMetadata` are shown.
+   - **Informed consent**: `prejoin.content` checkbox enforced by `guards.beforeJoin` and `guards.beforeRecordingStart`.
+   - **Visit summary**: prescriptions, shared files and vitals in the `postcall` slot.
+6. **S3 file attachments**: `createExpoDocumentPickerHandler()` bridges `expo-document-picker` into the chat plugin, with progress, cancel and presigned downloads.
+
+The Patient / Doctor switch only changes what the home screen shows and which token is used (`appointment.tokens`). What someone may do in the call always comes from the role signed into the token by your backend.
 
 ---
 
@@ -44,6 +48,30 @@ bun add \
   @react-native-community/netinfo \
   expo-document-picker
 ```
+
+Metro only bundles modules it can see in a literal `require` or `import`. The SDK looks optional modules up by name, which Metro cannot follow, so pass them in from your entry file:
+
+```tsx
+import NetInfo from '@react-native-community/netinfo';
+import * as NitroWebRTC from '@scriptechn/react-native-nitro-webrtc';
+import * as NoiseSuppression from '@scriptechn/react-native-nitro-webrtc-noise-suppression';
+import { RTCVideoView } from '@scriptechn/react-native-nitro-webrtc-view';
+import * as WebCompat from '@scriptechn/react-native-nitro-webrtc-web-compat';
+import * as DocumentPicker from 'expo-document-picker';
+
+<TelemedMobileApp
+  documentPicker={DocumentPicker}
+  videoViewComponent={RTCVideoView}
+  mediaAdapterOptions={{
+    nitroWebRTC: NitroWebRTC,
+    webCompat: WebCompat,
+    noiseSuppressionModule: NoiseSuppression,
+    netInfo: NetInfo,
+  }}
+/>;
+```
+
+`react-native` itself needs no setup.
 
 ### 2. Choose Your CallKit Mode in `app.config.ts`
 

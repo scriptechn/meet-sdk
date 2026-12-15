@@ -1,7 +1,20 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import type { MediaStreamLike, TileViewport } from '@scriptechn/meet-client-core';
 import type { ParticipantSnapshot } from '@scriptechn/meet-protocol';
 import { PluginSlot, useViewportLayer } from '@scriptechn/meet-react-core';
+import { formatMeetLabel, type MeetLabels } from '../theme.js';
+import { cx, getInitials } from '../utils.js';
+import { MicOffIcon } from './Icons.js';
+import { formatRole, useMeetUi } from './MeetUi.js';
 import { WebPluginErrorFallback } from './PluginErrorFallback.js';
 
 export interface VideoTileSlotExtra {
@@ -42,42 +55,104 @@ export interface VideoTileProps {
   readonly style?: CSSProperties;
   /** Additional metadata forwarded into `tile.badge`, `tile.overlay`, and `tile.menu` plugin slots. */
   readonly tileExtra?: Readonly<Record<string, unknown>>;
+  /** Makes the whole tile a button (plugin controls on the tile stay independently clickable). */
+  readonly onActivate?: () => void;
+  readonly activateLabel?: string;
+  /** Extra host controls, revealed on hover or keyboard focus next to the `tile.menu` slot. */
+  readonly controls?: ReactNode;
 }
 
-function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return '?';
-  if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
-  return `${parts[0]![0] ?? ''}${parts[parts.length - 1]![0] ?? ''}`.toUpperCase();
+type QualityTone = 'good' | 'fair' | 'poor';
+
+const QUALITY_LABEL: Record<QualityTone, keyof MeetLabels> = {
+  good: 'networkGood',
+  fair: 'networkFair',
+  poor: 'networkPoor',
+};
+
+function getQuality(score: number): { readonly bars: number; readonly tone: QualityTone } {
+  if (score >= 7) return { bars: 3, tone: 'good' };
+  if (score >= 4) return { bars: 2, tone: 'fair' };
+  return { bars: 1, tone: 'poor' };
 }
 
-function getQualityLevel(score: number): {
-  readonly bars: number;
-  readonly label: string;
-  readonly tone: 'good' | 'fair' | 'poor';
-} {
-  if (score >= 8) {
-    return { bars: 4, label: `Excellent (${score}/10)`, tone: 'good' };
-  }
-  if (score >= 5) {
-    return { bars: 3, label: `Good (${score}/10)`, tone: 'good' };
-  }
-  if (score >= 3) {
-    return { bars: 2, label: `Fair (${score}/10)`, tone: 'fair' };
-  }
-  return { bars: 1, label: `Poor (${score}/10)`, tone: 'poor' };
+/**
+ * Reports the tile's size and visibility for simulcast layer selection.
+ * A separate component so resizing updates this alone, not the tile and its plugin slots.
+ */
+function ViewportReporter({
+  consumerId,
+  containerRef,
+}: {
+  readonly consumerId: string;
+  readonly containerRef: RefObject<HTMLDivElement | null>;
+}): ReactNode {
+  const [viewport, setViewport] = useState<TileViewport | null>(null);
+
+  useEffect(() => {
+    const node = containerRef.current;
+    if (!node) return;
+
+    let width = Math.round(node.clientWidth || 0);
+    let height = Math.round(node.clientHeight || 0);
+    let intersecting = true;
+
+    const publish = () => {
+      const visible = intersecting && width > 0 && height > 0;
+      setViewport((prev) =>
+        prev && prev.width === width && prev.height === height && prev.visible === visible
+          ? prev
+          : { width, height, visible },
+      );
+    };
+
+    if (width > 0 || height > 0) publish();
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        width = Math.round(entry.contentRect.width);
+        height = Math.round(entry.contentRect.height);
+        publish();
+      });
+      resizeObserver.observe(node);
+    }
+
+    let intersectionObserver: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      intersectionObserver = new IntersectionObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        intersecting = entry.isIntersecting;
+        publish();
+      });
+      intersectionObserver.observe(node);
+    }
+
+    return () => {
+      resizeObserver?.disconnect();
+      intersectionObserver?.disconnect();
+    };
+  }, [consumerId, containerRef]);
+
+  useViewportLayer(consumerId, viewport);
+  return null;
 }
 
 /**
  * Responsive meeting video tile with:
  * - Safe `MediaStream` attachment (`autoPlay`, `playsInline`, `muted`)
- * - Automatic local webcam horizontal mirror
- * - Camera-off / paused avatar & initials slate + audio-off badge
- * - Active-speaker highlight ring & network quality score bars
- * - Automatic simulcast spatial layer selection via `ResizeObserver` + `useViewportLayer`
+ * - Automatic local webcam horizontal mirror, and letterboxing for portrait cameras on wide tiles
+ * - Camera-off / paused avatar slate
+ * - Active-speaker ring, and network bars that stay hidden until hover or a degraded connection
+ * - Automatic simulcast spatial layer selection via `ResizeObserver` + `IntersectionObserver`
  * - Isolated `tile.badge`, `tile.overlay`, and `tile.menu` plugin slots
+ *
+ * Wrapped in `React.memo`: keep `controls`, `style` and `tileExtra` referentially stable.
  */
-export function VideoTile({
+export const VideoTile = memo(function VideoTile({
   peerId,
   displayName,
   role,
@@ -95,101 +170,48 @@ export function VideoTile({
   className,
   style,
   tileExtra,
+  onActivate,
+  activateLabel,
+  controls,
 }: VideoTileProps): ReactNode {
+  const { labels, roleLabels } = useMeetUi();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [viewport, setViewport] = useState<TileViewport | null>(null);
+  const [portraitSource, setPortraitSource] = useState(false);
+  const [hasFrame, setHasFrame] = useState(false);
 
   const showVideo = Boolean(stream) && !camOff && !paused;
 
   // Attach MediaStream to the underlying <video> element without recreating the stream
   useEffect(() => {
     const videoEl = videoRef.current;
-    if (!videoEl) return;
+    if (!videoEl || !showVideo) return;
 
-    const targetStream = showVideo ? (stream as unknown as MediaStream) : null;
+    const targetStream = stream as unknown as MediaStream;
     if (videoEl.srcObject !== targetStream) {
       videoEl.srcObject = targetStream;
     }
-
-    if (targetStream && typeof videoEl.play === 'function') {
+    if (typeof videoEl.play === 'function') {
       void videoEl.play().catch(() => {
         // Ignore browser autoplay policy rejections on muted preview
       });
     }
 
+    const measure = () => {
+      if (videoEl.videoWidth === 0) return;
+      setHasFrame(true);
+      setPortraitSource(videoEl.videoHeight > videoEl.videoWidth);
+    };
+    videoEl.addEventListener('loadedmetadata', measure);
+    videoEl.addEventListener('resize', measure);
+
     return () => {
-      if (videoEl.srcObject) {
-        videoEl.srcObject = null;
-      }
+      videoEl.removeEventListener('loadedmetadata', measure);
+      videoEl.removeEventListener('resize', measure);
+      videoEl.srcObject = null;
+      setHasFrame(false);
     };
   }, [stream, showVideo]);
-
-  // Observe tile dimensions & visibility to select optimal simulcast spatial layer
-  useEffect(() => {
-    if (!consumerId) return;
-    const node = containerRef.current;
-    if (!node) return;
-
-    let currentWidth = Math.round(node.clientWidth || 0);
-    let currentHeight = Math.round(node.clientHeight || 0);
-    let currentVisible = currentWidth > 0 && currentHeight > 0;
-
-    const publish = () => {
-      setViewport((prev) => {
-        if (
-          prev &&
-          prev.width === currentWidth &&
-          prev.height === currentHeight &&
-          prev.visible === currentVisible
-        ) {
-          return prev;
-        }
-        return {
-          width: currentWidth,
-          height: currentHeight,
-          visible: currentVisible,
-        };
-      });
-    };
-
-    if (currentWidth > 0 || currentHeight > 0) {
-      publish();
-    }
-
-    let resizeObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver((entries) => {
-        const entry = entries[0];
-        if (!entry) return;
-        currentWidth = Math.round(entry.contentRect.width);
-        currentHeight = Math.round(entry.contentRect.height);
-        if (currentWidth === 0 || currentHeight === 0) {
-          currentVisible = false;
-        }
-        publish();
-      });
-      resizeObserver.observe(node);
-    }
-
-    let intersectionObserver: IntersectionObserver | null = null;
-    if (typeof IntersectionObserver !== 'undefined') {
-      intersectionObserver = new IntersectionObserver((entries) => {
-        const entry = entries[0];
-        if (!entry) return;
-        currentVisible = entry.isIntersecting && currentWidth > 0 && currentHeight > 0;
-        publish();
-      });
-      intersectionObserver.observe(node);
-    }
-
-    return () => {
-      resizeObserver?.disconnect();
-      intersectionObserver?.disconnect();
-    };
-  }, [consumerId]);
-
-  useViewportLayer(consumerId, viewport);
 
   const slotExtra: VideoTileSlotExtra = useMemo(
     () => ({
@@ -222,108 +244,82 @@ export function VideoTile({
     ],
   );
 
-  const quality = typeof score === 'number' ? getQualityLevel(score) : null;
-  const shouldMirror = isLocal && !isScreenShare;
-
-  const tileClasses = [
-    'meet-tile',
-    isActiveSpeaker ? 'meet-tile--speaking' : '',
-    isScreenShare ? 'meet-tile--screen' : '',
-    !showVideo ? 'meet-tile--cam-off' : '',
-    className ?? '',
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const quality = typeof score === 'number' ? getQuality(score) : null;
+  const qualityLabel = quality
+    ? formatMeetLabel(labels.networkQuality, {
+        quality: `${labels[QUALITY_LABEL[quality.tone]]} (${score}/10)`,
+      })
+    : '';
+  const visibleName =
+    isLocal && !isScreenShare ? formatMeetLabel(labels.nameWithYou, { name: displayName }) : displayName;
 
   return (
     <div
       ref={containerRef}
-      className={tileClasses}
+      className={cx(
+        'meet-tile',
+        isActiveSpeaker && 'meet-tile--speaking',
+        isScreenShare && 'meet-tile--screen',
+        !showVideo && 'meet-tile--cam-off',
+        onActivate && 'meet-tile--interactive',
+        className,
+      )}
       style={style}
       data-peer-id={peerId}
       data-local={isLocal ? 'true' : 'false'}
       data-screen-share={isScreenShare ? 'true' : 'false'}
       data-speaking={isActiveSpeaker ? 'true' : 'false'}
     >
+      {consumerId && <ViewportReporter consumerId={consumerId} containerRef={containerRef} />}
+
       {showVideo ? (
         <video
           ref={videoRef}
-          className={[
+          className={cx(
             'meet-tile__video',
-            shouldMirror ? 'meet-tile__video--mirrored' : '',
-            isScreenShare ? 'meet-tile__video--contain' : '',
-          ]
-            .filter(Boolean)
-            .join(' ')}
+            isLocal && !isScreenShare && 'meet-tile__video--mirrored',
+            isScreenShare && 'meet-tile__video--contain',
+            portraitSource && 'meet-tile__video--portrait',
+          )}
           autoPlay
           playsInline
           muted
         />
       ) : (
-        <div className="meet-tile__slate" aria-label={`${displayName} camera off`}>
+        <div
+          className="meet-tile__slate"
+          role="img"
+          aria-label={
+            paused ? labels.videoPaused : formatMeetLabel(labels.cameraOffFor, { name: displayName })
+          }
+        >
           {avatarUrl ? (
-            <img
-              src={avatarUrl}
-              alt={displayName}
-              className="meet-tile__avatar-img"
-            />
+            <img src={avatarUrl} alt="" className="meet-tile__avatar meet-tile__avatar--img" />
           ) : (
             <div className="meet-tile__avatar" aria-hidden="true">
               {getInitials(displayName)}
             </div>
           )}
-          <span className="meet-tile__slate-status">
-            {paused ? 'Video paused' : 'Camera off'}
-          </span>
+          {paused && <span className="meet-tile__slate-status">{labels.videoPaused}</span>}
         </div>
       )}
 
-      {/* Top row: plugin tile badges + network quality + plugin tile menu */}
-      <div className="meet-tile__top">
-        <div className="meet-tile__badges">
-          {isScreenShare && (
-            <span className="meet-chip meet-chip--accent">Screen</span>
-          )}
-          <PluginSlot<VideoTileSlotExtra>
-            slotId="tile.badge"
-            extra={slotExtra}
-            fallback={WebPluginErrorFallback}
-          />
-        </div>
+      {showVideo && isScreenShare && !hasFrame && (
+        <p className="meet-tile__starting" role="status">
+          {labels.screenStarting}
+        </p>
+      )}
 
-        <div className="meet-tile__top-right">
-          {quality && (
-            <div
-              className={`meet-quality meet-quality--${quality.tone}`}
-              title={`Network quality: ${quality.label}`}
-              aria-label={`Network quality: ${quality.label}`}
-              data-network-score={score}
-            >
-              {[1, 2, 3, 4].map((level) => (
-                <span
-                  key={level}
-                  className={[
-                    'meet-quality__bar',
-                    `meet-quality__bar--${level}`,
-                    level <= quality.bars ? 'meet-quality__bar--active' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ')}
-                />
-              ))}
-            </div>
-          )}
-          <div className="meet-tile__menu">
-            <PluginSlot<VideoTileSlotExtra>
-              slotId="tile.menu"
-              extra={slotExtra}
-              fallback={WebPluginErrorFallback}
-            />
-          </div>
-        </div>
-      </div>
+      {onActivate && (
+        <button
+          type="button"
+          className="meet-tile__activate"
+          aria-label={activateLabel}
+          title={activateLabel}
+          onClick={onActivate}
+        />
+      )}
 
-      {/* Plugin tile overlay slot */}
       <div className="meet-tile__overlay">
         <PluginSlot<VideoTileSlotExtra>
           slotId="tile.overlay"
@@ -332,32 +328,60 @@ export function VideoTile({
         />
       </div>
 
-      {/* Bottom nameplate: mute state, display name, role */}
-      <div className="meet-tile__footer">
-        <div className="meet-tile__nameplate">
-          {micMuted && (
-            <span
-              className="meet-tile__muted-badge"
-              title="Microphone muted"
-              aria-label="Microphone muted"
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                <line x1="2" y1="2" x2="22" y2="22" />
-                <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2" />
-                <path d="M5 10v2a7 7 0 0 0 12 5" />
-                <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" />
-                <path d="M9 9v3a3 3 0 0 0 5.12 2.12" />
-                <line x1="12" y1="19" x2="12" y2="22" />
-              </svg>
-            </span>
-          )}
-          <span className="meet-tile__name">
-            {displayName}
-            {isLocal ? ' (You)' : ''}
-          </span>
-          {role && <span className="meet-tile__role">{role}</span>}
+      <div className="meet-tile__top">
+        <div className="meet-tile__badges">
+          <PluginSlot<VideoTileSlotExtra>
+            slotId="tile.badge"
+            extra={slotExtra}
+            fallback={WebPluginErrorFallback}
+          />
         </div>
+        <div className="meet-tile__menu">
+          <PluginSlot<VideoTileSlotExtra>
+            slotId="tile.menu"
+            extra={slotExtra}
+            fallback={WebPluginErrorFallback}
+          />
+          {controls}
+        </div>
+      </div>
+
+      <div className="meet-tile__nameplate">
+        {micMuted && (
+          <span
+            className="meet-tile__muted-badge"
+            role="img"
+            title={labels.microphoneMuted}
+            aria-label={labels.microphoneMuted}
+          >
+            <MicOffIcon size={14} />
+          </span>
+        )}
+        {isActiveSpeaker && !micMuted && (
+          <span className="meet-speaking" role="img" aria-label={labels.speaking}>
+            <i />
+            <i />
+            <i />
+          </span>
+        )}
+        <bdi className="meet-tile__name">{visibleName}</bdi>
+        {role && !isScreenShare && (
+          <span className="meet-tile__role">{formatRole(role, roleLabels)}</span>
+        )}
+        {quality && (
+          <span
+            className={`meet-quality meet-quality--${quality.tone}`}
+            role="img"
+            title={qualityLabel}
+            aria-label={qualityLabel}
+            data-network-score={score}
+          >
+            {[1, 2, 3].map((level) => (
+              <i key={level} className={level <= quality.bars ? 'meet-quality__bar--on' : undefined} />
+            ))}
+          </span>
+        )}
       </div>
     </div>
   );
-}
+});

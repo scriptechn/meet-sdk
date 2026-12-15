@@ -1,10 +1,21 @@
-import { useState, type ReactNode } from 'react';
-import type {
-  MeetingPlugin,
-  PluginComponentProps,
-  ToolbarPlacement,
+import { useEffect, useState, type ReactNode } from 'react';
+import {
+  useParticipants,
+  useRecording,
+  type MeetingPlugin,
+  type PanelDef,
+  type PluginComponentProps,
+  type ToolbarItemDef,
+  type ToolbarPlacement,
 } from '@scriptechn/meet-react-core';
-import { Pressable, Text, View, createStyleSheet } from '../rn-primitives.js';
+import { RecordingPill } from '../components/MeetingChrome.js';
+import type { LocalizedByLabel } from '../components/MobilePanelSheet.js';
+import { MeetIcon } from '../icons.js';
+import { Pressable, Text, View } from '../rn-primitives.js';
+import { DEFAULT_MOBILE_MEET_LABELS, createThemedStyles, useMobileMeetTheme } from '../theme.js';
+import { ActionButton, Notice, SwitchTrack, useAsyncAction } from '../ui.js';
+
+const ACTIVE_NOTICE_MS = 8_000;
 
 export interface MobileRecordingPluginOptions {
   readonly id?: string;
@@ -23,7 +34,8 @@ export interface MobileRecordingPluginOptions {
  *
  * - Renders an interactive **Accept / Decline Recording Consent** banner in `banner.top`
  *   whenever `recording.status === 'consent_pending'`.
- * - Renders a compact live `REC` indicator in `header.end` while recording is active.
+ * - Announces the start of a recording, then keeps a pulsing `REC` pill in `header.end`
+ *   for as long as it runs.
  * - Exposes recording controls in the toolbar & optional panel strictly to participants
  *   holding the `'recording:control'` permission (runs `beforeRecordingStart` guards!).
  */
@@ -39,187 +51,174 @@ export function createMobileRecordingPlugin(
   const defaultAudioOnly = options.defaultAudioOnly ?? false;
 
   function RecordingConsentBanner({ ctx }: PluginComponentProps): ReactNode {
-    const [submitting, setSubmitting] = useState<'accepted' | 'declined' | null>(null);
-    const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const styles = useStyles();
+    const { tokens, labels } = useMobileMeetTheme();
+    const { pending, error, run } = useAsyncAction();
+    const { recording } = useRecording();
+    const { me } = useParticipants();
+    if (!recording.consent) return null;
 
-    const { recording, me } = ctx.state;
-
-    if (recording.status === 'consent_pending' && recording.consent) {
-      const { recordingId, responses } = recording.consent;
-      const myPeerId = me?.peerId;
-      const myDecision = myPeerId ? responses[myPeerId] : undefined;
-
-      const respond = async (decision: 'accepted' | 'declined') => {
-        setSubmitting(decision);
-        setErrorMsg(null);
-        try {
-          await ctx.commands.respondRecordingConsent(recordingId, decision);
-        } catch (err) {
-          setErrorMsg(err instanceof Error ? err.message : 'Unable to submit consent decision');
-        } finally {
-          setSubmitting(null);
-        }
-      };
-
-      return (
-        <View style={styles.consentBanner} testID="mobile-recording-consent-banner">
-          <View style={styles.consentCopy}>
-            <Text style={styles.consentTitle}>Recording Consent Requested</Text>
-            <Text style={styles.consentSubtitle}>
-              {myDecision
-                ? `You ${myDecision} recording. Waiting for all participants...`
-                : 'This session has requested permission to record audio and video.'}
-            </Text>
-            {errorMsg && <Text style={styles.consentError}>{errorMsg}</Text>}
-          </View>
-          {!myDecision && (
-            <View style={styles.consentButtons}>
-              <Pressable
-                disabled={submitting !== null}
-                onPress={() => {
-                  void respond('accepted');
-                }}
-                testID="mobile-recording-consent-accept"
-                style={styles.acceptBtn}
-              >
-                <Text style={styles.acceptBtnText}>
-                  {submitting === 'accepted' ? 'Saving...' : 'Accept'}
-                </Text>
-              </Pressable>
-              <Pressable
-                disabled={submitting !== null}
-                onPress={() => {
-                  void respond('declined');
-                }}
-                testID="mobile-recording-consent-decline"
-                style={styles.declineBtn}
-              >
-                <Text style={styles.declineBtnText}>
-                  {submitting === 'declined' ? 'Saving...' : 'Decline'}
-                </Text>
-              </Pressable>
-            </View>
-          )}
-        </View>
+    const { recordingId, responses } = recording.consent;
+    const decision = me ? responses[me.peerId] : undefined;
+    const respond = (next: 'accepted' | 'declined') =>
+      run(next, labels.recordingConsentFailed, () =>
+        ctx.commands.respondRecordingConsent(recordingId, next),
       );
-    }
-
-    if (recording.status === 'recording') {
-      return (
-        <View style={styles.activeBanner} testID="mobile-recording-active-banner">
-          <View style={styles.recDot} />
-          <Text style={styles.activeBannerText}>This meeting is being recorded</Text>
-        </View>
-      );
-    }
-
-    return null;
-  }
-
-  function RecordingHeaderBadge({ ctx }: PluginComponentProps): ReactNode {
-    const status = ctx.state.recording.status;
-    if (status !== 'recording' && status !== 'starting' && status !== 'consent_pending') {
-      return null;
-    }
 
     return (
-      <View style={styles.headerBadge} testID="mobile-recording-header-badge">
-        <View style={styles.recDot} />
-        <Text style={styles.headerBadgeText}>
-          {status === 'consent_pending' ? 'REC?' : 'REC'}
-        </Text>
+      <View
+        style={styles.consent}
+        testID="mobile-recording-consent-banner"
+        accessibilityLiveRegion="assertive"
+      >
+        <View style={styles.consentRow}>
+          <View style={styles.consentGlyph}>
+            <MeetIcon name="record" size={20} color={tokens.colors.dangerText} />
+          </View>
+          <View style={styles.grow}>
+            <Text style={styles.consentTitle}>{labels.recordingConsentTitle}</Text>
+            <Text style={styles.consentText}>
+              {decision === 'accepted'
+                ? labels.recordingConsentAccepted
+                : decision === 'declined'
+                  ? labels.recordingConsentDeclined
+                  : labels.recordingConsentMessage}
+            </Text>
+          </View>
+        </View>
+        {error && <Notice tone="danger">{error}</Notice>}
+        {!decision && (
+          <View style={styles.consentRow}>
+            {/* Equal size and prominence: consent must not be steered towards Accept. */}
+            <ActionButton
+              compact
+              grow
+              tone="secondary"
+              label={pending === 'declined' ? labels.saving : labels.decline}
+              disabled={pending !== null}
+              onPress={() => void respond('declined')}
+              testID="mobile-recording-consent-decline"
+            />
+            <ActionButton
+              compact
+              grow
+              tone="secondary"
+              label={pending === 'accepted' ? labels.saving : labels.accept}
+              disabled={pending !== null}
+              onPress={() => void respond('accepted')}
+              testID="mobile-recording-consent-accept"
+            />
+          </View>
+        )}
       </View>
     );
   }
 
-  function MobileRecordingPanel({ ctx }: PluginComponentProps): ReactNode {
-    const [audioOnly, setAudioOnly] = useState(defaultAudioOnly);
-    const [busy, setBusy] = useState(false);
-    const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  /** Announces the recording, then gives the stage back. The header pill stays throughout. */
+  function RecordingActiveNotice(): ReactNode {
+    const { labels } = useMobileMeetTheme();
+    const [shown, setShown] = useState(true);
+    useEffect(() => {
+      const timer = setTimeout(() => setShown(false), ACTIVE_NOTICE_MS);
+      return () => clearTimeout(timer);
+    }, []);
+    if (!shown) return null;
+    return (
+      <Notice tone="danger" testID="mobile-recording-active-banner">
+        {labels.recordingActiveNotice}
+      </Notice>
+    );
+  }
 
-    const { recording } = ctx.state;
+  function RecordingHeaderBadge(): ReactNode {
+    const { recording } = useRecording();
+    return (
+      <RecordingPill
+        pending={recording.status === 'consent_pending'}
+        testID="mobile-recording-header-badge"
+      />
+    );
+  }
+
+  function MobileRecordingPanel({ ctx }: PluginComponentProps): ReactNode {
+    const styles = useStyles();
+    const { labels } = useMobileMeetTheme();
+    const [audioOnly, setAudioOnly] = useState(defaultAudioOnly);
+    const { pending, error, run } = useAsyncAction();
+
+    const { recording } = useRecording();
+    const { participantsMap } = useParticipants();
     const isActive =
       recording.status === 'recording' ||
       recording.status === 'starting' ||
       recording.status === 'consent_pending';
 
-    const handleToggle = async () => {
-      setBusy(true);
-      setErrorMsg(null);
-      try {
-        if (isActive) {
-          await ctx.commands.stopRecording();
-        } else {
-          await ctx.commands.startRecording({
-            audioOnly,
-            requireConsent,
-          });
-        }
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Recording command failed');
-      } finally {
-        setBusy(false);
-      }
-    };
+    const handleToggle = () =>
+      run('toggle', labels.recordingFailed, () =>
+        isActive
+          ? ctx.commands.stopRecording()
+          : ctx.commands.startRecording({ audioOnly, requireConsent }),
+      );
 
-    const consentEntries = recording.consent
-      ? Object.entries(recording.consent.responses)
-      : [];
+    const consentEntries = Object.entries(recording.consent?.responses ?? {});
 
     return (
-      <View style={styles.panelContainer} testID="mobile-recording-panel">
-        <View style={styles.statusCard}>
-          <Text style={styles.statusLabel}>STATUS</Text>
-          <Text style={styles.statusValue}>{recording.status.toUpperCase()}</Text>
-          {recording.failReason ? (
-            <Text style={styles.consentError}>{recording.failReason}</Text>
-          ) : null}
+      <View style={styles.panel} testID="mobile-recording-panel">
+        <View style={styles.group}>
+          <View style={styles.groupRow}>
+            <Text style={styles.rowLabel}>{labels.recordingStatusLabel}</Text>
+            <Text style={styles.rowValue}>{labels.recordingStatus(recording.status)}</Text>
+          </View>
+          {!isActive && (
+            <Pressable
+              onPress={() => setAudioOnly((value) => !value)}
+              testID="mobile-recording-audio-only-toggle"
+              accessibilityRole="switch"
+              accessibilityLabel={labels.recordingAudioOnly}
+              accessibilityState={{ checked: audioOnly }}
+              style={[styles.groupRow, styles.groupDivider]}
+            >
+              <Text style={styles.rowLabel}>{labels.recordingAudioOnly}</Text>
+              <SwitchTrack on={audioOnly} />
+            </Pressable>
+          )}
         </View>
 
-        {!isActive && (
-          <Pressable
-            onPress={() => setAudioOnly((v) => !v)}
-            testID="mobile-recording-audio-only-toggle"
-            style={styles.optionRow}
-          >
-            <Text style={styles.optionText}>Audio-only recording</Text>
-            <Text style={styles.optionValue}>{audioOnly ? 'ON' : 'OFF'}</Text>
-          </Pressable>
-        )}
-
         {consentEntries.length > 0 && (
-          <View style={styles.consentSummary}>
-            <Text style={styles.statusLabel}>CONSENT RESPONSES</Text>
-            {consentEntries.map(([peerId, decision]) => (
-              <Text key={peerId} style={styles.consentSummaryRow}>
-                {ctx.state.participants[peerId]?.displayName ?? peerId}: {decision}
-              </Text>
-            ))}
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>{labels.recordingConsentResponses}</Text>
+            <View style={styles.group}>
+              {consentEntries.map(([peerId, decision], index) => (
+                <View key={peerId} style={[styles.groupRow, index > 0 && styles.groupDivider]}>
+                  <Text style={styles.rowLabel}>
+                    {participantsMap[peerId]?.displayName ?? peerId}
+                  </Text>
+                  <Text style={styles.rowValue}>{labels.consentDecision(decision)}</Text>
+                </View>
+              ))}
+            </View>
           </View>
         )}
 
-        {errorMsg && (
-          <View style={styles.errorBox} testID="mobile-recording-error">
-            <Text style={styles.consentError}>{errorMsg}</Text>
-          </View>
+        {(error ?? recording.failReason) && (
+          <Notice tone="danger" testID="mobile-recording-error">
+            {error ?? recording.failReason}
+          </Notice>
         )}
 
-        <Pressable
-          disabled={busy}
-          onPress={() => {
-            void handleToggle();
-          }}
-          testID="mobile-recording-action-btn"
-          style={[styles.primaryBtn, isActive && styles.stopBtn]}
-        >
-          <Text style={styles.primaryBtnText}>
-            {busy
-              ? 'Please wait...'
+        <ActionButton
+          tone={isActive ? 'danger' : 'primary'}
+          busy={pending !== null}
+          label={
+            pending
+              ? labels.pleaseWait
               : isActive
-                ? 'Stop Recording'
-                : 'Start Recording'}
-          </Text>
-        </Pressable>
+                ? labels.stopRecording
+                : labels.startRecording
+          }
+          onPress={() => void handleToggle()}
+          testID="mobile-recording-action-btn"
+        />
       </View>
     );
   }
@@ -228,51 +227,50 @@ export function createMobileRecordingPlugin(
     readonly state: { readonly me: { readonly permissions: readonly string[] } | null };
   }): boolean => Boolean(ctx.state.me?.permissions.includes('recording:control'));
 
+  const panel: PanelDef & LocalizedByLabel = {
+    id: panelId,
+    title: DEFAULT_MOBILE_MEET_LABELS.recordingTitle,
+    labelKey: 'recordingTitle',
+    icon: 'record',
+    order: panelOrder,
+    keepMounted: false,
+    visible: canControlRecording,
+    component: MobileRecordingPanel,
+  };
+  const toolbarItem: ToolbarItemDef & LocalizedByLabel = {
+    id: 'recording-toggle',
+    label: DEFAULT_MOBILE_MEET_LABELS.recordingTitle,
+    labelKey: 'recordingTitle',
+    icon: 'record',
+    placement,
+    order: toolbarOrder,
+    visible: canControlRecording,
+    active: (ctx) =>
+      ctx.state.recording.status === 'recording' ||
+      ctx.state.recording.status === 'consent_pending',
+    badge: (ctx) => ctx.state.recording.status === 'recording',
+    // Opens the panel rather than starting immediately: a guard rejection or a server error
+    // needs somewhere to appear, and one stray tap must not start recording a call.
+    onPress: (ctx) => ctx.commands.openPanel(panelId),
+  };
+
   return {
     id: pluginId,
-    panels: [
-      {
-        id: panelId,
-        title: 'Recording',
-        order: panelOrder,
-        keepMounted: false,
-        visible: canControlRecording,
-        component: MobileRecordingPanel,
-      },
-    ],
-    toolbar: [
-      {
-        id: 'recording-toggle',
-        label: 'Recording',
-        placement,
-        order: toolbarOrder,
-        visible: canControlRecording,
-        active: (ctx) =>
-          ctx.state.recording.status === 'recording' ||
-          ctx.state.recording.status === 'consent_pending',
-        badge: (ctx) => (ctx.state.recording.status === 'recording' ? 'REC' : null),
-        onPress: async (ctx) => {
-          const status = ctx.state.recording.status;
-          if (status === 'recording' || status === 'starting' || status === 'consent_pending') {
-            await ctx.commands.stopRecording();
-          } else {
-            await ctx.commands.startRecording({
-              requireConsent,
-              audioOnly: defaultAudioOnly,
-            });
-          }
-        },
-      },
-    ],
+    panels: [panel],
+    toolbar: [toolbarItem],
     slots: {
       'banner.top': [
         {
           id: 'recording-consent-banner',
           order: 10,
           component: RecordingConsentBanner,
-          visible: (ctx) =>
-            ctx.state.recording.status === 'consent_pending' ||
-            ctx.state.recording.status === 'recording',
+          visible: (ctx) => ctx.state.recording.status === 'consent_pending',
+        },
+        {
+          id: 'recording-active-notice',
+          order: 10,
+          component: RecordingActiveNotice,
+          visible: (ctx) => ctx.state.recording.status === 'recording',
         },
       ],
       'header.end': [
@@ -290,158 +288,43 @@ export function createMobileRecordingPlugin(
   };
 }
 
-const styles = createStyleSheet({
-  consentBanner: {
-    backgroundColor: '#3b0764',
-    borderRadius: 12,
-    padding: 12,
+const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) => ({
+  grow: { flex: 1, gap: 2 },
+  consent: {
+    ...shadows.floating,
+    padding: 16,
+    gap: 14,
+    borderRadius: radii.large,
     borderWidth: 1,
-    borderColor: '#a855f7',
-    gap: 10,
+    borderColor: colors.hairline,
+    backgroundColor: colors.surface,
   },
-  consentCopy: {
-    gap: 3,
-  },
-  consentTitle: {
-    color: '#faf5ff',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  consentSubtitle: {
-    color: '#e9d5ff',
-    fontSize: 12,
-  },
-  consentError: {
-    color: '#fecaca',
-    fontSize: 12,
-    marginTop: 4,
-  },
-  consentButtons: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  acceptBtn: {
-    flex: 1,
-    backgroundColor: '#16a34a',
-    borderRadius: 8,
-    paddingVertical: 8,
+  consentRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  consentGlyph: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.dangerSoft,
   },
-  acceptBtnText: {
-    color: '#ffffff',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  declineBtn: {
-    flex: 1,
-    backgroundColor: '#991b1b',
-    borderRadius: 8,
-    paddingVertical: 8,
-    alignItems: 'center',
-  },
-  declineBtnText: {
-    color: '#ffffff',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  activeBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: 'rgba(127, 29, 29, 0.85)',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  recDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: '#ef4444',
-  },
-  activeBannerText: {
-    color: '#fee2e2',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  headerBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(127, 29, 29, 0.9)',
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-  },
-  headerBadgeText: {
-    color: '#ffffff',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  panelContainer: {
-    gap: 12,
-  },
-  statusCard: {
-    backgroundColor: '#1e293b',
-    borderRadius: 12,
-    padding: 12,
-    gap: 4,
-  },
-  statusLabel: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.7,
-  },
-  statusValue: {
-    color: '#f8fafc',
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  optionRow: {
+  consentTitle: { ...typography.headline, color: colors.text },
+  consentText: { ...typography.footnote, color: colors.textMuted },
+
+  panel: { gap: 18 },
+  section: { gap: 8 },
+  sectionTitle: { ...typography.label, color: colors.textMuted },
+  group: { borderRadius: radii.medium, backgroundColor: colors.surfaceMuted },
+  groupRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: '#1e293b',
-    borderRadius: 10,
-    padding: 12,
+    gap: 12,
+    minHeight: 54,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
   },
-  optionText: {
-    color: '#f8fafc',
-    fontSize: 14,
-  },
-  optionValue: {
-    color: '#38bdf8',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  consentSummary: {
-    backgroundColor: '#1e293b',
-    borderRadius: 10,
-    padding: 12,
-    gap: 4,
-  },
-  consentSummaryRow: {
-    color: '#e2e8f0',
-    fontSize: 12,
-  },
-  errorBox: {
-    backgroundColor: '#450a0a',
-    borderRadius: 8,
-    padding: 8,
-  },
-  primaryBtn: {
-    backgroundColor: '#0284c7',
-    borderRadius: 10,
-    paddingVertical: 12,
-    alignItems: 'center',
-  },
-  stopBtn: {
-    backgroundColor: '#dc2626',
-  },
-  primaryBtnText: {
-    color: '#ffffff',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-});
+  groupDivider: { borderTopWidth: 1, borderTopColor: colors.hairline },
+  rowLabel: { ...typography.body, color: colors.text, flexShrink: 1 },
+  rowValue: { ...typography.label, color: colors.textMuted },
+}));

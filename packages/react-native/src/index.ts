@@ -1,6 +1,10 @@
 // React Native primitives bridge & runtime helpers
 export * from './rn-primitives.js';
 
+// White-label theming: tokens, presets, brand, labels and direction
+export * from './theme.js';
+export { MEET_ICON_NAMES, MeetIcon, type MeetIconName, type MeetIconProps } from './icons.js';
+
 // MediaEngineAdapters (Nitro WebRTC + DeepFilterNet3 & react-native-webrtc fallback)
 export * from './adapters/index.js';
 
@@ -17,9 +21,11 @@ export * from './plugins/index.js';
 export {
   ALL_SLOT_IDS,
   MeetingProvider,
+  PluginComponentRenderer,
   PluginErrorBoundary,
   PluginGuardRejectedError,
   PluginSlot,
+  shallowEqual,
   createInitialPanelState,
   createMeetingCommands,
   reducePanelState,
@@ -28,10 +34,15 @@ export {
   resolveToolbarItems,
   runBeforeJoinGuards,
   runBeforeRecordingStartGuards,
+  useActiveSpeaker,
   useChat,
+  useConsumerScore,
   useLocalMedia,
+  useMeetSelector,
   useMeeting,
+  useParticipant,
   useParticipants,
+  usePeerRemoteStreams,
   usePluginContext,
   usePluginRegistry,
   useRecording,
@@ -53,6 +64,7 @@ export type {
   PanelRegistryAction,
   PanelRegistryState,
   PluginComponentProps,
+  PluginComponentRendererProps,
   PluginErrorBoundaryProps,
   PluginErrorFallback,
   PluginErrorFallbackProps,

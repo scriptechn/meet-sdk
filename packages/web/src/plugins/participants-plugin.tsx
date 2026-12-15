@@ -1,17 +1,32 @@
-import { useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
+import type { ParticipantSnapshot } from '@scriptechn/meet-protocol';
 import {
+  useLocalMedia,
   useMeeting,
   useParticipants,
   type MeetingPlugin,
   type PluginComponentProps,
 } from '@scriptechn/meet-react-core';
+import {
+  LockIcon,
+  MicIcon,
+  MicOffIcon,
+  MoreVerticalIcon,
+  PhoneOffIcon,
+  VideoIcon,
+  VideoOffIcon,
+} from '../components/Icons.js';
+import { formatRole, useMeetUi } from '../components/MeetUi.js';
+import { useDismissable } from '../hooks/use-dismissable.js';
+import { defaultMeetLabels, formatMeetLabel } from '../theme.js';
+import { cx, getInitials } from '../utils.js';
 
 export interface ParticipantsPluginOptions {
   /** Override panel ID (default: `'participants'`). */
   readonly panelId?: string;
-  /** Override panel title (default: `'Participants'`). */
+  /** Override panel title (default: the `participants` label). */
   readonly title?: string;
-  /** Override toolbar label (default: `'People'`). */
+  /** Override toolbar label (default: the `people` label). */
   readonly toolbarLabel?: string;
   /** Override initial panel width (default: `340`). */
   readonly width?: number | string;
@@ -19,34 +34,57 @@ export interface ParticipantsPluginOptions {
   readonly order?: number;
 }
 
-function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return '?';
-  if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
-  return `${parts[0]![0] ?? ''}${parts[parts.length - 1]![0] ?? ''}`.toUpperCase();
+function Identity({
+  peer,
+  name,
+  speaking = false,
+}: {
+  readonly peer: ParticipantSnapshot;
+  readonly name: string;
+  readonly speaking?: boolean;
+}): ReactNode {
+  const { roleLabels } = useMeetUi();
+  return (
+    <div className="meet-person__identity">
+      {peer.avatarUrl ? (
+        <img src={peer.avatarUrl} alt="" className="meet-avatar" />
+      ) : (
+        <span className={cx('meet-avatar', speaking && 'meet-avatar--speaking')} aria-hidden="true">
+          {getInitials(peer.displayName)}
+        </span>
+      )}
+      <span className="meet-person__text">
+        <bdi className="meet-person__name">{name}</bdi>
+        {peer.role && <span className="meet-chip">{formatRole(peer.role, roleLabels)}</span>}
+      </span>
+    </div>
+  );
 }
 
 /**
  * Built-in Participants & Moderation plugin:
  * - Participant roster with role badges and active speaker indicator
- * - Lobby waiting room with Admit / Reject controls (gated by `room:lobby`)
- * - Moderator Mute / Stop Video / Kick controls (gated by `room:moderate`)
+ * - Lobby waiting room with Admit / Decline controls (gated by `room:lobby`)
+ * - Moderator mute / stop video / remove menu (gated by `room:moderate`)
  * - Room lock toggle (gated by `room:lock`)
  */
 export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}): MeetingPlugin {
   const panelId = options.panelId ?? 'participants';
-  const title = options.title ?? 'Participants';
-  const toolbarLabel = options.toolbarLabel ?? 'People';
+  const title = options.title ?? defaultMeetLabels.participants;
+  const toolbarLabel = options.toolbarLabel ?? defaultMeetLabels.people;
   const width = options.width ?? 340;
   const order = options.order ?? 20;
 
   function ParticipantsPanel({ ctx }: PluginComponentProps): ReactNode {
+    const { labels } = useMeetUi();
     const { locked, lock, unlock } = useMeeting();
+    const { micMuted, camOff } = useLocalMedia();
     const {
       me,
       participants,
       lobbyPeers,
       activeSpeakerPeerId,
+      remoteStreamsByPeer,
       admitLobbyPeer,
       rejectLobbyPeer,
       mutePeer,
@@ -56,6 +94,9 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
 
     const [busyKey, setBusyKey] = useState<string | null>(null);
     const [actionError, setActionError] = useState<string | null>(null);
+    const [menuPeerId, setMenuPeerId] = useState<string | null>(null);
+    const panelRef = useRef<HTMLDivElement | null>(null);
+    useDismissable(panelRef, menuPeerId, () => setMenuPeerId(null));
 
     const permissions = me?.permissions ?? ctx.state.me?.permissions ?? [];
     const canLobby = permissions.includes('room:lobby');
@@ -65,41 +106,27 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
     const runAction = async (key: string, fn: () => Promise<void>) => {
       setBusyKey(key);
       setActionError(null);
+      setMenuPeerId(null);
       try {
         await fn();
       } catch (err) {
-        setActionError(err instanceof Error ? err.message : 'Action failed');
+        setActionError(err instanceof Error ? err.message : labels.actionFailed);
       } finally {
         setBusyKey(null);
       }
     };
 
-    return (
-      <div className="meet-participants" data-participants-panel="true">
-        {canLock && (
-          <div className="meet-participants__lock-bar">
-            <div className="meet-participants__lock-info">
-              <span className="meet-participants__lock-label">
-                {locked ? 'Room is locked' : 'Room is open'}
-              </span>
-              <span className="meet-participants__lock-hint">
-                {locked ? 'New guests wait in lobby' : 'Authorized guests can join directly'}
-              </span>
-            </div>
-            <button
-              type="button"
-              className={`meet-btn meet-btn--sm ${locked ? 'meet-btn--primary' : 'meet-btn--subtle'}`}
-              disabled={busyKey === 'room-lock'}
-              data-action="toggle-room-lock"
-              onClick={() =>
-                void runAction('room-lock', () => (locked ? unlock() : lock()))
-              }
-            >
-              {locked ? 'Unlock' : 'Lock'}
-            </button>
-          </div>
-        )}
+    const mediaState = (peer: ParticipantSnapshot) => {
+      if (peer.peerId === me?.peerId) return { micOff: micMuted, videoOff: camOff };
+      const { audio, video } = remoteStreamsByPeer[peer.peerId] ?? {};
+      return {
+        micOff: !audio || audio.paused || audio.producerPaused,
+        videoOff: !video || video.paused || video.producerPaused,
+      };
+    };
 
+    return (
+      <div ref={panelRef} className="meet-participants" data-participants-panel="true">
         {actionError && (
           <div className="meet-inline-error" role="alert">
             {actionError}
@@ -107,49 +134,37 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
         )}
 
         {canLobby && lobbyPeers.length > 0 && (
-          <section className="meet-participants__section" aria-label="Waiting in lobby">
-            <div className="meet-participants__section-header">
-              <span>Waiting Room</span>
-              <span className="meet-pill meet-pill--warning">{lobbyPeers.length}</span>
-            </div>
-            <ul className="meet-participants__list">
+          <section className="meet-lobby-list" aria-label={labels.waitingRoom}>
+            <h3 className="meet-section-title">
+              {labels.waitingRoom}
+              <span className="meet-badge">{lobbyPeers.length}</span>
+            </h3>
+            <ul className="meet-person-list">
               {lobbyPeers.map((peer) => (
-                <li
-                  key={peer.peerId}
-                  className="meet-participants__item"
-                  data-lobby-peer-id={peer.peerId}
-                >
-                  <div className="meet-participants__identity">
-                    <div className="meet-participants__avatar" aria-hidden="true">
-                      {getInitials(peer.displayName)}
-                    </div>
-                    <div className="meet-participants__text">
-                      <span className="meet-participants__name">{peer.displayName}</span>
-                      {peer.role && <span className="meet-chip">{peer.role}</span>}
-                    </div>
-                  </div>
-                  <div className="meet-participants__actions">
+                <li key={peer.peerId} className="meet-person" data-lobby-peer-id={peer.peerId}>
+                  <Identity peer={peer} name={peer.displayName} />
+                  <div className="meet-person__actions">
                     <button
                       type="button"
-                      className="meet-btn meet-btn--primary meet-btn--xs"
-                      disabled={busyKey === `admit:${peer.peerId}`}
-                      data-action="lobby-admit"
-                      onClick={() =>
-                        void runAction(`admit:${peer.peerId}`, () => admitLobbyPeer(peer.peerId))
-                      }
-                    >
-                      Admit
-                    </button>
-                    <button
-                      type="button"
-                      className="meet-btn meet-btn--danger meet-btn--xs"
-                      disabled={busyKey === `reject:${peer.peerId}`}
+                      className="meet-btn meet-btn--subtle meet-btn--sm"
+                      disabled={busyKey !== null}
                       data-action="lobby-reject"
                       onClick={() =>
                         void runAction(`reject:${peer.peerId}`, () => rejectLobbyPeer(peer.peerId))
                       }
                     >
-                      Reject
+                      {labels.decline}
+                    </button>
+                    <button
+                      type="button"
+                      className="meet-btn meet-btn--primary meet-btn--sm"
+                      disabled={busyKey !== null}
+                      data-action="lobby-admit"
+                      onClick={() =>
+                        void runAction(`admit:${peer.peerId}`, () => admitLobbyPeer(peer.peerId))
+                      }
+                    >
+                      {labels.admit}
                     </button>
                   </div>
                 </li>
@@ -158,74 +173,109 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
           </section>
         )}
 
-        <section className="meet-participants__section" aria-label="In this call">
-          <div className="meet-participants__section-header">
-            <span>In Call</span>
-            <span className="meet-pill meet-pill--muted">{participants.length}</span>
-          </div>
-          <ul className="meet-participants__list">
+        <section aria-label={labels.inCall}>
+          <h3 className="meet-section-title">
+            {labels.inCall}
+            <span className="meet-badge meet-badge--muted">{participants.length}</span>
+          </h3>
+          <ul className="meet-person-list">
             {participants.map((peer) => {
               const isMe = peer.peerId === me?.peerId;
-              const isSpeaking = peer.peerId === activeSpeakerPeerId;
+              const { micOff, videoOff } = mediaState(peer);
+              const menuOpen = menuPeerId === peer.peerId;
               return (
                 <li
                   key={peer.peerId}
-                  className={`meet-participants__item ${isSpeaking ? 'meet-participants__item--speaking' : ''}`}
+                  className="meet-person"
                   data-participant-peer-id={peer.peerId}
                 >
-                  <div className="meet-participants__identity">
-                    <div className="meet-participants__avatar" aria-hidden="true">
-                      {getInitials(peer.displayName)}
-                    </div>
-                    <div className="meet-participants__text">
-                      <span className="meet-participants__name">
-                        {peer.displayName}
-                        {isMe ? ' (You)' : ''}
-                      </span>
-                      <div className="meet-participants__tags">
-                        {peer.role && <span className="meet-chip">{peer.role}</span>}
-                        {isSpeaking && <span className="meet-chip meet-chip--success">Speaking</span>}
-                      </div>
-                    </div>
+                  <Identity
+                    peer={peer}
+                    name={
+                      isMe
+                        ? formatMeetLabel(labels.nameWithYou, { name: peer.displayName })
+                        : peer.displayName
+                    }
+                    speaking={peer.peerId === activeSpeakerPeerId}
+                  />
+                  <div className="meet-person__media">
+                    {micOff ? (
+                      <MicOffIcon size={16} title={labels.microphoneMuted} className="meet-is-off" />
+                    ) : (
+                      <MicIcon size={16} />
+                    )}
+                    {videoOff ? (
+                      <VideoOffIcon size={16} title={labels.cameraOff} className="meet-is-off" />
+                    ) : (
+                      <VideoIcon size={16} />
+                    )}
                   </div>
 
                   {canModerate && !isMe && (
-                    <div className="meet-participants__actions" data-moderator-controls={peer.peerId}>
+                    <div className="meet-person__menu" data-moderator-controls={peer.peerId}>
                       <button
                         type="button"
-                        className="meet-btn meet-btn--subtle meet-btn--xs"
-                        disabled={busyKey === `mute:${peer.peerId}`}
-                        data-action="moderate-mute"
-                        onClick={() =>
-                          void runAction(`mute:${peer.peerId}`, () => mutePeer(peer.peerId))
-                        }
+                        className="meet-icon-btn"
+                        aria-label={formatMeetLabel(labels.moderate, { name: peer.displayName })}
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpen}
+                        data-popover-trigger
+                        onClick={() => setMenuPeerId(menuOpen ? null : peer.peerId)}
                       >
-                        Mute
+                        <MoreVerticalIcon size={18} />
                       </button>
-                      <button
-                        type="button"
-                        className="meet-btn meet-btn--subtle meet-btn--xs"
-                        disabled={busyKey === `stop-video:${peer.peerId}`}
-                        data-action="moderate-stop-video"
-                        onClick={() =>
-                          void runAction(`stop-video:${peer.peerId}`, () =>
-                            stopPeerVideo(peer.peerId),
-                          )
-                        }
+                      <div
+                        className="meet-popover meet-popover--below"
+                        role="menu"
+                        hidden={!menuOpen}
+                        data-popover={menuOpen ? 'moderate' : undefined}
                       >
-                        Stop Video
-                      </button>
-                      <button
-                        type="button"
-                        className="meet-btn meet-btn--danger meet-btn--xs"
-                        disabled={busyKey === `kick:${peer.peerId}`}
-                        data-action="moderate-kick"
-                        onClick={() =>
-                          void runAction(`kick:${peer.peerId}`, () => kickPeer(peer.peerId))
-                        }
-                      >
-                        Kick
-                      </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="meet-menu-item"
+                          disabled={busyKey !== null || micOff}
+                          data-action="moderate-mute"
+                          onClick={() =>
+                            void runAction(`mute:${peer.peerId}`, () => mutePeer(peer.peerId))
+                          }
+                        >
+                          <span className="meet-menu-item__icon">
+                            <MicOffIcon size={18} />
+                          </span>
+                          <span className="meet-menu-item__label">{labels.mutePeer}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="meet-menu-item"
+                          disabled={busyKey !== null || videoOff}
+                          data-action="moderate-stop-video"
+                          onClick={() =>
+                            void runAction(`video:${peer.peerId}`, () => stopPeerVideo(peer.peerId))
+                          }
+                        >
+                          <span className="meet-menu-item__icon">
+                            <VideoOffIcon size={18} />
+                          </span>
+                          <span className="meet-menu-item__label">{labels.stopPeerVideo}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="meet-menu-item meet-menu-item--danger"
+                          disabled={busyKey !== null}
+                          data-action="moderate-kick"
+                          onClick={() =>
+                            void runAction(`kick:${peer.peerId}`, () => kickPeer(peer.peerId))
+                          }
+                        >
+                          <span className="meet-menu-item__icon">
+                            <PhoneOffIcon size={18} />
+                          </span>
+                          <span className="meet-menu-item__label">{labels.removePeer}</span>
+                        </button>
+                      </div>
                     </div>
                   )}
                 </li>
@@ -233,6 +283,25 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
             })}
           </ul>
         </section>
+
+        {canLock && (
+          <div className="meet-room-lock">
+            <LockIcon size={18} />
+            <div className="meet-room-lock__text">
+              <strong>{locked ? labels.roomLocked : labels.roomOpen}</strong>
+              <span>{locked ? labels.roomLockedHint : labels.roomOpenHint}</span>
+            </div>
+            <button
+              type="button"
+              className="meet-btn meet-btn--subtle meet-btn--sm"
+              disabled={busyKey === 'room-lock'}
+              data-action="toggle-room-lock"
+              onClick={() => void runAction('room-lock', () => (locked ? unlock() : lock()))}
+            >
+              {locked ? labels.unlock : labels.lock}
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -243,6 +312,7 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
       {
         id: panelId,
         title,
+        icon: 'users',
         width,
         keepMounted: false,
         order,
@@ -253,6 +323,7 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
       {
         id: panelId,
         label: toolbarLabel,
+        icon: 'users',
         placement: 'primary',
         order,
         active: (ctx) => ctx.commands.activePanelId === panelId,

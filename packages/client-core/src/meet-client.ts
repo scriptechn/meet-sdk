@@ -6,6 +6,7 @@ import {
   encryptEnvelope,
   generateEcdhKeyPair,
   type ChatMessage,
+  type ClientAction,
   type CreatedConsumerInfo,
   type CreatedTransportInfo,
   type EncryptedEnvelope,
@@ -132,6 +133,8 @@ export interface MeetClientOptions {
   autoConsume?: boolean;
   /** Force WebRTC transports over TCP/TURN (default: false). */
   forceTcp?: boolean;
+  /** Maximum number of chat messages retained in memory (ring buffer cap, default: 500). */
+  maxMessages?: number;
 }
 
 export interface JoinMeetingOptions {
@@ -262,12 +265,15 @@ export class MeetClient {
   private readonly consumersById = new Map<string, TrackedConsumer>();
   private readonly consumerIdByProducerId = new Map<string, string>();
   private readonly pendingConsumeByProducerId = new Map<string, Promise<void>>();
+  private readonly pendingConsumePeerByProducerId = new Map<string, string>();
+  private readonly abortedConsumeProducers = new Set<string>();
 
   private readonly disconnectIceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly inFlightIceRestarts = new Map<string, Promise<void>>();
 
   private readonly viewportDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly lastSentSpatialLayer = new Map<string, number>();
+  private readonly viewportPausedConsumers = new Set<string>();
 
   private readonly heldProducerIds = new Set<string>();
   private readonly heldConsumerIds = new Set<string>();
@@ -315,6 +321,7 @@ export class MeetClient {
       getCryptoContext: () => this.getCryptoContext(),
       getRoomId: () => this.activeRoomId,
       uploader: options.fileUploader,
+      maxMessages: options.maxMessages,
     });
 
     this.unsubTransportEvent = this.transport.onEvent((event, data) => {
@@ -843,6 +850,7 @@ export class MeetClient {
     }
 
     const spatialLayer = computePreferredSpatialLayer(viewport);
+    const isVisible = viewport.visible;
     const existingTimer = this.viewportDebounceTimers.get(consumerId);
     if (existingTimer !== undefined) {
       clearTimeout(existingTimer);
@@ -850,11 +858,70 @@ export class MeetClient {
 
     const timer = setTimeout(() => {
       this.viewportDebounceTimers.delete(consumerId);
+      if (this.destroyed) {
+        return;
+      }
       const currentTracked = this.consumersById.get(consumerId);
       if (currentTracked && (currentTracked.consumer.closed || currentTracked.kind !== 'video')) {
         return;
       }
-      if (this.lastSentSpatialLayer.get(consumerId) === spatialLayer) {
+
+      const isHeld = this.store.getSnapshot().connectionState === 'held';
+
+      if (!isVisible) {
+        // Offscreen video tile: drop to spatial layer 0 and pause consumer for 0 kbps bandwidth
+        if (this.lastSentSpatialLayer.get(consumerId) !== spatialLayer) {
+          this.lastSentSpatialLayer.set(consumerId, spatialLayer);
+          void this.transport
+            .request('media.setConsumerPreferredLayers', {
+              consumerId,
+              spatialLayer,
+            })
+            .catch(() => {
+              this.lastSentSpatialLayer.delete(consumerId);
+            });
+        }
+
+        if (!this.viewportPausedConsumers.has(consumerId)) {
+          this.viewportPausedConsumers.add(consumerId);
+          if (isHeld) {
+            this.heldConsumerIds.delete(consumerId);
+          }
+          if (currentTracked && !currentTracked.consumer.paused) {
+            currentTracked.consumer.pause();
+            this.patchRemoteStream(consumerId, { paused: true });
+          }
+          if (!isHeld) {
+            void this.transport
+              .request('media.pauseConsumer', { consumerId })
+              .catch(() => {
+                // Allow retry on subsequent viewport updates if RPC failed
+                this.viewportPausedConsumers.delete(consumerId);
+              });
+          }
+        }
+        return;
+      }
+
+      // Tile became visible: resume if previously paused due to offscreen viewport
+      const wasViewportPaused = this.viewportPausedConsumers.delete(consumerId);
+      if (wasViewportPaused) {
+        if (isHeld) {
+          this.heldConsumerIds.add(consumerId);
+        } else {
+          if (currentTracked && currentTracked.consumer.paused) {
+            currentTracked.consumer.resume();
+            this.patchRemoteStream(consumerId, { paused: false });
+          }
+          void this.transport
+            .request('media.resumeConsumer', { consumerId })
+            .catch(() => {
+              this.viewportPausedConsumers.add(consumerId);
+            });
+        }
+      }
+
+      if (!wasViewportPaused && this.lastSentSpatialLayer.get(consumerId) === spatialLayer) {
         return;
       }
       this.lastSentSpatialLayer.set(consumerId, spatialLayer);
@@ -1255,8 +1322,19 @@ export class MeetClient {
     return promise;
   }
 
+  private closeOrphanConsumerBestEffort(consumerId: string): void {
+    try {
+      void this.transport
+        .request('media.closeConsumer' as unknown as ClientAction, { consumerId })
+        .catch(() => undefined);
+    } catch {
+      // Best-effort cleanup when transport is already closed
+    }
+  }
+
   private async consumeProducer(summary: ProducerSummary): Promise<void> {
     if (
+      this.destroyed ||
       !this.recvTransport ||
       this.recvTransport.closed ||
       !this.device ||
@@ -1270,22 +1348,38 @@ export class MeetClient {
       return inflight;
     }
 
+    const expectedRecvTransport = this.recvTransport;
+    const peerWasPresent = Boolean(this.store.getSnapshot().participants[summary.peerId]);
+    this.abortedConsumeProducers.delete(summary.producerId);
+    this.pendingConsumePeerByProducerId.set(summary.producerId, summary.peerId);
+
+    const isOrphaned = (): boolean =>
+      this.destroyed ||
+      !this.recvTransport ||
+      this.recvTransport !== expectedRecvTransport ||
+      this.recvTransport.closed ||
+      this.abortedConsumeProducers.has(summary.producerId) ||
+      (peerWasPresent && !(summary.peerId in this.store.getSnapshot().participants));
+
     const task = (async () => {
       try {
-        if (!this.recvTransport || this.recvTransport.closed || !this.device) {
+        if (isOrphaned() || !this.device) {
           return;
         }
         const info = await this.transport.request<CreatedConsumerInfo>('media.consume', {
           producerId: summary.producerId,
-          transportId: this.recvTransport.id,
+          transportId: expectedRecvTransport.id,
           rtpCapabilities: this.device.rtpCapabilities,
         });
 
-        if (!this.recvTransport || this.recvTransport.closed) {
+        if (isOrphaned()) {
+          if (info?.id) {
+            this.closeOrphanConsumerBestEffort(info.id);
+          }
           return;
         }
 
-        const consumer = await this.recvTransport.consume({
+        const consumer = await expectedRecvTransport.consume({
           id: info.id,
           producerId: info.producerId,
           kind: info.kind,
@@ -1296,6 +1390,18 @@ export class MeetClient {
           },
         });
 
+        if (isOrphaned()) {
+          try {
+            if (!consumer.closed) {
+              consumer.close();
+            }
+          } catch {
+            // Ignore close errors
+          }
+          this.closeOrphanConsumerBestEffort(consumer.id);
+          return;
+        }
+
         const isHeld = this.store.getSnapshot().connectionState === 'held';
         if (isHeld) {
           consumer.pause();
@@ -1304,6 +1410,19 @@ export class MeetClient {
           await this.transport
             .request('media.resumeConsumer', { consumerId: consumer.id })
             .catch(() => undefined);
+        }
+
+        if (isOrphaned()) {
+          this.heldConsumerIds.delete(consumer.id);
+          try {
+            if (!consumer.closed) {
+              consumer.close();
+            }
+          } catch {
+            // Ignore close errors
+          }
+          this.closeOrphanConsumerBestEffort(consumer.id);
+          return;
         }
 
         const cachedStream = this.mediaAdapter.createMediaStream([consumer.track]);
@@ -1345,6 +1464,8 @@ export class MeetClient {
         });
       } finally {
         this.pendingConsumeByProducerId.delete(summary.producerId);
+        this.pendingConsumePeerByProducerId.delete(summary.producerId);
+        this.abortedConsumeProducers.delete(summary.producerId);
       }
     })();
 
@@ -1374,6 +1495,7 @@ export class MeetClient {
       this.viewportDebounceTimers.delete(consumerId);
     }
     this.lastSentSpatialLayer.delete(consumerId);
+    this.viewportPausedConsumers.delete(consumerId);
     this.heldConsumerIds.delete(consumerId);
 
     this.store.setState((prev) => {
@@ -1400,6 +1522,23 @@ export class MeetClient {
       if (!existing) {
         return prev;
       }
+      const nextPaused = patch.paused !== undefined ? patch.paused : existing.paused;
+      const nextProducerPaused =
+        patch.producerPaused !== undefined ? patch.producerPaused : existing.producerPaused;
+      const layersUnchanged =
+        patch.currentLayers === undefined ||
+        (existing.currentLayers !== undefined &&
+          existing.currentLayers.spatialLayer === patch.currentLayers.spatialLayer &&
+          existing.currentLayers.temporalLayer === patch.currentLayers.temporalLayer);
+
+      if (
+        nextPaused === existing.paused &&
+        nextProducerPaused === existing.producerPaused &&
+        layersUnchanged
+      ) {
+        return prev;
+      }
+
       const updated: RemoteTrackStream = {
         ...existing,
         ...patch,
@@ -1490,6 +1629,7 @@ export class MeetClient {
     }
     this.viewportDebounceTimers.clear();
     this.lastSentSpatialLayer.clear();
+    this.viewportPausedConsumers.clear();
 
     for (const producer of this.producersBySource.values()) {
       if (!producer.closed) {
@@ -1528,6 +1668,8 @@ export class MeetClient {
     this.consumersById.clear();
     this.consumerIdByProducerId.clear();
     this.pendingConsumeByProducerId.clear();
+    this.pendingConsumePeerByProducerId.clear();
+    this.abortedConsumeProducers.clear();
 
     if (this.sendTransport && !this.sendTransport.closed) {
       try {
@@ -1868,6 +2010,11 @@ export class MeetClient {
       case 'peer.left': {
         const peerId = String(payload.peerId ?? '');
         if (peerId) {
+          for (const [producerId, pendingPeerId] of this.pendingConsumePeerByProducerId.entries()) {
+            if (pendingPeerId === peerId) {
+              this.abortedConsumeProducers.add(producerId);
+            }
+          }
           for (const [consumerId, tracked] of [...this.consumersById.entries()]) {
             if (tracked.peerId === peerId) {
               this.removeConsumerState(consumerId);
@@ -1989,6 +2136,9 @@ export class MeetClient {
 
       case 'media.producerClosed': {
         const producerId = String(payload.producerId ?? '');
+        if (producerId && this.pendingConsumeByProducerId.has(producerId)) {
+          this.abortedConsumeProducers.add(producerId);
+        }
         const consumerId = this.consumerIdByProducerId.get(producerId);
         if (consumerId) {
           this.removeConsumerState(consumerId);
@@ -2078,23 +2228,41 @@ export class MeetClient {
               : typeof payload.score === 'number'
                 ? payload.score
                 : 0;
-          this.store.setState((prev) => ({
-            ...prev,
-            consumerScores: {
-              ...prev.consumerScores,
-              [consumerId]: {
-                consumerId,
-                peerId: tracked?.peerId ?? (payload.peerId as string | undefined),
-                score: numericScore,
-                ...(typeof scoreObj.producerScore === 'number'
-                  ? { producerScore: scoreObj.producerScore }
-                  : {}),
-                ...(Array.isArray(scoreObj.producerScores)
-                  ? { producerScores: scoreObj.producerScores as number[] }
-                  : {}),
+          const nextPeerId = tracked?.peerId ?? (payload.peerId as string | undefined);
+          const nextProducerScore =
+            typeof scoreObj.producerScore === 'number' ? scoreObj.producerScore : undefined;
+          const nextProducerScores = Array.isArray(scoreObj.producerScores)
+            ? (scoreObj.producerScores as number[])
+            : undefined;
+
+          this.store.setState((prev) => {
+            const existing = prev.consumerScores[consumerId];
+            if (
+              existing &&
+              existing.score === numericScore &&
+              existing.peerId === nextPeerId &&
+              existing.producerScore === nextProducerScore &&
+              existing.producerScores === undefined &&
+              nextProducerScores === undefined
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              consumerScores: {
+                ...prev.consumerScores,
+                [consumerId]: {
+                  consumerId,
+                  peerId: nextPeerId,
+                  score: numericScore,
+                  ...(nextProducerScore !== undefined ? { producerScore: nextProducerScore } : {}),
+                  ...(nextProducerScores !== undefined
+                    ? { producerScores: nextProducerScores }
+                    : {}),
+                },
               },
-            },
-          }));
+            };
+          });
         }
         this.emitClientEvent(event, data);
         return;

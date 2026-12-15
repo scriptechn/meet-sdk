@@ -1,20 +1,25 @@
-import { useState, type ReactNode } from 'react';
-import type {
-  MeetingPlugin,
-  PluginComponentProps,
-  ToolbarPlacement,
-} from '@scriptechn/meet-react-core';
+import { type ReactNode } from 'react';
+import type { ParticipantSnapshot } from '@scriptechn/meet-protocol';
 import {
-  Pressable,
-  ScrollView,
-  Text,
-  View,
-  createStyleSheet,
-} from '../rn-primitives.js';
+  useMeeting,
+  useParticipants,
+  type MeetingPlugin,
+  type MeetingPluginContext,
+  type PanelDef,
+  type PluginComponentProps,
+  type ToolbarItemDef,
+  type ToolbarPlacement,
+} from '@scriptechn/meet-react-core';
+import type { LocalizedByLabel } from '../components/MobilePanelSheet.js';
+import { MeetIcon } from '../icons.js';
+import { ScrollView, Text, View } from '../rn-primitives.js';
+import { DEFAULT_MOBILE_MEET_LABELS, createThemedStyles, useMobileMeetTheme } from '../theme.js';
+import { ActionButton, Avatar, ControlButton, Notice, useAsyncAction } from '../ui.js';
 
 export interface MobileParticipantsPluginOptions {
   readonly id?: string;
   readonly panelId?: string;
+  /** Fixed title. Omit it to follow `labels.participantsTitle` from the active theme. */
   readonly title?: string;
   readonly placement?: ToolbarPlacement;
   readonly toolbarOrder?: number;
@@ -26,7 +31,7 @@ export interface MobileParticipantsPluginOptions {
 /**
  * Built-in mobile Participants, Waiting Lobby, and Moderator Controls plugin.
  *
- * Strictly capability-driven via `ctx.state.me?.permissions`:
+ * Strictly capability-driven via the local participant's permissions:
  * - `room:lobby` -> Waiting lobby admit / reject + waiting room alert banner
  * - `room:lock` -> Lock / Unlock room toggle
  * - `room:moderate` -> Mute mic, stop camera, kick remote participant
@@ -37,269 +42,275 @@ export function createMobileParticipantsPlugin(
 ): MeetingPlugin {
   const pluginId = options.id ?? 'meet.mobile.participants';
   const panelId = options.panelId ?? 'participants';
-  const title = options.title ?? 'Participants';
+  const title = options.title ?? DEFAULT_MOBILE_MEET_LABELS.participantsTitle;
+  const labelKey = options.title === undefined ? 'participantsTitle' : undefined;
   const placement: ToolbarPlacement = options.placement ?? 'overflow';
   const toolbarOrder = options.toolbarOrder ?? 20;
   const panelOrder = options.panelOrder ?? 20;
   const showLobbyBanner = options.showLobbyBanner ?? true;
 
+  /** People waiting, for those who can admit them. A headcount isn't something to act on. */
+  const countWaiting = (ctx: MeetingPluginContext): number | null => {
+    if (!ctx.state.me?.permissions.includes('room:lobby')) return null;
+    return Object.keys(ctx.state.lobbyPeers).length || null;
+  };
+
   function LobbyWaitingBanner({ ctx }: PluginComponentProps): ReactNode {
-    const lobbyPeers = Object.values(ctx.state.lobbyPeers);
-    if (lobbyPeers.length === 0) {
-      return null;
-    }
+    const styles = useStyles();
+    const { tokens, labels } = useMobileMeetTheme();
+    const { lobbyPeers } = useParticipants();
+    const first = lobbyPeers[0];
+    if (!first) return null;
 
     return (
-      <View style={styles.lobbyBanner} testID="mobile-lobby-waiting-banner">
-        <Text style={styles.lobbyBannerText}>
+      <View
+        style={styles.lobbyBanner}
+        testID="mobile-lobby-waiting-banner"
+        accessibilityLiveRegion="polite"
+      >
+        <MeetIcon name="people" size={20} color={tokens.colors.accentText} />
+        <Text style={styles.lobbyBannerText} numberOfLines={2}>
           {lobbyPeers.length === 1
-            ? `${lobbyPeers[0]!.displayName} is waiting in the lobby`
-            : `${lobbyPeers.length} participants are waiting in the lobby`}
+            ? labels.lobbyOneWaiting(first.displayName)
+            : labels.lobbyManyWaiting(lobbyPeers.length)}
         </Text>
-        <Pressable
+        <ActionButton
+          compact
+          label={labels.review}
           onPress={() => ctx.commands.openPanel(panelId)}
-          style={styles.lobbyBannerBtn}
           testID="mobile-lobby-banner-review-btn"
-        >
-          <Text style={styles.lobbyBannerBtnText}>Review</Text>
-        </Pressable>
+        />
+      </View>
+    );
+  }
+
+  function PersonRow({
+    peer,
+    name,
+    detail,
+    speaking = false,
+    testID,
+    children,
+  }: {
+    readonly peer: ParticipantSnapshot;
+    readonly name: string;
+    readonly detail: string;
+    readonly speaking?: boolean;
+    readonly testID: string;
+    readonly children?: ReactNode;
+  }): ReactNode {
+    const styles = useStyles();
+    return (
+      <View testID={testID} style={styles.person}>
+        <View style={[styles.avatarRing, speaking && styles.avatarRingSpeaking]}>
+          <Avatar name={peer.displayName} size={40} />
+        </View>
+        <View style={styles.personInfo}>
+          <Text style={styles.personName} numberOfLines={1}>
+            {name}
+          </Text>
+          <Text
+            style={[styles.personDetail, speaking && styles.personDetailSpeaking]}
+            numberOfLines={1}
+          >
+            {detail}
+          </Text>
+        </View>
+        {children}
       </View>
     );
   }
 
   function MobileParticipantsPanel({ ctx }: PluginComponentProps): ReactNode {
-    const [busyKey, setBusyKey] = useState<string | null>(null);
-    const [actionError, setActionError] = useState<string | null>(null);
+    const styles = useStyles();
+    const { labels } = useMobileMeetTheme();
+    const { pending, error, run } = useAsyncAction();
 
-    const me = ctx.state.me;
+    const { me, participants, lobbyPeers, activeSpeakerPeerId } = useParticipants();
+    const { locked } = useMeeting();
     const permissions = me?.permissions ?? [];
     const canManageLobby = permissions.includes('room:lobby');
     const canLockRoom = permissions.includes('room:lock');
     const canModerate = permissions.includes('room:moderate');
     const canCloseRoom = permissions.includes('room:close');
 
-    const participants = Object.values(ctx.state.participants).sort(
-      (a, b) => a.joinedAt - b.joinedAt,
-    );
-    const lobbyPeers = Object.values(ctx.state.lobbyPeers).sort(
-      (a, b) => a.joinedAt - b.joinedAt,
-    );
-
-    const runAction = async (key: string, fn: () => Promise<void>) => {
-      setBusyKey(key);
-      setActionError(null);
-      try {
-        await fn();
-      } catch (err) {
-        setActionError(err instanceof Error ? err.message : 'Action failed');
-      } finally {
-        setBusyKey(null);
-      }
+    const busy = pending !== null;
+    const act = (key: string, action: () => Promise<void>) => () => {
+      void run(key, labels.actionFailed, action);
     };
+    const roleOf = (peer: ParticipantSnapshot) =>
+      peer.role ? labels.roleName(peer.role) : labels.participantFallbackRole;
 
     return (
       <View style={styles.container} testID="mobile-participants-panel">
-        {actionError && (
-          <View style={styles.errorBanner} testID="mobile-participants-error">
-            <Text style={styles.errorText}>{actionError}</Text>
-          </View>
+        {error && (
+          <Notice tone="danger" testID="mobile-participants-error">
+            {error}
+          </Notice>
         )}
 
-        {/* Room Lock / Close moderator header */}
-        {(canLockRoom || canCloseRoom) && (
-          <View style={styles.roomActionsRow}>
-            {canLockRoom && (
-              <Pressable
-                disabled={busyKey !== null}
-                onPress={() => {
-                  void runAction('lock', () =>
-                    ctx.state.locked ? ctx.commands.unlockRoom() : ctx.commands.lockRoom(),
-                  );
-                }}
-                testID="mobile-participants-lock-btn"
-                style={[styles.roomActionBtn, ctx.state.locked && styles.roomActionBtnActive]}
-              >
-                <Text style={styles.roomActionText}>
-                  {ctx.state.locked ? 'Unlock Room' : 'Lock Room'}
-                </Text>
-              </Pressable>
-            )}
-            {canCloseRoom && (
-              <Pressable
-                disabled={busyKey !== null}
-                onPress={() => {
-                  void runAction('close-room', () => ctx.commands.closeRoom());
-                }}
-                testID="mobile-participants-close-room-btn"
-                style={styles.closeRoomBtn}
-              >
-                <Text style={styles.closeRoomText}>End Room for All</Text>
-              </Pressable>
-            )}
-          </View>
-        )}
-
-        <ScrollView style={styles.scrollArea} contentContainerStyle={styles.scrollContent}>
-          {/* Waiting Lobby section */}
+        <ScrollView
+          style={styles.scroll}
+          contentContainerStyle={styles.scrollContent}
+          showsVerticalScrollIndicator={false}
+        >
           {canManageLobby && lobbyPeers.length > 0 && (
-            <View style={styles.section} testID="mobile-participants-lobby-section">
-              <Text style={styles.sectionHeader}>WAITING IN LOBBY ({lobbyPeers.length})</Text>
+            <View testID="mobile-participants-lobby-section">
+              <Text style={styles.sectionTitle}>{labels.inLobby(lobbyPeers.length)}</Text>
               {lobbyPeers.map((peer) => (
-                <View
+                <PersonRow
                   key={peer.peerId}
+                  peer={peer}
+                  name={peer.displayName}
+                  detail={roleOf(peer)}
                   testID={`mobile-lobby-peer-${peer.peerId}`}
-                  style={styles.peerRow}
                 >
-                  <View style={styles.peerMeta}>
-                    <Text style={styles.peerName}>{peer.displayName}</Text>
-                    {peer.role ? <Text style={styles.peerRole}>{peer.role}</Text> : null}
-                  </View>
-                  <View style={styles.actionGroup}>
-                    <Pressable
-                      disabled={busyKey !== null}
-                      onPress={() => {
-                        void runAction(`admit:${peer.peerId}`, () =>
-                          ctx.commands.admitLobbyPeer(peer.peerId),
-                        );
-                      }}
-                      testID={`mobile-lobby-admit-${peer.peerId}`}
-                      style={styles.admitBtn}
-                    >
-                      <Text style={styles.admitBtnText}>Admit</Text>
-                    </Pressable>
-                    <Pressable
-                      disabled={busyKey !== null}
-                      onPress={() => {
-                        void runAction(`reject:${peer.peerId}`, () =>
-                          ctx.commands.rejectLobbyPeer(peer.peerId),
-                        );
-                      }}
+                  <View style={styles.actions}>
+                    <ActionButton
+                      compact
+                      tone="secondary"
+                      label={labels.decline}
+                      accessibilityLabel={`${labels.decline}, ${peer.displayName}`}
+                      disabled={busy}
+                      onPress={act(`reject:${peer.peerId}`, () =>
+                        ctx.commands.rejectLobbyPeer(peer.peerId),
+                      )}
                       testID={`mobile-lobby-reject-${peer.peerId}`}
-                      style={styles.rejectBtn}
-                    >
-                      <Text style={styles.rejectBtnText}>Decline</Text>
-                    </Pressable>
+                    />
+                    <ActionButton
+                      compact
+                      label={labels.admit}
+                      accessibilityLabel={`${labels.admit}, ${peer.displayName}`}
+                      disabled={busy}
+                      onPress={act(`admit:${peer.peerId}`, () =>
+                        ctx.commands.admitLobbyPeer(peer.peerId),
+                      )}
+                      testID={`mobile-lobby-admit-${peer.peerId}`}
+                    />
                   </View>
-                </View>
+                </PersonRow>
               ))}
             </View>
           )}
 
-          {/* Active Participants */}
-          <View style={styles.section}>
-            <Text style={styles.sectionHeader}>IN CALL ({participants.length})</Text>
+          <View>
+            <Text style={styles.sectionTitle}>{labels.inCall(participants.length)}</Text>
             {participants.map((peer) => {
               const isMe = peer.peerId === me?.peerId;
-              const isSpeaker = ctx.state.activeSpeakerPeerId === peer.peerId;
+              const speaking = activeSpeakerPeerId === peer.peerId;
               return (
-                <View
+                <PersonRow
                   key={peer.peerId}
+                  peer={peer}
+                  name={isMe ? `${peer.displayName} (${labels.you})` : peer.displayName}
+                  detail={speaking ? `${roleOf(peer)} · ${labels.speaking}` : roleOf(peer)}
+                  speaking={speaking}
                   testID={`mobile-participant-${peer.peerId}`}
-                  style={[styles.peerRow, isSpeaker && styles.peerRowSpeaking]}
                 >
-                  <View style={styles.peerMeta}>
-                    <Text style={styles.peerName}>
-                      {peer.displayName}
-                      {isMe ? ' (You)' : ''}
-                    </Text>
-                    <Text style={styles.peerRole}>
-                      {[peer.role, isSpeaker ? 'Speaking' : null].filter(Boolean).join(' • ') ||
-                        'Participant'}
-                    </Text>
-                  </View>
-
                   {canModerate && !isMe && (
                     <View
-                      style={styles.actionGroup}
+                      style={styles.actions}
                       testID={`mobile-moderator-controls-${peer.peerId}`}
                     >
-                      <Pressable
-                        disabled={busyKey !== null}
-                        onPress={() => {
-                          void runAction(`mute:${peer.peerId}`, () =>
-                            ctx.commands.mutePeer(peer.peerId),
-                          );
-                        }}
+                      <ControlButton
+                        icon="mic-off"
+                        size={38}
+                        label={`${labels.moderateMute}, ${peer.displayName}`}
+                        disabled={busy}
+                        onPress={act(`mute:${peer.peerId}`, () =>
+                          ctx.commands.mutePeer(peer.peerId),
+                        )}
                         testID={`mobile-mod-mute-${peer.peerId}`}
-                        style={styles.modBtn}
-                      >
-                        <Text style={styles.modBtnText}>Mute</Text>
-                      </Pressable>
-                      <Pressable
-                        disabled={busyKey !== null}
-                        onPress={() => {
-                          void runAction(`video:${peer.peerId}`, () =>
-                            ctx.commands.stopPeerVideo(peer.peerId),
-                          );
-                        }}
+                      />
+                      <ControlButton
+                        icon="camera-off"
+                        size={38}
+                        label={`${labels.moderateStopVideo}, ${peer.displayName}`}
+                        disabled={busy}
+                        onPress={act(`video:${peer.peerId}`, () =>
+                          ctx.commands.stopPeerVideo(peer.peerId),
+                        )}
                         testID={`mobile-mod-stop-video-${peer.peerId}`}
-                        style={styles.modBtn}
-                      >
-                        <Text style={styles.modBtnText}>Cam Off</Text>
-                      </Pressable>
-                      <Pressable
-                        disabled={busyKey !== null}
-                        onPress={() => {
-                          void runAction(`kick:${peer.peerId}`, () =>
-                            ctx.commands.kickPeer(peer.peerId),
-                          );
-                        }}
+                      />
+                      <ActionButton
+                        compact
+                        tone="danger-soft"
+                        label={labels.moderateRemove}
+                        accessibilityLabel={`${labels.moderateRemove}, ${peer.displayName}`}
+                        disabled={busy}
+                        onPress={act(`kick:${peer.peerId}`, () =>
+                          ctx.commands.kickPeer(peer.peerId),
+                        )}
                         testID={`mobile-mod-kick-${peer.peerId}`}
-                        style={styles.kickBtn}
-                      >
-                        <Text style={styles.kickBtnText}>Kick</Text>
-                      </Pressable>
+                      />
                     </View>
                   )}
-                </View>
+                </PersonRow>
               );
             })}
           </View>
         </ScrollView>
+
+        {(canLockRoom || canCloseRoom) && (
+          <View style={styles.roomActions}>
+            {canLockRoom && (
+              <ActionButton
+                compact
+                grow
+                tone="secondary"
+                label={locked ? labels.unlockRoom : labels.lockRoom}
+                disabled={busy}
+                onPress={act('lock', () =>
+                  locked ? ctx.commands.unlockRoom() : ctx.commands.lockRoom(),
+                )}
+                testID="mobile-participants-lock-btn"
+              />
+            )}
+            {canCloseRoom && (
+              <ActionButton
+                compact
+                grow
+                tone="danger-soft"
+                label={labels.endForAll}
+                disabled={busy}
+                onPress={act('close-room', () => ctx.commands.closeRoom())}
+                testID="mobile-participants-close-room-btn"
+              />
+            )}
+          </View>
+        )}
       </View>
     );
   }
 
+  const panel: PanelDef & LocalizedByLabel = {
+    id: panelId,
+    title,
+    labelKey,
+    icon: 'people',
+    order: panelOrder,
+    keepMounted: false,
+    component: MobileParticipantsPanel,
+    badge: countWaiting,
+  };
+  const toolbarItem: ToolbarItemDef & LocalizedByLabel = {
+    id: `${panelId}-toggle`,
+    label: title,
+    labelKey,
+    icon: 'people',
+    placement,
+    order: toolbarOrder,
+    active: (ctx) => ctx.commands.activePanelId === panelId,
+    badge: countWaiting,
+    onPress: (ctx) => {
+      ctx.commands.togglePanel(panelId);
+    },
+  };
+
   return {
     id: pluginId,
-    panels: [
-      {
-        id: panelId,
-        title,
-        order: panelOrder,
-        keepMounted: false,
-        component: MobileParticipantsPanel,
-        badge: (ctx) => {
-          const count = Object.keys(ctx.state.participants).length;
-          const lobby = Object.keys(ctx.state.lobbyPeers).length;
-          const canLobby = Boolean(ctx.state.me?.permissions.includes('room:lobby'));
-          if (canLobby && lobby > 0) {
-            return `${count} (+${lobby})`;
-          }
-          return count > 0 ? count : null;
-        },
-      },
-    ],
-    toolbar: [
-      {
-        id: `${panelId}-toggle`,
-        label: title,
-        placement,
-        order: toolbarOrder,
-        active: (ctx) => ctx.commands.activePanelId === panelId,
-        badge: (ctx) => {
-          const lobby = Object.keys(ctx.state.lobbyPeers).length;
-          const canLobby = Boolean(ctx.state.me?.permissions.includes('room:lobby'));
-          if (canLobby && lobby > 0) {
-            return `+${lobby}`;
-          }
-          return Object.keys(ctx.state.participants).length || null;
-        },
-        onPress: (ctx) => {
-          ctx.commands.togglePanel(panelId);
-        },
-      },
-    ],
+    panels: [panel],
+    toolbar: [toolbarItem],
     ...(showLobbyBanner
       ? {
           slots: {
@@ -308,9 +319,7 @@ export function createMobileParticipantsPlugin(
                 id: 'lobby-waiting-banner',
                 order: 20,
                 component: LobbyWaitingBanner,
-                visible: (ctx) =>
-                  Boolean(ctx.state.me?.permissions.includes('room:lobby')) &&
-                  Object.keys(ctx.state.lobbyPeers).length > 0,
+                visible: (ctx) => countWaiting(ctx) !== null,
               },
             ],
           },
@@ -319,170 +328,41 @@ export function createMobileParticipantsPlugin(
   };
 }
 
-const styles = createStyleSheet({
-  container: {
-    flex: 1,
-    gap: 10,
-  },
-  errorBanner: {
-    backgroundColor: '#450a0a',
-    borderRadius: 8,
-    padding: 8,
-  },
-  errorText: {
-    color: '#fecaca',
-    fontSize: 12,
-  },
+const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) => ({
+  container: { flex: 1, gap: 12 },
+  scroll: { flex: 1 },
+  scrollContent: { gap: 22, paddingBottom: 8 },
+  sectionTitle: { ...typography.label, color: colors.textMuted, marginBottom: 4 },
+
   lobbyBanner: {
+    ...shadows.floating,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: '#1e3a5f',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    gap: 12,
+    paddingVertical: 10,
+    paddingStart: 16,
+    paddingEnd: 10,
+    borderRadius: radii.large,
+    borderWidth: 1,
+    borderColor: colors.hairline,
+    backgroundColor: colors.surface,
+  },
+  lobbyBannerText: { ...typography.label, color: colors.text, flex: 1 },
+
+  person: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 62 },
+  avatarRing: { padding: 2, borderRadius: 24, borderWidth: 2, borderColor: 'transparent' },
+  avatarRingSpeaking: { borderColor: colors.activeSpeaker },
+  personInfo: { flex: 1 },
+  personName: { ...typography.headline, color: colors.text },
+  personDetail: { ...typography.footnote, color: colors.textMuted },
+  personDetailSpeaking: { color: colors.accentText },
+  actions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+
+  roomActions: {
+    flexDirection: 'row',
     gap: 10,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: colors.hairline,
   },
-  lobbyBannerText: {
-    color: '#e0f2fe',
-    fontSize: 12,
-    fontWeight: '600',
-    flex: 1,
-  },
-  lobbyBannerBtn: {
-    backgroundColor: '#0284c7',
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-  },
-  lobbyBannerBtnText: {
-    color: '#ffffff',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  roomActionsRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  roomActionBtn: {
-    flex: 1,
-    backgroundColor: '#1e293b',
-    borderRadius: 10,
-    paddingVertical: 10,
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: '#334155',
-  },
-  roomActionBtnActive: {
-    borderColor: '#f59e0b',
-    backgroundColor: '#451a03',
-  },
-  roomActionText: {
-    color: '#f8fafc',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  closeRoomBtn: {
-    backgroundColor: '#7f1d1d',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    alignItems: 'center',
-  },
-  closeRoomText: {
-    color: '#fecaca',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  scrollArea: {
-    flex: 1,
-  },
-  scrollContent: {
-    gap: 16,
-  },
-  section: {
-    gap: 8,
-  },
-  sectionHeader: {
-    color: '#94a3b8',
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.7,
-  },
-  peerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: '#1e293b',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    gap: 8,
-    borderWidth: 1,
-    borderColor: 'transparent',
-  },
-  peerRowSpeaking: {
-    borderColor: '#38bdf8',
-  },
-  peerMeta: {
-    flex: 1,
-  },
-  peerName: {
-    color: '#f8fafc',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  peerRole: {
-    color: '#94a3b8',
-    fontSize: 11,
-    marginTop: 2,
-  },
-  actionGroup: {
-    flexDirection: 'row',
-    gap: 6,
-  },
-  admitBtn: {
-    backgroundColor: '#15803d',
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  admitBtnText: {
-    color: '#ffffff',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  rejectBtn: {
-    backgroundColor: '#7f1d1d',
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  rejectBtnText: {
-    color: '#fecaca',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  modBtn: {
-    backgroundColor: '#334155',
-    borderRadius: 7,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-  },
-  modBtnText: {
-    color: '#f8fafc',
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  kickBtn: {
-    backgroundColor: '#7f1d1d',
-    borderRadius: 7,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-  },
-  kickBtnText: {
-    color: '#fecaca',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-});
+}));

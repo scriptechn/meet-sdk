@@ -9,9 +9,11 @@ Embeddable, stateless, pluggable **Web + React Native + TypeScript/NestJS** vide
   - **Remote worker mode (`mode: 'remote'`)** for horizontal production scale (API pods stay 100% stateless behind a normal HTTPS/WSS load balancer; dedicated `@scriptechn/meet-media-worker` pods handle UDP/DTLS-SRTP media and drain gracefully on deploys).
 - **Client ↔ Server envelope encryption:** Ephemeral ECDH P-256 + HKDF-SHA256 + AES-256-GCM protects in-meeting chat and plugin payloads inside WebSocket frames and Redis while keeping server-side recording & transcription compatible.
 - **Seamless S3-compatible uploads:** Share one `StorageAdapter` (AWS S3, Garage, MinIO, Cloudflare R2) across both chat attachments (presigned PUT → `HEAD` verification → presigned `attachment` GET) and recordings/transcripts.
-- **Pluggable UI slots (Web & React Native):** Built-in Chat, Participants, and Recording Consent plugins use the exact same 13-slot `MeetingPlugin` API (with `keepMounted` panels and per-plugin `ErrorBoundary` isolation) that host apps use for e-Prescriptions, Patient Charts, Vitals, or Live Captions.
+- **Pluggable, White-Label UI (Web & React Native):** Zero hardcoded SDK branding, WCAG AA contrast-verified presets (`meetDarkTheme`, `meetLightTheme`, `clinicalLightTheme`), full `brand` / `labels` / RTL customization, and built-in Chat, Participants, and Recording Consent plugins using the exact same 13-slot `MeetingPlugin` API (`keepMounted` panels + per-plugin `ErrorBoundary` isolation) that host apps use for e-Prescriptions, Patient Charts, or Vitals.
+- **High-performance by default:** Fine-grained `useSyncExternalStore` selectors (`useMeetSelector`, `useActiveSpeaker`, `useConsumerScore`, `useParticipant`) + tracked-key plugin `ctx.state` proxy (zero wasted re-renders), automatic offscreen video consumer pause (`0 kbps`), O(1) mediasoup SFU maps, pipelined Redis snapshots, and `perMessageDeflate: false` WebSockets.
 - **Recording & speaker-attributed transcription:** Multi-sink egress integrating directly with [`scriptechn/mediasoup-recorder`](https://github.com/scriptechn/mediasoup-recorder) (per-participant Opus tracks + `events.jsonl`) → pluggable STT (`OpenAI Whisper`, `Deepgram Medical`, custom) with zero speaker-diarization guesswork.
-- **First-class NestJS & React Native CallKit:** `MeetingModule.forRootAsync(...)` for NestJS, Nitro WebRTC (`Chrome111` + DeepFilterNet3 noise suppression) + `react-native-webrtc` fallback adapter, and standalone iOS CallKit / PushKit + Android Core Telecom (`@scriptechn/meet-react-native-callkit`).
+- **First-class NestJS, Expo CNG & React Native CallKit:** `MeetingModule.forRootAsync(...)` for NestJS, one-line Expo CNG config plugin (`@scriptechn/meet-react-native`), Nitro WebRTC (`Chrome111` + DeepFilterNet3 noise suppression) + `react-native-webrtc` fallback adapter, and standalone iOS CallKit / PushKit + Android Core Telecom (`@scriptechn/meet-react-native-callkit`).
+- **5-Minute VPS Production Stack ([`deploy/`](./deploy)):** Ready-to-run Docker Compose stack (Caddy automatic HTTPS/WSS + Redis + stateless API/Web UI container + real C++ `mediasoup-worker` container + optional `coturn` TURN & `mediasoup-recorder` profiles).
 
 ---
 
@@ -121,12 +123,72 @@ Send `SIGTERM` during deploys — the worker marks itself `draining` in Redis, r
 
 ---
 
+## White-Label Theming (Web & React Native)
+
+Both `@scriptechn/meet-web` and `@scriptechn/meet-react-native` ship with zero SDK branding and full token/copy/RTL white-labeling:
+
+```tsx
+import { MeetingScreen, createMeetTheme } from '@scriptechn/meet-web';
+
+const clinicTheme = createMeetTheme({
+  base: 'clinical-light', // or 'meet-dark' | 'meet-light'
+  accent: '#0f766e',
+});
+
+<MeetingScreen
+  client={client}
+  theme={clinicTheme}
+  brand={{ name: 'Acme Health', logo: <ClinicLogo /> }}
+  labels={{ joinMeeting: 'Enter Visit Room' }}
+  dir="ltr" // or 'rtl'
+  plugins={[...customPlugins]}
+/>
+```
+
+## One-Line Expo CNG Setup (`app.config.ts`)
+
+`@scriptechn/meet-react-native` ships an umbrella Expo config plugin that automatically configures Nitro WebRTC, DeepFilterNet3 noise suppression, and `@scriptechn/meet-react-native-callkit` in a single entry:
+
+```ts
+export default {
+  expo: {
+    plugins: [
+      ['@scriptechn/meet-react-native', {
+        mediaEngine: 'nitro',
+        noiseSuppression: true,
+        callKit: {
+          enableVoipPush: false, // true only for doctor-rings-patient VoIP push flow
+          channelName: 'Telehealth Visits',
+        },
+      }],
+    ],
+  },
+};
+```
+
+## 5-Minute Live VPS Deployment (`deploy/`)
+
+Deploy the full production stack (Caddy auto-TLS + Redis + stateless API/Web UI + real C++ `mediasoup-worker`, plus optional `coturn` TURN and `mediasoup-recorder`) to any Linux VPS to test live Web ↔ Mobile video calls immediately:
+
+```bash
+cp deploy/.env.example deploy/.env
+# Fill in DOMAIN, ANNOUNCED_IP, MEET_TOKEN_SECRET, and REDIS_PASSWORD
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
+```
+
+See [`deploy/DEPLOY.md`](./deploy/DEPLOY.md) for firewall ports, TURN relay (`--profile turn`), and recording egress (`--profile recording`).
+
+---
+
 ## Development
 
 ```bash
 bun install
 bun run typecheck
 bun run test
+bun run --filter './apps/*' --if-present typecheck
+bun run --filter './apps/*' --if-present test
+bun run --filter './apps/*' --if-present build
 ```
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full topology, connection map, scaling model, and security design.

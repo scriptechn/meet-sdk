@@ -109,6 +109,13 @@ export async function requestVisitToken(
   return (await res.json()) as VisitTokenResponse;
 }
 
+function buildAuthHeaders(authToken?: string, extra?: Record<string, string>): Record<string, string> {
+  return {
+    ...(extra ?? {}),
+    ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+  };
+}
+
 export async function submitPrescription(
   apiBaseUrl: string,
   visitId: string,
@@ -120,11 +127,12 @@ export async function submitPrescription(
     instructions?: string;
     prescribedBy?: string;
   },
+  authToken?: string,
 ): Promise<PrescriptionRecord> {
   const base = normalizeBase(apiBaseUrl);
   const res = await fetch(`${base}/api/visits/${encodeURIComponent(visitId)}/prescriptions`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
@@ -137,9 +145,12 @@ export async function submitPrescription(
 export async function fetchPrescriptions(
   apiBaseUrl: string,
   visitId: string,
+  authToken?: string,
 ): Promise<PrescriptionRecord[]> {
   const base = normalizeBase(apiBaseUrl);
-  const res = await fetch(`${base}/api/visits/${encodeURIComponent(visitId)}/prescriptions`);
+  const res = await fetch(`${base}/api/visits/${encodeURIComponent(visitId)}/prescriptions`, {
+    headers: buildAuthHeaders(authToken),
+  });
   if (!res.ok) return [];
   const data = (await res.json()) as { prescriptions: PrescriptionRecord[] };
   return data.prescriptions ?? [];
@@ -149,9 +160,12 @@ export async function fetchOrSimulateSummary(
   apiBaseUrl: string,
   visitId: string,
   simulateIfMissing = false,
+  authToken?: string,
 ): Promise<SoapNoteSummary | null> {
   const base = normalizeBase(apiBaseUrl);
-  const res = await fetch(`${base}/api/visits/${encodeURIComponent(visitId)}/summary`);
+  const res = await fetch(`${base}/api/visits/${encodeURIComponent(visitId)}/summary`, {
+    headers: buildAuthHeaders(authToken),
+  });
   if (res.ok) {
     const data = (await res.json()) as { summary: SoapNoteSummary };
     return data.summary;
@@ -159,7 +173,10 @@ export async function fetchOrSimulateSummary(
   if (simulateIfMissing && res.status === 404) {
     const simRes = await fetch(
       `${base}/api/visits/${encodeURIComponent(visitId)}/simulate-transcript`,
-      { method: 'POST' },
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(authToken),
+      },
     );
     if (simRes.ok) {
       const data = (await simRes.json()) as { summary: SoapNoteSummary };

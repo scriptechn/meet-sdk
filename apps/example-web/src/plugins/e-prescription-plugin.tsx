@@ -1,13 +1,30 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import type { MeetingPlugin, PluginComponentProps } from '@scriptechn/meet-web';
+import {
+  AlertTriangleIcon,
+  CheckIcon,
+  ShieldLockIcon,
+  type MeetingPlugin,
+  type PluginComponentProps,
+} from '@scriptechn/meet-web';
 import {
   fetchPrescriptions,
   submitPrescription,
+  type PatientChart,
   type PrescriptionRecord,
 } from '../api.js';
+import { PillIcon } from '../icons.js';
 
 export const E_PRESCRIPTION_PLUGIN_ID = 'telemed:e-prescription';
 export const PRESCRIPTION_ISSUED_TOPIC = 'prescription.issued';
+
+const FREQUENCIES = [
+  'Once daily',
+  'Twice daily',
+  'Three times daily',
+  'Every 8 hours',
+  'At bedtime',
+  'As needed',
+];
 
 interface IncomingPrescriptionNotice {
   readonly prescription: PrescriptionRecord;
@@ -28,17 +45,23 @@ function EPrescriptionPanel({ ctx }: PluginComponentProps): ReactNode {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const apiBaseUrl = String(ctx.metadata.apiBaseUrl ?? '');
-  const visitId = String(ctx.metadata.visitId ?? ctx.state.roomId ?? 'visit-101');
+  const visitId = String(ctx.metadata.visitId ?? ctx.state.roomId ?? '');
+  const authToken = typeof ctx.metadata.authToken === 'string' ? ctx.metadata.authToken : undefined;
+  const allergies = (ctx.metadata.patientChart as PatientChart | undefined)?.allergies ?? [];
 
   useEffect(() => {
     let active = true;
-    void fetchPrescriptions(apiBaseUrl, visitId).then((items) => {
-      if (active) setIssuedList(items);
-    });
+    void fetchPrescriptions(apiBaseUrl, visitId, authToken)
+      .then((items) => {
+        if (active) setIssuedList(items);
+      })
+      .catch(() => {
+        // The list starts empty; issuing reports its own errors
+      });
     return () => {
       active = false;
     };
-  }, [apiBaseUrl, visitId]);
+  }, [apiBaseUrl, visitId, authToken]);
 
   const handleIssue = async (ev: FormEvent) => {
     ev.preventDefault();
@@ -57,39 +80,37 @@ function EPrescriptionPanel({ ctx }: PluginComponentProps): ReactNode {
       prescribedBy: ctx.state.me?.displayName ?? 'Attending Physician',
     };
 
+    let record: PrescriptionRecord;
     try {
-      let record: PrescriptionRecord;
-      try {
-        record = await submitPrescription(apiBaseUrl, visitId, payload);
-      } catch {
-        // Fallback so plugin messaging still works even if REST API is mocked
-        record = {
-          prescriptionId: `rx_${Date.now().toString(36)}`,
-          visitId,
-          ...payload,
-          issuedAt: Date.now(),
-        };
+      record = await submitPrescription(apiBaseUrl, visitId, payload, authToken);
+    } catch {
+      setErrorMessage('Not issued: the clinic server did not save it. Your draft is still here.');
+      setSubmitting(false);
+      return;
+    }
+
+    setIssuedList((prev) => [record, ...prev]);
+    setMedication('');
+    setDosage('');
+
+    const patient = Object.values(ctx.state.participants).find((p) => p.role === 'patient');
+    const issued = `${record.medication} ${record.dosage} issued.`;
+    try {
+      if (patient) {
+        await ctx.messages.send(
+          E_PRESCRIPTION_PLUGIN_ID,
+          PRESCRIPTION_ISSUED_TOPIC,
+          record,
+          patient.peerId,
+        );
       }
-
-      // Push encrypted prescription notification directly to patient peer(s)
-      const patientPeer = Object.values(ctx.state.participants).find(
-        (p) => p.role === 'patient',
-      );
-      await ctx.messages.send(
-        E_PRESCRIPTION_PLUGIN_ID,
-        PRESCRIPTION_ISSUED_TOPIC,
-        record,
-        patientPeer?.peerId,
-      );
-
-      setIssuedList((prev) => [record, ...prev]);
-      setMedication('');
-      setDosage('');
       setStatusMessage(
-        `Signed & sent ${record.medication} ${record.dosage} to patient over encrypted channel.`,
+        patient
+          ? `${issued} ${patient.displayName} was notified.`
+          : `${issued} The patient is not in the visit, so they were not notified.`,
       );
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to issue prescription');
+    } catch {
+      setStatusMessage(`${issued} The patient could not be notified.`);
     } finally {
       setSubmitting(false);
     }
@@ -97,12 +118,15 @@ function EPrescriptionPanel({ ctx }: PluginComponentProps): ReactNode {
 
   return (
     <div className="tm-panel" data-telemed-panel="e-prescription">
-      <div className="tm-panel__banner">
-        <strong>Draft Persistence Enabled</strong>
-        <span>
-          Switch to Chat or Patient Chart mid-entry — your Rx draft stays mounted in DOM.
-        </span>
-      </div>
+      {allergies.length > 0 && (
+        <p className="tm-allergy-alert">
+          <AlertTriangleIcon size={18} />
+          <span>
+            Allergic to{' '}
+            <strong>{allergies.map((allergy) => allergy.substance.toLowerCase()).join(', ')}</strong>
+          </span>
+        </p>
+      )}
 
       <form className="tm-form" onSubmit={(ev) => void handleIssue(ev)}>
         <label className="tm-field">
@@ -110,8 +134,9 @@ function EPrescriptionPanel({ ctx }: PluginComponentProps): ReactNode {
           <input
             type="text"
             className="meet-input"
-            placeholder="e.g. Amoxicillin, Lisinopril"
+            placeholder="Lisinopril"
             value={medication}
+            autoComplete="off"
             onChange={(ev) => setMedication(ev.target.value)}
             required
           />
@@ -123,8 +148,9 @@ function EPrescriptionPanel({ ctx }: PluginComponentProps): ReactNode {
             <input
               type="text"
               className="meet-input"
-              placeholder="e.g. 500 mg"
+              placeholder="10 mg"
               value={dosage}
+              autoComplete="off"
               onChange={(ev) => setDosage(ev.target.value)}
               required
             />
@@ -134,7 +160,6 @@ function EPrescriptionPanel({ ctx }: PluginComponentProps): ReactNode {
             <input
               type="text"
               className="meet-input"
-              placeholder="e.g. 14 days"
               value={duration}
               onChange={(ev) => setDuration(ev.target.value)}
             />
@@ -142,17 +167,20 @@ function EPrescriptionPanel({ ctx }: PluginComponentProps): ReactNode {
         </div>
 
         <label className="tm-field">
-          <span>Frequency</span>
-          <input
-            type="text"
-            className="meet-input"
+          <span>How often</span>
+          <select
+            className="meet-select"
             value={frequency}
             onChange={(ev) => setFrequency(ev.target.value)}
-          />
+          >
+            {FREQUENCIES.map((value) => (
+              <option key={value}>{value}</option>
+            ))}
+          </select>
         </label>
 
         <label className="tm-field">
-          <span>Patient Instructions</span>
+          <span>Instructions for the patient</span>
           <textarea
             className="meet-textarea"
             rows={3}
@@ -161,41 +189,46 @@ function EPrescriptionPanel({ ctx }: PluginComponentProps): ReactNode {
           />
         </label>
 
-        {errorMessage && <div className="meet-inline-error">{errorMessage}</div>}
-        {statusMessage && <div className="tm-success-box">{statusMessage}</div>}
+        {errorMessage && (
+          <div className="meet-inline-error" role="alert">
+            {errorMessage}
+          </div>
+        )}
+        {statusMessage && (
+          <p className="tm-success" role="status">
+            <CheckIcon size={18} />
+            {statusMessage}
+          </p>
+        )}
 
         <button
           type="submit"
           className="meet-btn meet-btn--primary"
           disabled={submitting || !medication.trim() || !dosage.trim()}
         >
-          {submitting ? 'Signing & Sending…' : 'Sign & Push e-Prescription'}
+          {submitting ? 'Issuing…' : 'Issue prescription'}
         </button>
       </form>
 
-      <div className="tm-section">
-        <h4 className="tm-section__title">Issued This Visit ({issuedList.length})</h4>
+      <section className="tm-section">
+        <h4>Issued in this visit</h4>
         {issuedList.length === 0 ? (
-          <p className="tm-muted">No prescriptions issued yet.</p>
+          <p className="tm-note">Nothing yet.</p>
         ) : (
-          <ul className="tm-list">
+          <ul className="tm-rows">
             {issuedList.map((rx) => (
-              <li key={rx.prescriptionId} className="tm-card-item">
-                <div className="tm-card-item__top">
-                  <strong>
-                    {rx.medication} — {rx.dosage}
-                  </strong>
-                  <span className="meet-pill meet-pill--success">Signed</span>
+              <li key={rx.prescriptionId}>
+                <div>
+                  <strong>{rx.medication}</strong> {rx.dosage}
                 </div>
-                <span className="tm-muted">
-                  {rx.frequency} · {rx.duration}
+                <span className="tm-note">
+                  {rx.frequency} for {rx.duration}. {rx.instructions}
                 </span>
-                <span className="tm-muted">{rx.instructions}</span>
               </li>
             ))}
           </ul>
         )}
-      </div>
+      </section>
     </div>
   );
 }
@@ -225,38 +258,41 @@ function PrescriptionReceivedToast({ ctx }: PluginComponentProps): ReactNode {
     return null;
   }
 
+  const dismiss = (prescriptionId: string) =>
+    setNotices((prev) => prev.filter((n) => n.prescription.prescriptionId !== prescriptionId));
+
   return (
-    <div className="tm-toast-stack" aria-live="polite">
-      {notices.map((item) => (
-        <div key={item.prescription.prescriptionId} className="tm-rx-toast" role="status">
-          <div className="tm-rx-toast__header">
-            <strong>New e-Prescription Issued</strong>
-            {item.encrypted && (
-              <span className="meet-pill meet-pill--success">AES-256-GCM</span>
-            )}
+    <div className="tm-toasts" aria-live="polite">
+      {notices.map(({ prescription, encrypted, senderName }) => (
+        <article key={prescription.prescriptionId} className="tm-toast" data-telemed-toast="rx">
+          <span className="tm-toast__icon">
+            <PillIcon />
+          </span>
+          <div className="tm-toast__body">
+            <h3>{senderName} sent you a prescription</h3>
+            <p className="tm-toast__med">
+              {prescription.medication} {prescription.dosage}
+            </p>
+            <p className="tm-note">
+              {prescription.frequency} for {prescription.duration}. {prescription.instructions}
+            </p>
+            <div className="tm-toast__footer">
+              <button
+                type="button"
+                className="meet-btn meet-btn--subtle meet-btn--sm"
+                onClick={() => dismiss(prescription.prescriptionId)}
+              >
+                Got it
+              </button>
+              {encrypted && (
+                <span className="meet-encryption">
+                  <ShieldLockIcon size={14} />
+                  Sent encrypted
+                </span>
+              )}
+            </div>
           </div>
-          <p className="tm-rx-toast__med">
-            {item.prescription.medication} · {item.prescription.dosage}
-          </p>
-          <p className="tm-rx-toast__meta">
-            {item.prescription.frequency} for {item.prescription.duration} — prescribed by{' '}
-            {item.senderName}
-          </p>
-          <p className="tm-rx-toast__note">{item.prescription.instructions}</p>
-          <button
-            type="button"
-            className="meet-btn meet-btn--subtle meet-btn--xs"
-            onClick={() =>
-              setNotices((prev) =>
-                prev.filter(
-                  (n) => n.prescription.prescriptionId !== item.prescription.prescriptionId,
-                ),
-              )
-            }
-          >
-            Acknowledge
-          </button>
-        </div>
+        </article>
       ))}
     </div>
   );
@@ -271,7 +307,7 @@ export const ePrescriptionPlugin: MeetingPlugin = {
   panels: [
     {
       id: 'e-prescription',
-      title: 'e-Prescription',
+      title: 'Prescribe',
       width: 380,
       keepMounted: true,
       order: 25,
@@ -282,7 +318,8 @@ export const ePrescriptionPlugin: MeetingPlugin = {
   toolbar: [
     {
       id: 'e-prescription',
-      label: 'Rx Pad',
+      label: 'e-Prescription',
+      icon: () => <PillIcon />,
       placement: 'primary',
       order: 40,
       visible: (ctx) => ctx.state.me?.role === 'doctor',

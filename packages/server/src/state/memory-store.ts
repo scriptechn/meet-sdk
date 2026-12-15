@@ -139,7 +139,13 @@ export class MemoryRoomStateStore implements RoomStateStore {
   async setRoom(room: RoomRecord, ttlSeconds = DEFAULT_ROOM_TTL_SECONDS): Promise<void> {
     const existing = this.rooms.get(room.roomId);
     if (existing && existing.value.mediaNodeId !== room.mediaNodeId) {
-      this.nodeRooms.get(existing.value.mediaNodeId)?.delete(room.roomId);
+      const prevSet = this.nodeRooms.get(existing.value.mediaNodeId);
+      if (prevSet) {
+        prevSet.delete(room.roomId);
+        if (prevSet.size === 0) {
+          this.nodeRooms.delete(existing.value.mediaNodeId);
+        }
+      }
     }
     this.rooms.set(room.roomId, {
       value: clone(room),
@@ -156,7 +162,13 @@ export class MemoryRoomStateStore implements RoomStateStore {
   async deleteRoom(roomId: string): Promise<void> {
     const existing = this.rooms.get(roomId);
     if (existing) {
-      this.nodeRooms.get(existing.value.mediaNodeId)?.delete(roomId);
+      const nodeSet = this.nodeRooms.get(existing.value.mediaNodeId);
+      if (nodeSet) {
+        nodeSet.delete(roomId);
+        if (nodeSet.size === 0) {
+          this.nodeRooms.delete(existing.value.mediaNodeId);
+        }
+      }
     }
     this.rooms.delete(roomId);
     this.participants.delete(roomId);
@@ -167,6 +179,7 @@ export class MemoryRoomStateStore implements RoomStateStore {
     this.recordings.delete(roomId);
     this.peerSessions.delete(roomId);
     this.chatMessages.delete(roomId);
+    this.pendingUploads.delete(roomId);
     this.verifiedFiles.delete(roomId);
   }
 
@@ -231,6 +244,9 @@ export class MemoryRoomStateStore implements RoomStateStore {
       const roomPeers = this.peerSessions.get(existing.value.roomId);
       if (roomPeers && roomPeers.get(existing.value.peerId) === sessionId) {
         roomPeers.delete(existing.value.peerId);
+        if (roomPeers.size === 0) {
+          this.peerSessions.delete(existing.value.roomId);
+        }
       }
     }
     this.sessions.delete(sessionId);
@@ -255,7 +271,12 @@ export class MemoryRoomStateStore implements RoomStateStore {
   }
 
   async removeParticipant(roomId: string, peerId: string): Promise<void> {
-    this.participants.get(roomId)?.delete(peerId);
+    const map = this.participants.get(roomId);
+    if (!map) return;
+    map.delete(peerId);
+    if (map.size === 0) {
+      this.participants.delete(roomId);
+    }
   }
 
   async getParticipant(roomId: string, peerId: string): Promise<ParticipantSnapshot | null> {
@@ -296,7 +317,12 @@ export class MemoryRoomStateStore implements RoomStateStore {
   }
 
   async removeLobbyPeer(roomId: string, peerId: string): Promise<void> {
-    this.lobbyPeers.get(roomId)?.delete(peerId);
+    const map = this.lobbyPeers.get(roomId);
+    if (!map) return;
+    map.delete(peerId);
+    if (map.size === 0) {
+      this.lobbyPeers.delete(roomId);
+    }
   }
 
   async getLobbyPeer(roomId: string, peerId: string): Promise<ParticipantSnapshot | null> {
@@ -346,7 +372,12 @@ export class MemoryRoomStateStore implements RoomStateStore {
   }
 
   async deleteTransport(roomId: string, transportId: string): Promise<void> {
-    this.transports.get(roomId)?.delete(transportId);
+    const map = this.transports.get(roomId);
+    if (!map) return;
+    map.delete(transportId);
+    if (map.size === 0) {
+      this.transports.delete(roomId);
+    }
   }
 
   async listTransports(roomId: string, peerId?: string): Promise<TransportRecord[]> {
@@ -383,7 +414,12 @@ export class MemoryRoomStateStore implements RoomStateStore {
   }
 
   async deleteProducer(roomId: string, producerId: string): Promise<void> {
-    this.producers.get(roomId)?.delete(producerId);
+    const map = this.producers.get(roomId);
+    if (!map) return;
+    map.delete(producerId);
+    if (map.size === 0) {
+      this.producers.delete(roomId);
+    }
   }
 
   async listProducers(roomId: string, peerId?: string): Promise<ProducerRecord[]> {
@@ -420,7 +456,12 @@ export class MemoryRoomStateStore implements RoomStateStore {
   }
 
   async deleteConsumer(roomId: string, consumerId: string): Promise<void> {
-    this.consumers.get(roomId)?.delete(consumerId);
+    const map = this.consumers.get(roomId);
+    if (!map) return;
+    map.delete(consumerId);
+    if (map.size === 0) {
+      this.consumers.delete(roomId);
+    }
   }
 
   async listConsumers(roomId: string, peerId?: string): Promise<ConsumerRecord[]> {
@@ -459,7 +500,12 @@ export class MemoryRoomStateStore implements RoomStateStore {
   }
 
   async deletePendingUpload(roomId: string, fileId: string): Promise<void> {
-    this.pendingUploads.get(roomId)?.delete(fileId);
+    const map = this.pendingUploads.get(roomId);
+    if (!map) return;
+    map.delete(fileId);
+    if (map.size === 0) {
+      this.pendingUploads.delete(roomId);
+    }
   }
 
   async setVerifiedFile(
@@ -562,6 +608,57 @@ export class MemoryRoomStateStore implements RoomStateStore {
     return async () => {
       unsub();
     };
+  }
+
+  // --- Batch / Pipeline helpers ---
+
+  async getRoomSnapshotData(
+    roomId: string,
+    includeLobby: boolean,
+  ): Promise<{
+    participants: ParticipantSnapshot[];
+    lobbyPeers: ParticipantSnapshot[];
+    producers: ProducerRecord[];
+    recording: RoomRecordingRecord | null;
+  }> {
+    const [participants, lobbyPeers, producers, recording] = await Promise.all([
+      this.listParticipants(roomId),
+      includeLobby ? this.listLobbyPeers(roomId) : Promise.resolve([]),
+      this.listProducers(roomId),
+      this.getRecording(roomId),
+    ]);
+    return { participants, lobbyPeers, producers, recording };
+  }
+
+  async deleteMediaObjectsBatch(
+    roomId: string,
+    ids: {
+      producerIds?: readonly string[];
+      consumerIds?: readonly string[];
+      transportIds?: readonly string[];
+    },
+  ): Promise<void> {
+    if (ids.producerIds && ids.producerIds.length > 0) {
+      const map = this.producers.get(roomId);
+      if (map) {
+        for (const id of ids.producerIds) map.delete(id);
+        if (map.size === 0) this.producers.delete(roomId);
+      }
+    }
+    if (ids.consumerIds && ids.consumerIds.length > 0) {
+      const map = this.consumers.get(roomId);
+      if (map) {
+        for (const id of ids.consumerIds) map.delete(id);
+        if (map.size === 0) this.consumers.delete(roomId);
+      }
+    }
+    if (ids.transportIds && ids.transportIds.length > 0) {
+      const map = this.transports.get(roomId);
+      if (map) {
+        for (const id of ids.transportIds) map.delete(id);
+        if (map.size === 0) this.transports.delete(roomId);
+      }
+    }
   }
 
   async close(): Promise<void> {

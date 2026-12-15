@@ -1,0 +1,104 @@
+# ==============================================================================
+# PulseCare Telemedicine API + Built Web UI (Single-Container Stateless Pod)
+#
+# Multi-stage production build:
+#   1. Installs workspace dependencies via Bun (`--frozen-lockfile`)
+#   2. Builds the React/Vite Telemedicine Web UI (`apps/example-web/dist`)
+#   3. Runs stateless `@scriptechn/example-nestjs-api` (`MEDIA_MODE=remote`)
+#      serving `/` (Web UI), `/api/*` (REST API), and `/meet-ws` (WebSocket)
+#
+# Build from repository root:
+#   docker build -f deploy/Dockerfile.api -t meet-sdk-api:latest .
+# ==============================================================================
+
+FROM oven/bun:1-debian AS builder
+
+WORKDIR /app
+
+# Copy workspace manifests first for optimal Docker dependency layer caching
+COPY package.json bun.lock tsconfig.base.json ./
+COPY packages/protocol/package.json ./packages/protocol/package.json
+COPY packages/storage-s3/package.json ./packages/storage-s3/package.json
+COPY packages/media-worker/package.json ./packages/media-worker/package.json
+COPY packages/egress-recorder/package.json ./packages/egress-recorder/package.json
+COPY packages/egress-transcription/package.json ./packages/egress-transcription/package.json
+COPY packages/server/package.json ./packages/server/package.json
+COPY packages/nestjs/package.json ./packages/nestjs/package.json
+COPY packages/client-core/package.json ./packages/client-core/package.json
+COPY packages/react-core/package.json ./packages/react-core/package.json
+COPY packages/web/package.json ./packages/web/package.json
+COPY packages/react-native/package.json ./packages/react-native/package.json
+COPY packages/react-native-callkit/package.json ./packages/react-native-callkit/package.json
+COPY apps/example-nestjs-api/package.json ./apps/example-nestjs-api/package.json
+COPY apps/example-web/package.json ./apps/example-web/package.json
+COPY apps/example-mobile/package.json ./apps/example-mobile/package.json
+
+RUN bun install --frozen-lockfile --ignore-scripts
+
+# Copy source trees ONLY (never host node_modules)
+COPY packages/protocol/src ./packages/protocol/src
+COPY packages/protocol/tsconfig.json ./packages/protocol/tsconfig.json
+COPY packages/storage-s3/src ./packages/storage-s3/src
+COPY packages/storage-s3/tsconfig.json ./packages/storage-s3/tsconfig.json
+COPY packages/media-worker/src ./packages/media-worker/src
+COPY packages/media-worker/tsconfig.json ./packages/media-worker/tsconfig.json
+COPY packages/egress-recorder/src ./packages/egress-recorder/src
+COPY packages/egress-recorder/tsconfig.json ./packages/egress-recorder/tsconfig.json
+COPY packages/egress-transcription/src ./packages/egress-transcription/src
+COPY packages/egress-transcription/tsconfig.json ./packages/egress-transcription/tsconfig.json
+COPY packages/server/src ./packages/server/src
+COPY packages/server/tsconfig.json ./packages/server/tsconfig.json
+COPY packages/nestjs/src ./packages/nestjs/src
+COPY packages/nestjs/tsconfig.json ./packages/nestjs/tsconfig.json
+COPY packages/client-core/src ./packages/client-core/src
+COPY packages/client-core/tsconfig.json ./packages/client-core/tsconfig.json
+COPY packages/react-core/src ./packages/react-core/src
+COPY packages/react-core/tsconfig.json ./packages/react-core/tsconfig.json
+COPY packages/web/src ./packages/web/src
+COPY packages/web/tsconfig.json ./packages/web/tsconfig.json
+
+COPY apps/example-web/index.html ./apps/example-web/index.html
+COPY apps/example-web/vite.config.ts ./apps/example-web/vite.config.ts
+COPY apps/example-web/tsconfig.json ./apps/example-web/tsconfig.json
+COPY apps/example-web/src ./apps/example-web/src
+
+COPY apps/example-nestjs-api/tsconfig.json ./apps/example-nestjs-api/tsconfig.json
+COPY apps/example-nestjs-api/src ./apps/example-nestjs-api/src
+
+# Build static production Web UI bundle
+RUN bun run --cwd apps/example-web build
+
+# ------------------------------------------------------------------------------
+# Lean Production Runtime Stage
+# ------------------------------------------------------------------------------
+FROM oven/bun:1-debian AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=3001 \
+    MEDIA_MODE=remote \
+    SERVE_WEB_DIST_DIR=/app/apps/example-web/dist
+
+COPY --from=builder --chown=bun:bun /app/package.json ./package.json
+COPY --from=builder --chown=bun:bun /app/tsconfig.base.json ./tsconfig.base.json
+COPY --from=builder --chown=bun:bun /app/node_modules ./node_modules
+COPY --from=builder --chown=bun:bun /app/packages ./packages
+COPY --from=builder --chown=bun:bun /app/apps/example-nestjs-api ./apps/example-nestjs-api
+COPY --from=builder --chown=bun:bun /app/apps/example-web/dist ./apps/example-web/dist
+
+EXPOSE 3001
+
+USER bun
+
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD bun -e "fetch('http://127.0.0.1:' + (process.env.PORT || '3001') + '/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["bun", "run", "apps/example-nestjs-api/src/main.ts"]

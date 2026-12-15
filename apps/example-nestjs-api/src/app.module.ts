@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Inject, Module, type OnModuleDestroy } from '@nestjs/common';
 import type { IceServer } from '@scriptechn/meet-protocol';
 import { MeetingModule, type MeetingModuleOptions } from '@scriptechn/meet-nestjs';
@@ -31,6 +32,52 @@ function parseIceServersFromEnv(): IceServer[] {
     }
   }
   return [{ urls: 'stun:stun.l.google.com:19302' }];
+}
+
+/**
+ * Mints ephemeral HMAC-SHA1 TURN credentials compatible with coturn `use-auth-secret`
+ * (draft-uberti-behave-turn-rest-00). Never uses static TURN passwords.
+ */
+function mintEphemeralTurnIceServer(participantId: string): IceServer | null {
+  const turnSecret = process.env.TURN_SECRET?.trim();
+  if (!turnSecret) {
+    return null;
+  }
+
+  const configuredUrls = process.env.TURN_URLS?.split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+  const turnHost = process.env.TURN_HOST?.trim() || process.env.MEET_DOMAIN?.trim();
+
+  const urls =
+    configuredUrls && configuredUrls.length > 0
+      ? configuredUrls
+      : turnHost
+        ? [
+            `turn:${turnHost}:3478?transport=udp`,
+            `turn:${turnHost}:3478?transport=tcp`,
+            `turns:${turnHost}:5349?transport=tcp`,
+          ]
+        : [];
+
+  if (urls.length === 0) {
+    return null;
+  }
+
+  const ttlSeconds = Math.max(
+    60,
+    Number.parseInt(process.env.TURN_CREDENTIAL_TTL_SECONDS ?? '3600', 10) || 3600,
+  );
+  const expiry = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const safeParticipant = participantId.replace(/[^a-zA-Z0-9._-]/g, '_') || 'peer';
+  const username = `${expiry}:${safeParticipant}`;
+  const credential = crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
+
+  return {
+    urls,
+    username,
+    credential,
+  };
 }
 
 @Module({
@@ -119,8 +166,9 @@ class MediaPlaneModule implements OnModuleDestroy {
             authorizeJoin: (ctx) => visitsService.authorizeJoin(ctx),
           },
           ice: {
-            async getIceServers() {
-              return iceServers;
+            async getIceServers(participant) {
+              const turnServer = mintEphemeralTurnIceServer(participant.participantId);
+              return turnServer ? [...iceServers, turnServer] : iceServers;
             },
           },
           chat: {

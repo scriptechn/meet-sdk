@@ -1,0 +1,251 @@
+# ==============================================================================
+# @scriptechn/meet-sdk — 1-Command Production Deployment Stack
+#
+# Core services (always started):
+#   - caddy        : Automatic Let's Encrypt HTTPS + /meet-ws + MinIO S3 proxy
+#   - redis        : Ephemeral password-protected room state & RPC bus (AOF off)
+#   - minio        : S3-compatible object storage for attachments & recordings
+#   - minio-init   : One-shot bucket & CORS initializer (`telemed-meet`)
+#   - api          : Stateless Telemedicine NestJS API + built Web UI (`--scale api=N`)
+#   - media-worker : Real C++ mediasoup SFU (`network_mode: host`, graceful drain)
+#
+# Optional profiles:
+#   - turn         : coturn HMAC-authenticated STUN/TURN/TURNS relay (`--profile turn`)
+#   - recording    : scriptechn/mediasoup-recorder egress (`--profile recording`)
+#
+# Usage:
+#   cp deploy/.env.example deploy/.env
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#   docker compose -f deploy/docker-compose.yml --profile turn --profile recording up -d --build
+# ==============================================================================
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      MEET_DOMAIN: ${MEET_DOMAIN:-localhost}
+      S3_PUBLIC_DOMAIN: ${S3_PUBLIC_DOMAIN:-http://:9080}
+      ACME_EMAIL: ${ACME_EMAIL:-ops@example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - meet_net
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Pure ephemeral room state & RPC bus: persistence (AOF/RDB) intentionally disabled
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:-change-me-redis-password}
+      - --appendonly
+      - "no"
+      - --save
+      - ""
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - volatile-lru
+    # Bind strictly to localhost so host-networked media-worker & recorder connect
+    # via 127.0.0.1:6379 without ever exposing Redis to the public internet
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"${REDIS_PASSWORD:-change-me-redis-password}\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - meet_net
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-meetadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-minio-password}
+      MINIO_API_CORS_ALLOW_ORIGIN: ${S3_CORS_ALLOWED_ORIGINS:-https://meet.example.com}
+    # Bind strictly to localhost so host-networked recorder can stream directly to MinIO
+    # while browsers & mobile clients upload via Caddy HTTPS (`S3_PUBLIC_DOMAIN`)
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - meet_net
+
+  minio-init:
+    image: minio/mc:latest
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-meetadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-minio-password}
+      S3_BUCKET: ${S3_BUCKET:-telemed-meet}
+      S3_CORS_ALLOWED_ORIGINS: ${S3_CORS_ALLOWED_ORIGINS:-https://meet.example.com}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "local/$$S3_BUCKET"
+        # Keep clinical attachments & recordings strictly private (presigned URLs only)
+        mc anonymous set none "local/$$S3_BUCKET"
+        # Ensure browser/mobile direct presigned PUT & GET CORS origin is configured
+        mc admin config set local api cors_allow_origin="$$S3_CORS_ALLOWED_ORIGINS" || true
+        echo "MinIO bucket '$$S3_BUCKET' ready with CORS origin '$$S3_CORS_ALLOWED_ORIGINS'."
+    networks:
+      - meet_net
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    restart: unless-stopped
+    # Note: Do NOT bind a fixed host port on `api` so `docker compose up -d --scale api=3`
+    # scales horizontally behind Caddy with zero port conflicts!
+    expose:
+      - "3001"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3001
+      MEDIA_MODE: remote
+      SERVE_WEB_DIST_DIR: /app/apps/example-web/dist
+      MEET_DOMAIN: ${MEET_DOMAIN:-localhost}
+      PUBLIC_API_URL: https://${MEET_DOMAIN:-localhost}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-https://meet.example.com}
+      VISIT_TOKEN_SECRET: ${VISIT_TOKEN_SECRET:-}
+      STORAGE_SIGNING_SECRET: ${STORAGE_SIGNING_SECRET:-}
+      ALLOW_DEMO_TOKEN_ENDPOINT: ${ALLOW_DEMO_TOKEN_ENDPOINT:-false}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-change-me-redis-password}@redis:6379
+      S3_BUCKET: ${S3_BUCKET:-telemed-meet}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ENDPOINT: ${S3_ENDPOINT:-https://s3.example.com}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-meetadmin}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-change-me-minio-password}
+      S3_KEY_PREFIX: ${S3_KEY_PREFIX:-}
+      S3_KMS_KEY_ID: ${S3_KMS_KEY_ID:-}
+      TURN_SECRET: ${TURN_SECRET:-}
+      TURN_HOST: ${TURN_HOST:-}
+      TURN_URLS: ${TURN_URLS:-}
+      TURN_CREDENTIAL_TTL_SECONDS: ${TURN_CREDENTIAL_TTL_SECONDS:-3600}
+      RECORDER_CLIENT_ID: ${RECORDER_CLIENT_ID:-}
+      RECORDER_SECRET: ${RECORDER_SECRET:-}
+      RECORDER_URL: ${RECORDER_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bun",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      - meet_net
+
+  media-worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.media-worker
+    restart: unless-stopped
+    # Host networking avoids Docker userland proxy overhead across UDP 40000-40500
+    network_mode: host
+    stop_grace_period: 60s
+    environment:
+      NODE_ENV: production
+      REDIS_URL: redis://:${REDIS_PASSWORD:-change-me-redis-password}@127.0.0.1:${REDIS_HOST_PORT:-6379}
+      ANNOUNCED_IP: ${PUBLIC_IP:-127.0.0.1}
+      LISTEN_IP: 0.0.0.0
+      RTC_MIN_PORT: ${RTC_MIN_PORT:-40000}
+      RTC_MAX_PORT: ${RTC_MAX_PORT:-40500}
+      REGION: ${MEDIA_REGION:-default}
+      NUM_WORKERS: ${MEDIASOUP_WORKERS:-2}
+      DRAIN_TIMEOUT_MS: 55000
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  coturn:
+    image: coturn/coturn:4.6
+    profiles: ["turn"]
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./coturn.conf:/etc/coturn/turnserver.conf:ro
+      - caddy_data:/certs:ro
+    command:
+      - -c
+      - /etc/coturn/turnserver.conf
+      - --realm=${TURN_REALM:-meet.example.com}
+      - --static-auth-secret=${TURN_SECRET:-change-me-turn-secret}
+      - --external-ip=${PUBLIC_IP:-127.0.0.1}
+      - --allowed-peer-ip=${PUBLIC_IP:-127.0.0.1}
+
+  recorder:
+    image: ghcr.io/scriptechn/mediasoup-recorder:1
+    profiles: ["recording"]
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 45s
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD:-change-me-redis-password}@127.0.0.1:${REDIS_HOST_PORT:-6379}
+      RECORDER_HOST: 127.0.0.1
+      RECORDER_PORT: ${RECORDER_PORT:-4000}
+      RECORDER_SECRET: ${RECORDER_SECRET:-}
+      S3_BUCKET: ${S3_BUCKET:-telemed-meet}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ENDPOINT: http://127.0.0.1:9000
+      S3_FORCE_PATH_STYLE: "true"
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-meetadmin}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-change-me-minio-password}
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-meetadmin}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-change-me-minio-password}
+      AWS_REGION: ${S3_REGION:-us-east-1}
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+volumes:
+  caddy_data:
+  caddy_config:
+  minio_data:
+
+networks:
+  meet_net:
+    driver: bridge

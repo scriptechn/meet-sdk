@@ -5,6 +5,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Headers,
   Inject,
   NotFoundException,
   Param,
@@ -13,13 +14,14 @@ import {
   Query,
   Req,
   Res,
+  UnauthorizedException,
 } from '@nestjs/common';
 import {
   MeetProtocolError,
   type TranscriptDocument,
 } from '@scriptechn/meet-protocol';
 import { LocalStorageService } from './storage.service.js';
-import type { CreatePrescriptionInput, TelemedRole } from './types.js';
+import type { CreatePrescriptionInput, TelemedRole, VisitTokenPayload } from './types.js';
 import { VisitsService } from './visits.service.js';
 
 async function readRequestBodyBytes(
@@ -115,12 +117,65 @@ export class VisitsController {
     };
   }
 
+  /**
+   * Verifies `Authorization: Bearer <visit-token>` on clinical visit endpoints:
+   * - In production (`NODE_ENV === 'production'`), a valid Bearer token scoped to `visitId`
+   *   (and matching `requiredRole` when specified) is strictly REQUIRED.
+   * - In non-production (`NODE_ENV !== 'production'`), unauthenticated calls without an
+   *   `Authorization` header are allowed for local dev convenience, while ANY provided
+   *   `Authorization` header is still strictly validated and rejected if invalid/mismatched.
+   */
+  private verifyClinicalBearerAuth(
+    visitId: string,
+    authHeader: string | undefined,
+    opts?: { requiredRole?: TelemedRole },
+  ): VisitTokenPayload | null {
+    const trimmedHeader = authHeader?.trim();
+    if (!trimmedHeader) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new UnauthorizedException(
+          'Missing Authorization: Bearer <visit-token> header',
+        );
+      }
+      return null;
+    }
+
+    const match = /^Bearer\s+(\S+)$/i.exec(trimmedHeader);
+    if (!match?.[1]) {
+      throw new UnauthorizedException(
+        'Invalid Authorization header format; expected "Bearer <token>"',
+      );
+    }
+
+    const payload = this.visitsService.verifyVisitToken(match[1]);
+    if (!payload) {
+      throw new UnauthorizedException('Invalid or expired visit token');
+    }
+
+    const targetVisitId = visitId.trim() || 'visit-101';
+    if (payload.visitId !== targetVisitId) {
+      throw new ForbiddenException(
+        `Visit token is scoped to "${payload.visitId}", not "${targetVisitId}"`,
+      );
+    }
+
+    if (opts?.requiredRole && payload.role !== opts.requiredRole) {
+      throw new ForbiddenException(
+        `Role "${payload.role}" is not permitted to perform this action (requires "${opts.requiredRole}")`,
+      );
+    }
+
+    return payload;
+  }
+
   @Get('visits/:visitId/messages')
   getVisitMessages(
     @Param('visitId') visitId: string,
+    @Headers('authorization') authorization?: string,
     @Query('limit') limitRaw?: string,
     @Query('before') beforeRaw?: string,
   ) {
+    this.verifyClinicalBearerAuth(visitId, authorization);
     const limit = limitRaw ? Math.max(1, Math.min(200, Number(limitRaw) || 100)) : 100;
     const before = beforeRaw ? Number(beforeRaw) : undefined;
     return {
@@ -136,7 +191,12 @@ export class VisitsController {
   createPrescription(
     @Param('visitId') visitId: string,
     @Body() body: Partial<CreatePrescriptionInput>,
+    @Headers('authorization') authorization?: string,
   ) {
+    const caller = this.verifyClinicalBearerAuth(visitId, authorization, {
+      requiredRole: 'doctor',
+    });
+
     if (!body?.medication?.trim() || !body?.dosage?.trim() || !body?.frequency?.trim()) {
       throw new BadRequestException('medication, dosage, and frequency are required');
     }
@@ -147,14 +207,18 @@ export class VisitsController {
       frequency: body.frequency,
       duration: body.duration,
       instructions: body.instructions,
-      prescribedBy: body.prescribedBy,
+      prescribedBy: body.prescribedBy || caller?.displayName,
     });
 
     return { prescription };
   }
 
   @Get('visits/:visitId/prescriptions')
-  listPrescriptions(@Param('visitId') visitId: string) {
+  listPrescriptions(
+    @Param('visitId') visitId: string,
+    @Headers('authorization') authorization?: string,
+  ) {
+    this.verifyClinicalBearerAuth(visitId, authorization);
     return {
       visitId,
       prescriptions: this.visitsService.listPrescriptions(visitId),
@@ -162,7 +226,11 @@ export class VisitsController {
   }
 
   @Get('visits/:visitId/summary')
-  getVisitSummary(@Param('visitId') visitId: string) {
+  getVisitSummary(
+    @Param('visitId') visitId: string,
+    @Headers('authorization') authorization?: string,
+  ) {
+    this.verifyClinicalBearerAuth(visitId, authorization);
     const summary = this.visitsService.getVisitSummary(visitId);
     if (!summary) {
       throw new NotFoundException(
@@ -177,7 +245,11 @@ export class VisitsController {
    * so developers can preview the Clinical SOAP Note Summary without a live STT key.
    */
   @Post('visits/:visitId/simulate-transcript')
-  simulateTranscript(@Param('visitId') visitId: string) {
+  simulateTranscript(
+    @Param('visitId') visitId: string,
+    @Headers('authorization') authorization?: string,
+  ) {
+    this.verifyClinicalBearerAuth(visitId, authorization);
     const visit = this.visitsService.getOrCreateVisit(visitId);
     const sampleDoc: TranscriptDocument = {
       recordingId: `rec-demo-${Date.now()}`,

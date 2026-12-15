@@ -1,15 +1,134 @@
-import { useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import type {
   FileUploadEntry,
   MeetClient,
+  MeetClientState,
   MeetingConnectionState,
   MeetingErrorState,
   MeetingRecordingState,
+  PeerRemoteStreams,
   TileViewport,
 } from '@scriptechn/meet-client-core';
 import type { ChatMessage, ParticipantSnapshot } from '@scriptechn/meet-protocol';
-import { useMeetingInternalContext } from './context.js';
-import type { MeetingPluginContext, PluginRegistryValue } from './plugins.js';
+import {
+  shallowEqual,
+  useMeetSelector,
+  useMeetingInternalContext,
+} from './context.js';
+import {
+  resolvePanels,
+  resolveSlotEntries,
+  resolveToolbarItems,
+  type MeetingPluginContext,
+  type PluginRegistryValue,
+  type ResolvedPanel,
+  type ResolvedToolbarItem,
+  type SlotId,
+} from './plugins.js';
+
+// --- Stable Module-Level Slice Selectors (Zero Closure Allocations) ---
+
+const selectMeetingSlice = (state: MeetClientState) => ({
+  roomId: state.roomId,
+  sessionId: state.sessionId,
+  connectionState: state.connectionState,
+  locked: state.locked,
+  encryptionActive: state.encryptionActive,
+  error: state.error,
+  endedReason: state.endedReason,
+});
+
+const selectParticipantsSlice = (state: MeetClientState) => ({
+  me: state.me,
+  participants: state.participants,
+  lobbyPeers: state.lobbyPeers,
+  activeSpeakerPeerId: state.activeSpeakerPeerId,
+  remoteStreams: state.remoteStreams,
+  remoteStreamsByPeer: state.remoteStreamsByPeer,
+});
+
+const selectLocalMediaSlice = (state: MeetClientState) => ({
+  localTracks: state.localTracks,
+  localStreams: state.localStreams,
+  micMuted: state.micMuted,
+  camOff: state.camOff,
+  screenSharing: state.screenSharing,
+  noiseSuppressionEnabled: state.noiseSuppressionEnabled,
+});
+
+const selectChatSlice = (state: MeetClientState) => ({
+  messages: state.messages,
+  uploads: state.uploads,
+  encryptionActive: state.encryptionActive,
+});
+
+const selectRecording = (state: MeetClientState): MeetingRecordingState => state.recording;
+
+const selectActiveSpeaker = (state: MeetClientState): string | null => state.activeSpeakerPeerId;
+
+function areResolvedPanelsEqual(
+  a: readonly ResolvedPanel[],
+  b: readonly ResolvedPanel[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const pa = a[i]!;
+    const pb = b[i]!;
+    if (
+      pa.id !== pb.id ||
+      pa.pluginId !== pb.pluginId ||
+      pa.isActive !== pb.isActive ||
+      pa.isMounted !== pb.isMounted ||
+      !Object.is(pa.badgeValue, pb.badgeValue) ||
+      pa.component !== pb.component
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areResolvedToolbarEqual(
+  a: readonly ResolvedToolbarItem[],
+  b: readonly ResolvedToolbarItem[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ia = a[i]!;
+    const ib = b[i]!;
+    if (
+      ia.id !== ib.id ||
+      ia.pluginId !== ib.pluginId ||
+      ia.isActive !== ib.isActive ||
+      ia.isDisabled !== ib.isDisabled ||
+      !Object.is(ia.badgeValue, ib.badgeValue) ||
+      ia.placement !== ib.placement ||
+      ia.component !== ib.component
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const EMPTY_RESOLVED_PANELS: readonly ResolvedPanel[] = Object.freeze([]);
+const EMPTY_RESOLVED_TOOLBAR: {
+  readonly all: readonly ResolvedToolbarItem[];
+  readonly primary: readonly ResolvedToolbarItem[];
+  readonly overflow: readonly ResolvedToolbarItem[];
+} = Object.freeze({
+  all: Object.freeze([]),
+  primary: Object.freeze([]),
+  overflow: Object.freeze([]),
+});
+const EMPTY_PLUGIN_RESOLUTION = Object.freeze({
+  panels: EMPTY_RESOLVED_PANELS,
+  toolbar: EMPTY_RESOLVED_TOOLBAR,
+});
+
+// --- Domain Hooks (Selector-Isolated) ---
 
 export interface UseMeetingResult {
   readonly connectionState: MeetingConnectionState;
@@ -29,35 +148,27 @@ export interface UseMeetingResult {
 }
 
 export function useMeeting(): UseMeetingResult {
-  const { client, state, pluginContext } = useMeetingInternalContext();
+  const { client, commands } = useMeetingInternalContext();
+  const slice = useMeetSelector(selectMeetingSlice, shallowEqual);
+
   return useMemo(
     () => ({
-      connectionState: state.connectionState,
-      roomId: state.roomId,
-      sessionId: state.sessionId,
-      locked: state.locked,
-      error: state.error,
-      endedReason: state.endedReason,
-      encryptionActive: state.encryptionActive,
+      connectionState: slice.connectionState,
+      roomId: slice.roomId,
+      sessionId: slice.sessionId,
+      locked: slice.locked,
+      error: slice.error,
+      endedReason: slice.endedReason,
+      encryptionActive: slice.encryptionActive,
       client,
-      join: pluginContext.commands.join,
-      leave: pluginContext.commands.leave,
-      setHeld: pluginContext.commands.setHeld,
-      lock: pluginContext.commands.lockRoom,
-      unlock: pluginContext.commands.unlockRoom,
-      closeRoom: pluginContext.commands.closeRoom,
+      join: commands.join,
+      leave: commands.leave,
+      setHeld: commands.setHeld,
+      lock: commands.lockRoom,
+      unlock: commands.unlockRoom,
+      closeRoom: commands.closeRoom,
     }),
-    [
-      client,
-      state.connectionState,
-      state.roomId,
-      state.sessionId,
-      state.locked,
-      state.error,
-      state.endedReason,
-      state.encryptionActive,
-      pluginContext.commands,
-    ],
+    [client, slice, commands],
   );
 }
 
@@ -81,84 +192,71 @@ export interface UseParticipantsResult {
 }
 
 export function useParticipants(): UseParticipantsResult {
-  const { state, pluginContext } = useMeetingInternalContext();
+  const { client, commands } = useMeetingInternalContext();
+  const slice = useMeetSelector(selectParticipantsSlice, shallowEqual);
 
   const participants = useMemo(
-    () => Object.values(state.participants).sort((a, b) => a.joinedAt - b.joinedAt),
-    [state.participants],
+    () => Object.values(slice.participants).sort((a, b) => a.joinedAt - b.joinedAt),
+    [slice.participants],
   );
 
   const lobbyPeers = useMemo(
-    () => Object.values(state.lobbyPeers).sort((a, b) => a.joinedAt - b.joinedAt),
-    [state.lobbyPeers],
+    () => Object.values(slice.lobbyPeers).sort((a, b) => a.joinedAt - b.joinedAt),
+    [slice.lobbyPeers],
   );
 
   return useMemo(
     () => ({
-      me: state.me,
+      me: slice.me,
       participants,
-      participantsMap: state.participants,
+      participantsMap: slice.participants,
       lobbyPeers,
-      lobbyPeersMap: state.lobbyPeers,
-      activeSpeakerPeerId: state.activeSpeakerPeerId,
-      remoteStreams: state.remoteStreams,
-      remoteStreamsByPeer: state.remoteStreamsByPeer,
-      consumerScores: state.consumerScores,
-      admitLobbyPeer: pluginContext.commands.admitLobbyPeer,
-      rejectLobbyPeer: pluginContext.commands.rejectLobbyPeer,
-      mutePeer: pluginContext.commands.mutePeer,
-      stopPeerVideo: pluginContext.commands.stopPeerVideo,
-      kickPeer: pluginContext.commands.kickPeer,
+      lobbyPeersMap: slice.lobbyPeers,
+      activeSpeakerPeerId: slice.activeSpeakerPeerId,
+      remoteStreams: slice.remoteStreams,
+      remoteStreamsByPeer: slice.remoteStreamsByPeer,
+      // Read live scores without subscribing `useParticipants` to high-frequency consumerScore ticks.
+      // Components needing reactive quality meters should use `useConsumerScore(consumerId)`.
+      get consumerScores() {
+        return client.getSnapshot().consumerScores;
+      },
+      admitLobbyPeer: commands.admitLobbyPeer,
+      rejectLobbyPeer: commands.rejectLobbyPeer,
+      mutePeer: commands.mutePeer,
+      stopPeerVideo: commands.stopPeerVideo,
+      kickPeer: commands.kickPeer,
     }),
-    [
-      state.me,
-      participants,
-      state.participants,
-      lobbyPeers,
-      state.lobbyPeers,
-      state.activeSpeakerPeerId,
-      state.remoteStreams,
-      state.remoteStreamsByPeer,
-      state.consumerScores,
-      pluginContext.commands,
-    ],
+    [client, slice, participants, lobbyPeers, commands],
   );
 }
 
 export function useLocalMedia() {
-  const { state, pluginContext } = useMeetingInternalContext();
+  const { commands } = useMeetingInternalContext();
+  const slice = useMeetSelector(selectLocalMediaSlice, shallowEqual);
 
   return useMemo(
     () => ({
-      localTracks: state.localTracks,
-      localStreams: state.localStreams,
-      micMuted: state.micMuted,
-      camOff: state.camOff,
-      screenSharing: state.screenSharing,
-      noiseSuppressionEnabled: state.noiseSuppressionEnabled,
-      toggleMic: pluginContext.commands.toggleMic,
-      toggleCam: pluginContext.commands.toggleCam,
-      toggleScreenShare: pluginContext.commands.toggleScreenShare,
-      toggleNoiseSuppression: pluginContext.commands.toggleNoiseSuppression,
-      enableMic: pluginContext.commands.enableMic,
-      disableMic: pluginContext.commands.disableMic,
-      muteMic: pluginContext.commands.muteMic,
-      unmuteMic: pluginContext.commands.unmuteMic,
-      enableCam: pluginContext.commands.enableCam,
-      disableCam: pluginContext.commands.disableCam,
-      startScreenShare: pluginContext.commands.startScreenShare,
-      stopScreenShare: pluginContext.commands.stopScreenShare,
-      setNoiseSuppression: pluginContext.commands.setNoiseSuppression,
+      localTracks: slice.localTracks,
+      localStreams: slice.localStreams,
+      micMuted: slice.micMuted,
+      camOff: slice.camOff,
+      screenSharing: slice.screenSharing,
+      noiseSuppressionEnabled: slice.noiseSuppressionEnabled,
+      toggleMic: commands.toggleMic,
+      toggleCam: commands.toggleCam,
+      toggleScreenShare: commands.toggleScreenShare,
+      toggleNoiseSuppression: commands.toggleNoiseSuppression,
+      enableMic: commands.enableMic,
+      disableMic: commands.disableMic,
+      muteMic: commands.muteMic,
+      unmuteMic: commands.unmuteMic,
+      enableCam: commands.enableCam,
+      disableCam: commands.disableCam,
+      startScreenShare: commands.startScreenShare,
+      stopScreenShare: commands.stopScreenShare,
+      setNoiseSuppression: commands.setNoiseSuppression,
     }),
-    [
-      state.localTracks,
-      state.localStreams,
-      state.micMuted,
-      state.camOff,
-      state.screenSharing,
-      state.noiseSuppressionEnabled,
-      pluginContext.commands,
-    ],
+    [slice, commands],
   );
 }
 
@@ -174,22 +272,23 @@ export interface UseChatResult {
 }
 
 export function useChat(): UseChatResult {
-  const { state, pluginContext } = useMeetingInternalContext();
+  const { commands } = useMeetingInternalContext();
+  const slice = useMeetSelector(selectChatSlice, shallowEqual);
 
-  const uploads = useMemo(() => Object.values(state.uploads), [state.uploads]);
+  const uploads = useMemo(() => Object.values(slice.uploads), [slice.uploads]);
 
   return useMemo(
     () => ({
-      messages: state.messages,
+      messages: slice.messages,
       uploads,
-      uploadsMap: state.uploads,
-      encryptionActive: state.encryptionActive,
-      sendMessage: pluginContext.commands.sendChatMessage,
-      uploadFile: pluginContext.commands.uploadFile,
-      getDownloadUrl: pluginContext.commands.getAttachmentDownloadUrl,
-      loadHistory: pluginContext.commands.getChatHistory,
+      uploadsMap: slice.uploads,
+      encryptionActive: slice.encryptionActive,
+      sendMessage: commands.sendChatMessage,
+      uploadFile: commands.uploadFile,
+      getDownloadUrl: commands.getAttachmentDownloadUrl,
+      loadHistory: commands.getChatHistory,
     }),
-    [state.messages, uploads, state.uploads, state.encryptionActive, pluginContext.commands],
+    [slice.messages, uploads, slice.uploads, slice.encryptionActive, commands],
   );
 }
 
@@ -201,25 +300,157 @@ export interface UseRecordingResult {
 }
 
 export function useRecording(): UseRecordingResult {
-  const { state, pluginContext } = useMeetingInternalContext();
+  const { commands } = useMeetingInternalContext();
+  const recording = useMeetSelector(selectRecording);
 
   return useMemo(
     () => ({
-      recording: state.recording,
-      start: pluginContext.commands.startRecording,
-      stop: pluginContext.commands.stopRecording,
-      respondConsent: pluginContext.commands.respondRecordingConsent,
+      recording,
+      start: commands.startRecording,
+      stop: commands.stopRecording,
+      respondConsent: commands.respondRecordingConsent,
     }),
-    [state.recording, pluginContext.commands],
+    [recording, commands],
   );
 }
+
+// --- Fine-Grained High-Performance Tile & Badge Hooks ---
+
+/** Subscribes ONLY to `state.activeSpeakerPeerId`. */
+export function useActiveSpeaker(): string | null {
+  return useMeetSelector(selectActiveSpeaker);
+}
+
+/** Subscribes ONLY to a single consumer's numeric quality score (`0..10`). */
+export function useConsumerScore(consumerId: string | undefined): number | undefined {
+  const selector = useCallback(
+    (state: MeetClientState): number | undefined =>
+      consumerId ? state.consumerScores[consumerId]?.score : undefined,
+    [consumerId],
+  );
+  return useMeetSelector(selector);
+}
+
+/** Subscribes ONLY to a single participant snapshot by `peerId`. */
+export function useParticipant(peerId: string | undefined): ParticipantSnapshot | undefined {
+  const selector = useCallback(
+    (state: MeetClientState): ParticipantSnapshot | undefined =>
+      peerId ? state.participants[peerId] : undefined,
+    [peerId],
+  );
+  return useMeetSelector(selector);
+}
+
+/** Subscribes ONLY to a single peer's grouped remote streams (`audio`, `video`, `screen`, `screenAudio`). */
+export function usePeerRemoteStreams(peerId: string | undefined): PeerRemoteStreams | undefined {
+  const selector = useCallback(
+    (state: MeetClientState): PeerRemoteStreams | undefined =>
+      peerId ? state.remoteStreamsByPeer[peerId] : undefined,
+    [peerId],
+  );
+  return useMeetSelector(selector);
+}
+
+// --- Plugin & Viewport Hooks ---
 
 export function usePluginContext(): MeetingPluginContext {
   return useMeetingInternalContext().pluginContext;
 }
 
 export function usePluginRegistry(): PluginRegistryValue {
-  return useMeetingInternalContext().registry;
+  const {
+    plugins,
+    panelState,
+    pluginContext,
+    openPanel,
+    closePanel,
+    togglePanel,
+    unmountPanel,
+    evaluateBeforeJoin,
+    evaluateBeforeRecordingStart,
+  } = useMeetingInternalContext();
+
+  const selectPluginResolution = useCallback(
+    (state: MeetClientState) => {
+      if (plugins.length === 0) {
+        return EMPTY_PLUGIN_RESOLUTION;
+      }
+      const snapshotCtx: MeetingPluginContext = {
+        state,
+        metadata: pluginContext.metadata,
+        commands: pluginContext.commands,
+        events: pluginContext.events,
+        messages: pluginContext.messages,
+      };
+      return {
+        panels: resolvePanels(plugins, snapshotCtx, panelState),
+        toolbar: resolveToolbarItems(plugins, snapshotCtx),
+      };
+    },
+    [plugins, pluginContext, panelState],
+  );
+
+  const isEqualResolution = useCallback(
+    (
+      prev: typeof EMPTY_PLUGIN_RESOLUTION,
+      next: typeof EMPTY_PLUGIN_RESOLUTION,
+    ): boolean =>
+      areResolvedPanelsEqual(prev.panels, next.panels) &&
+      areResolvedToolbarEqual(prev.toolbar.all, next.toolbar.all),
+    [],
+  );
+
+  const resolved = useMeetSelector(selectPluginResolution, isEqualResolution);
+
+  const mountedPanels = useMemo(
+    () => resolved.panels.filter((p) => p.isMounted),
+    [resolved.panels],
+  );
+
+  const activePanel = useMemo(
+    () => resolved.panels.find((p) => p.isActive) ?? null,
+    [resolved.panels],
+  );
+
+  const getSlot = useCallback(
+    (slotId: SlotId) => resolveSlotEntries(plugins, slotId, pluginContext),
+    [plugins, pluginContext],
+  );
+
+  return useMemo(
+    () => ({
+      plugins,
+      panels: resolved.panels,
+      mountedPanels,
+      activePanel,
+      toolbar: resolved.toolbar,
+      activePanelId: panelState.activePanelId,
+      openedPanels: panelState.openedPanels,
+      getSlot,
+      openPanel,
+      closePanel,
+      togglePanel,
+      unmountPanel,
+      runBeforeJoinGuards: evaluateBeforeJoin,
+      runBeforeRecordingStartGuards: evaluateBeforeRecordingStart,
+    }),
+    [
+      plugins,
+      resolved.panels,
+      mountedPanels,
+      activePanel,
+      resolved.toolbar,
+      panelState.activePanelId,
+      panelState.openedPanels,
+      getSlot,
+      openPanel,
+      closePanel,
+      togglePanel,
+      unmountPanel,
+      evaluateBeforeJoin,
+      evaluateBeforeRecordingStart,
+    ],
+  );
 }
 
 /**

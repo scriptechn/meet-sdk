@@ -4,6 +4,7 @@ import type {
   PluginComponentProps,
   VideoTileSlotExtra,
 } from '@scriptechn/meet-web';
+import { HeartIcon } from '../icons.js';
 
 export const VITALS_PLUGIN_ID = 'telemed:vitals';
 export const VITALS_UPDATE_TOPIC = 'vitals.update';
@@ -75,28 +76,31 @@ export function createVitalsPlugin(): MeetingPlugin {
     }
 
     return (
-      <div
-        className="tm-vitals-pill"
-        title={
-          vitals.encrypted
-            ? 'Live patient vitals (encrypted via AES-256-GCM)'
-            : 'Live patient vitals'
-        }
+      <dl
+        className="tm-vitals"
+        title={vitals.encrypted ? 'Patient vitals, received encrypted' : 'Patient vitals'}
         data-telemed-vitals="true"
       >
-        <span className="tm-vitals-pill__metric">
-          <span className="tm-vitals-pill__dot" aria-hidden="true" />
-          HR <strong>{vitals.hr}</strong>
-        </span>
-        <span className="tm-vitals-pill__sep">·</span>
-        <span className="tm-vitals-pill__metric">
-          SpO2 <strong>{vitals.spo2}%</strong>
-        </span>
-        <span className="tm-vitals-pill__sep">·</span>
-        <span className="tm-vitals-pill__metric">
-          BP <strong>{vitals.bpSys}/{vitals.bpDia}</strong>
-        </span>
-      </div>
+        <div className="tm-vitals__hr">
+          <dt>HR</dt>
+          <dd>
+            <HeartIcon size={14} />
+            {vitals.hr}
+          </dd>
+        </div>
+        <div>
+          <dt>BP</dt>
+          <dd>
+            {vitals.bpSys}/{vitals.bpDia}
+          </dd>
+        </div>
+        <div>
+          <dt>
+            SpO<sub>2</sub>
+          </dt>
+          <dd>{vitals.spo2}%</dd>
+        </div>
+      </dl>
     );
   }
 
@@ -123,7 +127,8 @@ export function createVitalsPlugin(): MeetingPlugin {
     toolbar: [
       {
         id: 'send-vitals',
-        label: 'Pulse Vitals Update',
+        label: 'Send new vitals reading',
+        icon: () => <HeartIcon />,
         placement: 'overflow',
         order: 10,
         visible: (ctx) => ctx.state.me?.role === 'patient',

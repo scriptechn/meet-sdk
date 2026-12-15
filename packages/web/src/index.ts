@@ -19,8 +19,40 @@ export {
 
 export {
   MeetingScreen,
+  type MeetingJoinChoices,
   type MeetingScreenProps,
 } from './components/MeetingScreen.js';
+
+// White-label theme, brand and labels
+export {
+  clinicalLightTheme,
+  createMeetTheme,
+  defaultMeetLabels,
+  formatMeetLabel,
+  getContrastRatio,
+  getMeetThemeStyle,
+  getMeetThemeVars,
+  meetDarkTheme,
+  meetLightTheme,
+  type CreateMeetThemeOptions,
+  type MeetBrandConfig,
+  type MeetDirection,
+  type MeetLabelKey,
+  type MeetLabels,
+  type MeetTheme,
+  type MeetThemeTokens,
+} from './theme.js';
+
+export {
+  MeetThemeProvider,
+  useMeetLabels,
+  useMeetUi,
+  type MeetThemeProviderProps,
+  type MeetUiOptions,
+  type MeetUiValue,
+} from './components/MeetUi.js';
+
+export * from './components/Icons.js';
 
 export { WebPluginErrorFallback } from './components/PluginErrorFallback.js';
 
@@ -39,13 +71,20 @@ export {
 export {
   ALL_SLOT_IDS,
   MeetingProvider,
+  PluginComponentRenderer,
   PluginErrorBoundary,
   PluginGuardRejectedError,
   PluginSlot,
+  shallowEqual,
+  useActiveSpeaker,
   useChat,
+  useConsumerScore,
   useLocalMedia,
+  useMeetSelector,
   useMeeting,
+  useParticipant,
   useParticipants,
+  usePeerRemoteStreams,
   usePluginContext,
   usePluginRegistry,
   useRecording,
@@ -55,6 +94,7 @@ export {
   type MeetingProviderProps,
   type PanelDef,
   type PluginComponentProps,
+  type PluginComponentRendererProps,
   type PluginErrorFallbackProps,
   type SlotEntry,
   type SlotId,

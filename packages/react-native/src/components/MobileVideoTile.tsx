@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useMemo,
   useState,
@@ -17,11 +18,13 @@ import {
   Pressable,
   Text,
   View,
-  createStyleSheet,
   loadOptionalModule,
   type RNLayoutEvent,
   type RNStyle,
 } from '../rn-primitives.js';
+import { MeetIcon } from '../icons.js';
+import { createThemedStyles, useMobileMeetTheme } from '../theme.js';
+import { Avatar, FILL } from '../ui.js';
 
 /**
  * Prop contract for `@scriptechn/react-native-nitro-webrtc-view`'s `<RTCVideoView />`.
@@ -43,7 +46,16 @@ export interface MobileVideoRenderParams {
   readonly objectFit: 'cover' | 'contain';
   readonly isLocal: boolean;
   readonly isScreenShare: boolean;
+  /** Stacking hint for native surfaces: `1` for a floating self-view, otherwise `0`. */
+  readonly zOrder?: number;
 }
+
+/**
+ * - `grid`: rounded tile in a multi-party layout.
+ * - `immersive`: edge-to-edge tile with no corner radius or speaker ring.
+ * - `floating`: small self-view card with a hairline border and shadow.
+ */
+export type MobileVideoTileVariant = 'grid' | 'immersive' | 'floating';
 
 export interface MobileTileSlotExtra {
   readonly peer: ParticipantSnapshot;
@@ -53,6 +65,8 @@ export interface MobileTileSlotExtra {
   readonly isActiveSpeaker: boolean;
   readonly isAudioMuted: boolean;
   readonly networkScore?: number;
+  /** Lets slot plugins render a compact form inside the small floating self-view. */
+  readonly variant?: MobileVideoTileVariant;
 }
 
 export type NetworkQualityLevel = 'good' | 'fair' | 'poor' | 'unknown';
@@ -96,7 +110,13 @@ export interface MobileVideoTileProps {
   readonly slotErrorFallback?: PluginErrorFallback;
   readonly onPluginError?: (pluginId: string, error: Error, errorInfo: ErrorInfo) => void;
   readonly style?: RNStyle;
+  readonly variant?: MobileVideoTileVariant;
+  /** Space kept clear at the top and bottom of an `immersive` tile for overlaid controls. */
+  readonly insetTop?: number;
+  readonly insetBottom?: number;
   readonly onPress?: () => void;
+  /** Accessible name for the tile's press action (defaults to the participant's name). */
+  readonly pressLabel?: string;
   readonly testID?: string;
 }
 
@@ -119,49 +139,73 @@ function resolveNitroVideoView(
   return cachedNitroVideoView;
 }
 
-function getInitials(displayName: string): string {
-  const parts = displayName.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return '?';
-  if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
-  return `${parts[0]![0] ?? ''}${parts[parts.length - 1]![0] ?? ''}`.toUpperCase();
+const QUALITY_DOTS: Readonly<Record<NetworkQualityLevel, number>> = {
+  good: 3,
+  fair: 2,
+  poor: 1,
+  unknown: 0,
+};
+
+/** Three dots, filled by signal level. Colour reinforces the count but never replaces it. */
+function NetworkQualityDots({
+  level,
+  testID,
+}: {
+  readonly level: NetworkQualityLevel;
+  readonly testID: string;
+}): ReactNode {
+  const styles = useStyles();
+  const { tokens, labels } = useMobileMeetTheme();
+  const { colors } = tokens;
+  const filled = {
+    good: colors.mediaSignalGood,
+    fair: colors.mediaSignalFair,
+    poor: colors.mediaSignalPoor,
+    unknown: colors.mediaSignalEmpty,
+  }[level];
+  return (
+    <View
+      style={styles.quality}
+      testID={testID}
+      accessible
+      accessibilityLabel={labels.networkQuality(level)}
+    >
+      {[0, 1, 2].map((dot) => (
+        <View
+          key={dot}
+          style={[
+            styles.qualityDot,
+            dot < QUALITY_DOTS[level] && { backgroundColor: filled },
+          ]}
+        />
+      ))}
+    </View>
+  );
 }
 
-function networkQualityColor(level: NetworkQualityLevel): string {
-  switch (level) {
-    case 'good':
-      return '#22c55e';
-    case 'fair':
-      return '#f59e0b';
-    case 'poor':
-      return '#ef4444';
-    case 'unknown':
-      return '#94a3b8';
-  }
-}
-
-function networkQualityBars(level: NetworkQualityLevel): string {
-  switch (level) {
-    case 'good':
-      return '|||';
-    case 'fair':
-      return '||';
-    case 'poor':
-      return '|';
-    case 'unknown':
-      return '';
-  }
+interface TileDims {
+  readonly width: number;
+  readonly height: number;
+  readonly visible: boolean;
 }
 
 /**
- * Mobile video tile powered by `@scriptechn/react-native-nitro-webrtc-view`'s
- * `<RTCVideoView trackId={...} mirror={...} objectFit={...} />` (or a custom
- * `renderVideo` escape hatch for `react-native-webrtc`).
- *
- * Automatically measures tile dimensions via `onLayout` and calls `useViewportLayer`
- * so mediasoup selects the bandwidth-optimal simulcast spatial layer on mobile networks.
- * Renders `tile.badge`, `tile.overlay`, and `tile.menu` plugin slots inside `PluginErrorBoundary`.
+ * Reports tile size to the simulcast layer selector. `useViewportLayer` reads the meeting
+ * context, so it lives in this leaf: otherwise opening a panel would re-render every video
+ * surface and defeat `React.memo` on the tile.
  */
-export function MobileVideoTile({
+export function TileViewportReporter({
+  consumerId,
+  dims,
+}: {
+  readonly consumerId: string | null;
+  readonly dims: TileDims | null;
+}): ReactNode {
+  useViewportLayer(consumerId, dims);
+  return null;
+}
+
+function MobileVideoTileInner({
   peer,
   videoTrack = null,
   videoStream = null,
@@ -179,9 +223,15 @@ export function MobileVideoTile({
   slotErrorFallback,
   onPluginError,
   style,
+  variant = 'grid',
+  insetTop = 0,
+  insetBottom = 0,
   onPress,
+  pressLabel,
   testID,
 }: MobileVideoTileProps): ReactNode {
+  const styles = useStyles();
+  const { tokens, labels } = useMobileMeetTheme();
   const [layout, setLayout] = useState<{ width: number; height: number } | null>(null);
 
   const handleLayout = useCallback((event: RNLayoutEvent) => {
@@ -200,11 +250,10 @@ export function MobileVideoTile({
     [layout, visible],
   );
 
-  // Automatic mobile simulcast spatial layer selection (saves cellular bandwidth)
-  useViewportLayer(isLocal ? null : consumerId, viewportDims);
-
+  const floating = variant === 'floating';
   const effectiveMirror = mirror ?? Boolean(isLocal && !isScreenShare);
   const effectiveObjectFit = objectFit ?? (isScreenShare ? 'contain' : 'cover');
+  const zOrder = floating ? 1 : 0;
   const activeTrack = videoTrack ?? videoStream?.getVideoTracks()[0] ?? null;
   const hasLiveVideo = Boolean(activeTrack && activeTrack.readyState !== 'ended');
   const qualityLevel = computeNetworkQualityLevel(networkScore);
@@ -218,8 +267,18 @@ export function MobileVideoTile({
       isActiveSpeaker,
       isAudioMuted,
       networkScore,
+      variant,
     }),
-    [peer, consumerId, isLocal, isScreenShare, isActiveSpeaker, isAudioMuted, networkScore],
+    [
+      peer,
+      consumerId,
+      isLocal,
+      isScreenShare,
+      isActiveSpeaker,
+      isAudioMuted,
+      networkScore,
+      variant,
+    ],
   );
 
   const NitroVideoView = resolveNitroVideoView(videoViewComponent);
@@ -234,6 +293,7 @@ export function MobileVideoTile({
       objectFit: effectiveObjectFit,
       isLocal,
       isScreenShare,
+      zOrder,
     });
   } else if (hasLiveVideo && activeTrack && NitroVideoView) {
     videoSurface = (
@@ -241,46 +301,93 @@ export function MobileVideoTile({
         trackId={activeTrack.id}
         mirror={effectiveMirror}
         objectFit={effectiveObjectFit}
-        style={styles.videoSurface}
+        zOrder={zOrder}
+        style={FILL}
         testID={`nitro-video-${peer.peerId}`}
       />
     );
   } else if (hasLiveVideo && activeTrack) {
     videoSurface = (
-      <View
-        style={styles.videoFallbackPlaceholder}
-        testID={`video-track-placeholder-${activeTrack.id}`}
-      >
-        <Text style={styles.videoFallbackLabel}>
-          {isScreenShare ? 'Screen Share' : peer.displayName}
+      <View style={styles.slate} testID={`video-track-placeholder-${activeTrack.id}`}>
+        <Text style={styles.slateText}>
+          {isScreenShare ? labels.screenShare : peer.displayName}
         </Text>
       </View>
     );
   } else {
+    // Scale the avatar with the tile so it suits both a phone-sized stage and a thumbnail.
+    const shortSide = layout ? Math.min(layout.width, layout.height) : floating ? 104 : 180;
+    const avatarSize = Math.round(Math.min(112, Math.max(40, shortSide * 0.42)));
     videoSurface = (
-      <View style={styles.avatarPlaceholder} testID={`tile-avatar-${peer.peerId}`}>
-        <View style={styles.avatarCircle}>
-          <Text style={styles.avatarInitials}>{getInitials(peer.displayName)}</Text>
-        </View>
+      <View
+        style={styles.slate}
+        testID={`tile-avatar-${peer.peerId}`}
+        accessible
+        accessibilityLabel={`${peer.displayName}, ${labels.cameraOff}`}
+      >
+        <Avatar name={peer.displayName} size={avatarSize} />
       </View>
     );
   }
 
-  const content = (
+  const edge = variant === 'immersive' ? 16 : floating ? 6 : 10;
+
+  return (
     <View
       onLayout={handleLayout}
       testID={testID ?? `mobile-video-tile-${peer.peerId}`}
       style={[
         styles.tile,
-        isActiveSpeaker && styles.tileActiveSpeaker,
+        variant === 'immersive' && styles.tileImmersive,
+        floating && styles.tileFloating,
         style,
       ]}
     >
-      {videoSurface}
+      <TileViewportReporter consumerId={isLocal ? null : consumerId} dims={viewportDims} />
 
-      {/* Top row: tile.badge slot (left) + network quality & tile.menu (right) */}
-      <View style={styles.topRow} pointerEvents="box-none">
-        <View style={styles.badgeContainer} testID={`tile-badge-slot-${peer.peerId}`}>
+      {/* Clips the video to the corner radius without clipping the tile's own shadow. */}
+      <View
+        style={[
+          styles.surface,
+          variant === 'immersive' && styles.surfaceImmersive,
+          floating && styles.surfaceFloating,
+        ]}
+      >
+        {videoSurface}
+      </View>
+
+      {/* Sits under the plugin slots so their own controls stay tappable. */}
+      {onPress && (
+        <Pressable
+          onPress={onPress}
+          style={FILL}
+          accessibilityRole="button"
+          accessibilityLabel={pressLabel ?? peer.displayName}
+          testID={`tile-press-${peer.peerId}`}
+        />
+      )}
+
+      {variant !== 'immersive' && (
+        <View
+          pointerEvents="none"
+          testID={isActiveSpeaker ? `tile-speaking-${peer.peerId}` : undefined}
+          style={[
+            styles.ring,
+            floating && styles.ringFloating,
+            isActiveSpeaker && styles.ringSpeaking,
+          ]}
+        />
+      )}
+
+      <View
+        style={[styles.topRow, { top: edge + insetTop, start: edge, end: edge }]}
+        pointerEvents="box-none"
+      >
+        <View
+          style={styles.badges}
+          pointerEvents="box-none"
+          testID={`tile-badge-slot-${peer.peerId}`}
+        >
           <PluginSlot<MobileTileSlotExtra>
             slotId="tile.badge"
             extra={slotExtra}
@@ -288,33 +395,22 @@ export function MobileVideoTile({
             onError={onPluginError}
           />
         </View>
-
-        <View style={styles.topRightRow}>
-          {qualityLevel !== 'unknown' && (
-            <View
-              style={styles.networkBadge}
-              testID={`tile-network-quality-${peer.peerId}`}
-              accessibilityLabel={`Network quality ${qualityLevel}`}
-            >
-              <Text style={[styles.networkText, { color: networkQualityColor(qualityLevel) }]}>
-                {networkQualityBars(qualityLevel)}
-              </Text>
-            </View>
-          )}
-          <View style={styles.menuContainer} testID={`tile-menu-slot-${peer.peerId}`}>
-            <PluginSlot<MobileTileSlotExtra>
-              slotId="tile.menu"
-              extra={slotExtra}
-              fallback={slotErrorFallback}
-              onError={onPluginError}
-            />
-          </View>
+        <View
+          style={styles.menu}
+          pointerEvents="box-none"
+          testID={`tile-menu-slot-${peer.peerId}`}
+        >
+          <PluginSlot<MobileTileSlotExtra>
+            slotId="tile.menu"
+            extra={slotExtra}
+            fallback={slotErrorFallback}
+            onError={onPluginError}
+          />
         </View>
       </View>
 
-      {/* Center / arbitrary overlay slot */}
       <View
-        style={styles.overlayContainer}
+        style={[styles.overlay, { top: 36 + insetTop, bottom: 36 + insetBottom }]}
         pointerEvents="box-none"
         testID={`tile-overlay-slot-${peer.peerId}`}
       >
@@ -326,160 +422,128 @@ export function MobileVideoTile({
         />
       </View>
 
-      {/* Bottom nameplate + mic muted status */}
-      <View style={styles.bottomBar}>
-        <Text style={styles.nameText} numberOfLines={1}>
-          {peer.displayName}
-          {isLocal ? ' (You)' : ''}
-          {isScreenShare ? ' • Screen' : ''}
-        </Text>
-        {isAudioMuted && (
-          <View style={styles.mutedPill} testID={`tile-muted-${peer.peerId}`}>
-            <Text style={styles.mutedPillText}>Muted</Text>
+      <View
+        style={[styles.bottomRow, { bottom: edge + insetBottom, start: edge, end: edge }]}
+        pointerEvents="none"
+      >
+        {floating ? (
+          isAudioMuted && (
+            <View
+              style={styles.mutedDisc}
+              testID={`tile-muted-${peer.peerId}`}
+              accessibilityLabel={labels.muted}
+            >
+              <MeetIcon name="mic-off" size={13} color={tokens.colors.mediaText} />
+            </View>
+          )
+        ) : (
+          <View style={styles.namePill}>
+            {isAudioMuted && (
+              <View testID={`tile-muted-${peer.peerId}`} accessibilityLabel={labels.muted}>
+                <MeetIcon name="mic-off" size={13} color={tokens.colors.mediaText} />
+              </View>
+            )}
+            <Text style={styles.nameText} numberOfLines={1}>
+              {isLocal ? labels.you : peer.displayName}
+              {isScreenShare ? ` · ${labels.screenShareSuffix}` : ''}
+            </Text>
+            {qualityLevel !== 'unknown' && (
+              <NetworkQualityDots
+                level={qualityLevel}
+                testID={`tile-network-quality-${peer.peerId}`}
+              />
+            )}
           </View>
         )}
       </View>
     </View>
   );
-
-  if (onPress) {
-    return (
-      <Pressable onPress={onPress} style={styles.pressableWrapper}>
-        {content}
-      </Pressable>
-    );
-  }
-
-  return content;
 }
 
-const styles = createStyleSheet({
-  pressableWrapper: {
-    flex: 1,
-  },
+/**
+ * Mobile video tile powered by `@scriptechn/react-native-nitro-webrtc-view`'s
+ * `<RTCVideoView trackId={...} mirror={...} objectFit={...} />` (or a custom
+ * `renderVideo` escape hatch for `react-native-webrtc`).
+ *
+ * - Measures itself via `onLayout` and drives `useViewportLayer`, so mediasoup sends the
+ *   smallest simulcast layer that fills the tile.
+ * - Renders `tile.badge`, `tile.overlay` and `tile.menu` slots inside `PluginErrorBoundary`.
+ * - Wrapped in `React.memo` and does not subscribe to meeting state, so chat, upload and
+ *   recording updates never re-render the video surface. Keep `renderVideo`,
+ *   `slotErrorFallback`, `onPress` and `style` referentially stable to benefit.
+ */
+export const MobileVideoTile = memo(MobileVideoTileInner);
+MobileVideoTile.displayName = 'MobileVideoTile';
+
+const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) => ({
   tile: {
     position: 'relative',
     flex: 1,
-    minHeight: 140,
-    backgroundColor: '#0f172a',
-    borderRadius: 14,
-    overflow: 'hidden',
-    borderWidth: 2,
-    borderColor: '#1e293b',
+    borderRadius: radii.tile,
+    backgroundColor: colors.stage,
   },
-  tileActiveSpeaker: {
-    borderColor: '#38bdf8',
-  },
-  videoSurface: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-  },
-  videoFallbackPlaceholder: {
-    flex: 1,
+  tileImmersive: { borderRadius: 0 },
+  tileFloating: { ...shadows.floating, borderRadius: radii.selfView },
+  surface: { ...FILL, borderRadius: radii.tile, overflow: 'hidden', backgroundColor: colors.stage },
+  surfaceImmersive: { borderRadius: 0 },
+  surfaceFloating: { borderRadius: radii.selfView },
+
+  ring: { ...FILL, borderRadius: radii.tile, borderWidth: 1, borderColor: colors.hairline },
+  ringFloating: { borderRadius: radii.selfView, borderColor: colors.mediaHairline },
+  ringSpeaking: { borderWidth: 3, borderColor: colors.activeSpeaker },
+
+  slate: {
+    ...FILL,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#1e293b',
+    backgroundColor: colors.stage,
   },
-  videoFallbackLabel: {
-    color: '#e2e8f0',
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  avatarPlaceholder: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: '#111827',
-  },
-  avatarCircle: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    backgroundColor: '#334155',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  avatarInitials: {
-    color: '#f8fafc',
-    fontSize: 20,
-    fontWeight: '700',
-  },
+  slateText: { ...typography.label, color: colors.text },
+
   topRow: {
     position: 'absolute',
-    top: 8,
-    left: 8,
-    right: 8,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
+    gap: 8,
   },
-  badgeContainer: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-    flexShrink: 1,
-  },
-  topRightRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  networkBadge: {
-    backgroundColor: 'rgba(15, 23, 42, 0.78)',
-    borderRadius: 6,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  networkText: {
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 1,
-  },
-  menuContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  overlayContainer: {
+  badges: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, flexShrink: 1 },
+  menu: { flexDirection: 'row', alignItems: 'center' },
+  overlay: {
     position: 'absolute',
-    top: 36,
-    left: 8,
-    right: 8,
-    bottom: 36,
+    start: 8,
+    end: 8,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  bottomBar: {
-    position: 'absolute',
-    left: 8,
-    right: 8,
-    bottom: 8,
+  bottomRow: { position: 'absolute', flexDirection: 'row' },
+
+  namePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: 'rgba(15, 23, 42, 0.72)',
-    borderRadius: 8,
+    gap: 6,
+    maxWidth: '100%',
+    minHeight: 28,
     paddingHorizontal: 10,
     paddingVertical: 5,
-    gap: 8,
+    borderRadius: radii.pill,
+    backgroundColor: colors.mediaGlass,
   },
-  nameText: {
-    color: '#f8fafc',
-    fontSize: 12,
-    fontWeight: '600',
-    flexShrink: 1,
+  nameText: { ...typography.caption, fontWeight: '600', color: colors.mediaText, flexShrink: 1 },
+  mutedDisc: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.mediaGlass,
   },
-  mutedPill: {
-    backgroundColor: 'rgba(239, 68, 68, 0.85)',
-    borderRadius: 6,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
+
+  quality: { flexDirection: 'row', alignItems: 'center', gap: 2.5, marginStart: 2 },
+  qualityDot: {
+    width: 4.5,
+    height: 4.5,
+    borderRadius: 2.25,
+    backgroundColor: colors.mediaSignalEmpty,
   },
-  mutedPillText: {
-    color: '#ffffff',
-    fontSize: 10,
-    fontWeight: '700',
-  },
-});
+}));

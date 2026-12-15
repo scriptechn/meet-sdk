@@ -230,12 +230,16 @@ export const defaultFileUploader: FileUploader = async ({
   onProgress(totalBytes, totalBytes);
 };
 
+export const DEFAULT_MAX_CHAT_MESSAGES = 500;
+
 export interface MeetChatClientDeps {
   readonly transport: SignalingTransport;
   readonly store: MeetStateStore;
   readonly getCryptoContext: () => ChatCryptoContext | null;
   readonly getRoomId: () => string | null;
   readonly uploader?: FileUploader;
+  /** Maximum number of messages retained in memory (ring buffer cap, default: 500). */
+  readonly maxMessages?: number;
 }
 
 export class MeetChatClient {
@@ -244,6 +248,7 @@ export class MeetChatClient {
   private readonly getCryptoContext: () => ChatCryptoContext | null;
   private readonly getRoomId: () => string | null;
   private readonly uploader: FileUploader;
+  private readonly maxMessages: number;
 
   private uploadCounter = 0;
   private readonly activeControllers = new Map<string, AbortController>();
@@ -254,6 +259,7 @@ export class MeetChatClient {
     this.getCryptoContext = deps.getCryptoContext;
     this.getRoomId = deps.getRoomId;
     this.uploader = deps.uploader ?? defaultFileUploader;
+    this.maxMessages = Math.max(1, deps.maxMessages ?? DEFAULT_MAX_CHAT_MESSAGES);
   }
 
   uploadFile(input: UploadInput, options?: UploadFileOptions): UploadHandle {
@@ -550,12 +556,34 @@ export class MeetChatClient {
   }
 
   private appendMessage(message: ChatMessage): void {
+    const cap = this.maxMessages;
     this.store.setState((prev) => {
-      if (prev.messages.some((m) => m.messageId === message.messageId)) {
-        return prev;
+      const existing = prev.messages;
+      // Backward scan finds immediate RPC+broadcast duplicates in O(1)
+      for (let i = existing.length - 1; i >= 0; i -= 1) {
+        if (existing[i]!.messageId === message.messageId) {
+          return prev;
+        }
       }
-      const next = [...prev.messages, message];
-      next.sort((a, b) => a.createdAt - b.createdAt);
+
+      const len = existing.length;
+      const inOrder = len === 0 || existing[len - 1]!.createdAt <= message.createdAt;
+      let next: ChatMessage[];
+      if (inOrder) {
+        // Fast path: already chronological, no O(N log N) sort needed
+        if (len >= cap) {
+          next = existing.slice(len - cap + 1);
+          next.push(message);
+        } else {
+          next = [...existing, message];
+        }
+      } else {
+        next = [...existing, message];
+        next.sort((a, b) => a.createdAt - b.createdAt);
+        if (next.length > cap) {
+          next = next.slice(next.length - cap);
+        }
+      }
       return {
         ...prev,
         messages: next,
@@ -564,6 +592,7 @@ export class MeetChatClient {
   }
 
   private mergeMessages(incoming: readonly ChatMessage[]): void {
+    const cap = this.maxMessages;
     this.store.setState((prev) => {
       const byId = new Map<string, ChatMessage>();
       for (const m of prev.messages) {
@@ -579,7 +608,10 @@ export class MeetChatClient {
       if (!added) {
         return prev;
       }
-      const sorted = [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
+      let sorted = [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
+      if (sorted.length > cap) {
+        sorted = sorted.slice(sorted.length - cap);
+      }
       return {
         ...prev,
         messages: sorted,

@@ -267,20 +267,24 @@ export class MeetStateStore {
     updater: Partial<MeetClientState> | ((prev: MeetClientState) => MeetClientState),
   ): MeetClientState {
     const prev = this.snapshot;
-    const next =
-      typeof updater === 'function'
-        ? updater(prev)
-        : ({ ...prev, ...updater } as MeetClientState);
 
-    if (Object.is(prev, next)) {
-      return prev;
-    }
-
-    // Check shallow key identity to avoid notifying on no-op patches
-    if (typeof updater !== 'function') {
+    if (typeof updater === 'function') {
+      const next = updater(prev);
+      if (next === prev || Object.is(prev, next)) {
+        return prev;
+      }
+      this.snapshot = next;
+    } else {
+      // Check shallow key identity BEFORE allocating a new snapshot object
       let mutated = false;
-      for (const key of Object.keys(updater) as (keyof MeetClientState)[]) {
-        if (!Object.is(prev[key], next[key])) {
+      for (const key in updater) {
+        if (
+          Object.prototype.hasOwnProperty.call(updater, key) &&
+          !Object.is(
+            prev[key as keyof MeetClientState],
+            updater[key as keyof MeetClientState],
+          )
+        ) {
           mutated = true;
           break;
         }
@@ -288,9 +292,22 @@ export class MeetStateStore {
       if (!mutated) {
         return prev;
       }
+      this.snapshot = { ...prev, ...updater } as MeetClientState;
     }
 
-    this.snapshot = next;
+    const listenerCount = this.listeners.size;
+    if (listenerCount === 0) {
+      return this.snapshot;
+    }
+    if (listenerCount === 1) {
+      const only = this.listeners.values().next().value;
+      try {
+        only?.();
+      } catch {
+        // Never allow a UI subscriber error to break client state updates
+      }
+      return this.snapshot;
+    }
     for (const listener of [...this.listeners]) {
       try {
         listener();
@@ -298,7 +315,7 @@ export class MeetStateStore {
         // Never allow a UI subscriber error to break client state updates
       }
     }
-    return next;
+    return this.snapshot;
   }
 
   reset(): void {

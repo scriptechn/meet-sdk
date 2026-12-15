@@ -1,0 +1,412 @@
+import {
+  useCallback,
+  useRef,
+  useState,
+  type ComponentType,
+  type ErrorInfo,
+  type ReactNode,
+} from 'react';
+import {
+  PluginComponentRenderer,
+  PluginErrorBoundary,
+  usePluginContext,
+  usePluginRegistry,
+  type PluginComponentProps,
+  type ResolvedToolbarItem,
+} from '@scriptechn/meet-react-core';
+import { useDismissable } from '../hooks/use-dismissable.js';
+import type { MeetLabels } from '../theme.js';
+import { COMPACT_DOCK_WIDTH, fitToolbarItems } from '../toolbar-fit.js';
+import { cx } from '../utils.js';
+import { Badge } from './Badge.js';
+import { builtInTitle } from './built-in-labels.js';
+import { DeviceMenu, type DeviceKind } from './DeviceMenu.js';
+import {
+  ChevronUpIcon,
+  MEET_ICONS,
+  MaximizeIcon,
+  MicIcon,
+  MicOffIcon,
+  MinimizeIcon,
+  MoreVerticalIcon,
+  PhoneOffIcon,
+  ScreenShareIcon,
+  VideoIcon,
+  VideoOffIcon,
+} from './Icons.js';
+import { useMeetLabels } from './MeetUi.js';
+import { WebPluginErrorFallback } from './PluginErrorFallback.js';
+
+type PluginErrorHandler = (pluginId: string, error: Error, errorInfo: ErrorInfo) => void;
+type OpenMenu = 'audio' | 'video' | 'more' | null;
+
+const SHORTCUT_HINT: Readonly<Record<string, string>> = {
+  'builtin:chat': 'C',
+  'builtin:participants': 'P',
+};
+
+function itemLabel(item: ResolvedToolbarItem, labels: MeetLabels): string {
+  if (item.pluginId === 'builtin:recording' && item.isActive) return labels.stopRecording;
+  return builtInTitle(item.pluginId, item.label, labels);
+}
+
+function ItemIcon({ item }: { readonly item: ResolvedToolbarItem }): ReactNode {
+  const ctx = usePluginContext();
+  if (typeof item.icon === 'string') {
+    const Icon = MEET_ICONS[item.icon];
+    return Icon ? <Icon /> : null;
+  }
+  if (!item.icon) return null;
+  const IconComponent = item.icon as ComponentType<PluginComponentProps>;
+  return (
+    <PluginErrorBoundary pluginId={item.pluginId} surface={`toolbar-icon:${item.id}`} fallback={null}>
+      <PluginComponentRenderer component={IconComponent} pluginId={item.pluginId} fallbackCtx={ctx} />
+    </PluginErrorBoundary>
+  );
+}
+
+const hasIcon = (item: ResolvedToolbarItem) =>
+  typeof item.icon === 'string' ? item.icon in MEET_ICONS : Boolean(item.icon);
+
+function Tooltip({ text, shortcut }: { readonly text: string; readonly shortcut?: string }): ReactNode {
+  return (
+    <span className="meet-tooltip" aria-hidden="true">
+      {text}
+      {shortcut && <kbd>{shortcut}</kbd>}
+    </span>
+  );
+}
+
+function PluginButton({
+  item,
+  onPress,
+  onPluginError,
+}: {
+  readonly item: ResolvedToolbarItem;
+  readonly onPress: (item: ResolvedToolbarItem) => void;
+  readonly onPluginError?: PluginErrorHandler;
+}): ReactNode {
+  const ctx = usePluginContext();
+  const labels = useMeetLabels();
+
+  if (item.component) {
+    const CustomToolbarComponent = item.component as ComponentType<PluginComponentProps>;
+    return (
+      <PluginErrorBoundary
+        pluginId={item.pluginId}
+        surface={`toolbar:${item.id}`}
+        fallback={WebPluginErrorFallback}
+        onError={onPluginError}
+      >
+        <PluginComponentRenderer
+          component={CustomToolbarComponent}
+          pluginId={item.pluginId}
+          fallbackCtx={ctx}
+        />
+      </PluginErrorBoundary>
+    );
+  }
+
+  const label = itemLabel(item, labels);
+  const iconic = hasIcon(item);
+  return (
+    <button
+      type="button"
+      className={cx(
+        'meet-round-btn',
+        !iconic && 'meet-round-btn--text',
+        item.isActive && 'meet-round-btn--active',
+        item.pluginId === 'builtin:recording' && item.isActive && 'meet-round-btn--recording',
+      )}
+      disabled={item.isDisabled}
+      aria-pressed={item.isActive}
+      data-toolbar-item={item.id}
+      data-plugin-id={item.pluginId}
+      onClick={() => onPress(item)}
+    >
+      <ItemIcon item={item} />
+      <span className={iconic ? 'meet-sr-only' : undefined}>{label}</span>
+      <Badge value={item.badgeValue} className="meet-round-btn__badge" itemId={item.id} />
+      {iconic && <Tooltip text={label} shortcut={SHORTCUT_HINT[item.pluginId]} />}
+    </button>
+  );
+}
+
+export interface ControlDockProps {
+  readonly stageWidth: number | null;
+  readonly micMuted: boolean;
+  readonly camOff: boolean;
+  readonly screenSharing: boolean;
+  readonly canAudio: boolean;
+  readonly canVideo: boolean;
+  readonly canScreen: boolean;
+  readonly selectedDevices: Readonly<Record<DeviceKind, string>>;
+  readonly onToggleMic: () => void;
+  readonly onToggleCam: () => void;
+  readonly onToggleScreen: () => void;
+  readonly onSelectDevice: (kind: DeviceKind, deviceId: string) => void;
+  readonly onPressItem: (item: ResolvedToolbarItem) => void;
+  readonly onLeave: () => void;
+  readonly fullscreen: { readonly supported: boolean; readonly active: boolean; toggle(): void };
+  readonly onPluginError?: PluginErrorHandler;
+}
+
+export function ControlDock({
+  stageWidth,
+  micMuted,
+  camOff,
+  screenSharing,
+  canAudio,
+  canVideo,
+  canScreen,
+  selectedDevices,
+  onToggleMic,
+  onToggleCam,
+  onToggleScreen,
+  onSelectDevice,
+  onPressItem,
+  onLeave,
+  fullscreen,
+  onPluginError,
+}: ControlDockProps): ReactNode {
+  const labels = useMeetLabels();
+  const { toolbar } = usePluginRegistry();
+  const dockRef = useRef<HTMLElement | null>(null);
+  const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+
+  const close = useCallback(() => setOpenMenu(null), []);
+  const toggleMenu = (menu: Exclude<OpenMenu, null>) =>
+    setOpenMenu((current) => (current === menu ? null : menu));
+  useDismissable(dockRef, openMenu, close);
+
+  const compact = stageWidth !== null && stageWidth < COMPACT_DOCK_WIDTH;
+  const { visible, folded } = fitToolbarItems(toolbar.primary, stageWidth, canScreen);
+  const menuItems = [...folded, ...toolbar.overflow];
+  const foldedBadge = folded.some((item) => Boolean(item.badgeValue) && item.pluginId === 'builtin:chat');
+  const showScreenInMenu = compact && canScreen;
+  const hasMenu =
+    menuItems.length > 0 || showScreenInMenu || fullscreen.supported || (compact && canAudio);
+
+  const micLabel = micMuted ? labels.unmute : labels.mute;
+  const camLabel = camOff ? labels.startVideo : labels.stopVideo;
+  const screenLabel = screenSharing ? labels.stopShare : labels.shareScreen;
+
+  return (
+    <footer ref={dockRef} className="meet-dock" aria-label={labels.controls} role="toolbar">
+      <div className="meet-split">
+        <button
+          type="button"
+          className={cx('meet-round-btn', micMuted && 'meet-round-btn--off')}
+          disabled={!canAudio}
+          aria-label={micLabel}
+          aria-keyshortcuts="M"
+          data-control="mic"
+          onClick={onToggleMic}
+        >
+          {micMuted ? <MicOffIcon /> : <MicIcon />}
+          <Tooltip text={micLabel} shortcut="M" />
+        </button>
+        {!compact && canAudio && (
+          <button
+            type="button"
+            className="meet-split__chevron"
+            aria-label={labels.audioDevices}
+            aria-haspopup="menu"
+            aria-expanded={openMenu === 'audio'}
+            data-popover-trigger
+            data-control="mic-devices"
+            onClick={() => toggleMenu('audio')}
+          >
+            <ChevronUpIcon size={14} />
+          </button>
+        )}
+        {openMenu === 'audio' && (
+          <DeviceMenu kind="audio" selected={selectedDevices} onSelect={onSelectDevice} />
+        )}
+      </div>
+
+      <div className="meet-split">
+        <button
+          type="button"
+          className={cx('meet-round-btn', camOff && 'meet-round-btn--off')}
+          disabled={!canVideo}
+          aria-label={camLabel}
+          aria-keyshortcuts="V"
+          data-control="cam"
+          onClick={onToggleCam}
+        >
+          {camOff ? <VideoOffIcon /> : <VideoIcon />}
+          <Tooltip text={camLabel} shortcut="V" />
+        </button>
+        {!compact && canVideo && (
+          <button
+            type="button"
+            className="meet-split__chevron"
+            aria-label={labels.videoDevices}
+            aria-haspopup="menu"
+            aria-expanded={openMenu === 'video'}
+            data-popover-trigger
+            data-control="cam-devices"
+            onClick={() => toggleMenu('video')}
+          >
+            <ChevronUpIcon size={14} />
+          </button>
+        )}
+        {openMenu === 'video' && (
+          <DeviceMenu kind="video" selected={selectedDevices} onSelect={onSelectDevice} />
+        )}
+      </div>
+
+      {canScreen && !compact && (
+        <button
+          type="button"
+          className={cx('meet-round-btn', screenSharing && 'meet-round-btn--active')}
+          aria-label={screenLabel}
+          data-control="screen"
+          onClick={onToggleScreen}
+        >
+          <ScreenShareIcon />
+          <Tooltip text={screenLabel} />
+        </button>
+      )}
+
+      <span className="meet-dock__divider" aria-hidden="true" />
+
+      <div className="meet-dock__group" data-slot="toolbar.primary">
+        {visible.map((item) => (
+          <PluginButton
+            key={`${item.pluginId}:${item.id}`}
+            item={item}
+            onPress={onPressItem}
+            onPluginError={onPluginError}
+          />
+        ))}
+      </div>
+
+      {hasMenu && (
+        <div className="meet-split" data-slot="toolbar.overflow">
+          <button
+            type="button"
+            className={cx('meet-round-btn', openMenu === 'more' && 'meet-round-btn--active')}
+            aria-label={labels.more}
+            aria-haspopup="menu"
+            aria-expanded={openMenu === 'more'}
+            data-popover-trigger
+            data-control="overflow"
+            onClick={() => toggleMenu('more')}
+          >
+            <MoreVerticalIcon />
+            <Badge value={foldedBadge} className="meet-round-btn__badge" />
+            <Tooltip text={labels.more} />
+          </button>
+
+          {openMenu === 'more' && (
+            <div
+              className="meet-popover meet-popover--end"
+              role="menu"
+              aria-label={labels.more}
+              data-popover="more"
+            >
+              {menuItems.map((item) => (
+                <button
+                  key={`${item.pluginId}:${item.id}`}
+                  type="button"
+                  role="menuitem"
+                  className={cx('meet-menu-item', item.isActive && 'meet-menu-item--active')}
+                  disabled={item.isDisabled}
+                  data-overflow-item={item.id}
+                  onClick={() => {
+                    close();
+                    onPressItem(item);
+                  }}
+                >
+                  <span className="meet-menu-item__icon">
+                    <ItemIcon item={item} />
+                  </span>
+                  <span className="meet-menu-item__label">{itemLabel(item, labels)}</span>
+                  <Badge value={item.badgeValue} />
+                </button>
+              ))}
+              {menuItems.length > 0 && <div className="meet-menu__divider" role="separator" />}
+              {showScreenInMenu && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="meet-menu-item"
+                  data-control="screen"
+                  onClick={() => {
+                    close();
+                    onToggleScreen();
+                  }}
+                >
+                  <span className="meet-menu-item__icon">
+                    <ScreenShareIcon />
+                  </span>
+                  <span className="meet-menu-item__label">{screenLabel}</span>
+                </button>
+              )}
+              {compact && canAudio && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="meet-menu-item"
+                  onClick={() => setOpenMenu('audio')}
+                >
+                  <span className="meet-menu-item__icon">
+                    <MicIcon />
+                  </span>
+                  <span className="meet-menu-item__label">{labels.audioDevices}</span>
+                </button>
+              )}
+              {compact && canVideo && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="meet-menu-item"
+                  onClick={() => setOpenMenu('video')}
+                >
+                  <span className="meet-menu-item__icon">
+                    <VideoIcon />
+                  </span>
+                  <span className="meet-menu-item__label">{labels.videoDevices}</span>
+                </button>
+              )}
+              {fullscreen.supported && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="meet-menu-item"
+                  data-control="fullscreen"
+                  onClick={() => {
+                    close();
+                    fullscreen.toggle();
+                  }}
+                >
+                  <span className="meet-menu-item__icon">
+                    {fullscreen.active ? <MinimizeIcon /> : <MaximizeIcon />}
+                  </span>
+                  <span className="meet-menu-item__label">
+                    {fullscreen.active ? labels.exitFullscreen : labels.enterFullscreen}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <span className="meet-dock__divider" aria-hidden="true" />
+
+      <button
+        type="button"
+        className="meet-round-btn meet-round-btn--leave"
+        aria-label={labels.leave}
+        data-control="leave"
+        onClick={onLeave}
+      >
+        <PhoneOffIcon size={22} />
+        <Tooltip text={labels.leave} />
+      </button>
+    </footer>
+  );
+}

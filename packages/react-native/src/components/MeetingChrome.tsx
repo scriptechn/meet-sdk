@@ -1,0 +1,492 @@
+import { useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
+import type { AudioRoute } from '@scriptechn/meet-react-native-callkit';
+import {
+  PluginSlot,
+  usePluginContext,
+  usePluginRegistry,
+  useRecording,
+  type BadgeValue,
+  type PluginErrorFallback,
+  type ResolvedToolbarItem,
+} from '@scriptechn/meet-react-core';
+import { formatDuration } from '../call-clock.js';
+import { MeetIcon } from '../icons.js';
+import { Pulse } from '../motion.js';
+import {
+  Pressable,
+  SafeAreaView,
+  ScrollView,
+  Text,
+  View,
+  useRNPrimitives,
+  type RNStyle,
+} from '../rn-primitives.js';
+import {
+  createThemedStyles,
+  useMobileMeetBrand,
+  useMobileMeetLabels,
+  useMobileMeetTheme,
+} from '../theme.js';
+import { Badge, ControlButton, PluginGlyph } from '../ui.js';
+import { audioRouteIcon, formatAudioRouteLabel } from './AudioRouteSheet.js';
+import { resolvePluginLabel } from './MobilePanelSheet.js';
+
+export interface MobileSafeAreaInsets {
+  readonly top?: number;
+  readonly bottom?: number;
+  readonly left?: number;
+  readonly right?: number;
+}
+
+/**
+ * Pads for notches and system bars. Uses explicit insets when the host supplies them (from
+ * `react-native-safe-area-context`), otherwise React Native's iOS `SafeAreaView` and the
+ * Android status bar height.
+ */
+export function SafeFrame({
+  insets,
+  edges = ['top', 'bottom'],
+  style,
+  testID,
+  children,
+}: {
+  readonly insets?: MobileSafeAreaInsets;
+  readonly edges?: readonly ('top' | 'bottom')[];
+  readonly style?: RNStyle;
+  readonly testID?: string;
+  readonly children?: ReactNode;
+}): ReactNode {
+  const { Platform, StatusBar } = useRNPrimitives();
+  const padding = insets
+    ? {
+        paddingTop: edges.includes('top') ? (insets.top ?? 0) : 0,
+        paddingBottom: edges.includes('bottom') ? (insets.bottom ?? 0) : 0,
+        paddingLeft: insets.left ?? 0,
+        paddingRight: insets.right ?? 0,
+      }
+    : Platform?.OS === 'android'
+      ? {
+          paddingTop: edges.includes('top') ? (StatusBar?.currentHeight ?? 0) : 0,
+          paddingBottom: edges.includes('bottom') ? 16 : 0,
+        }
+      : null;
+  const Frame = padding ? View : SafeAreaView;
+  return (
+    <Frame style={[style, padding]} testID={testID} pointerEvents="box-none">
+      {children}
+    </Frame>
+  );
+}
+
+/** Ticks on its own so a running timer never re-renders the stage. */
+export function ElapsedTime({
+  startedAt,
+  style,
+}: {
+  readonly startedAt: number;
+  readonly style?: RNStyle;
+}): ReactNode {
+  const labels = useMobileMeetLabels();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const formatted = formatDuration(now - startedAt);
+  return (
+    <Text
+      style={style}
+      testID="mobile-elapsed-time"
+      accessibilityLabel={labels.elapsedTime(formatted)}
+    >
+      {formatted}
+    </Text>
+  );
+}
+
+/** Compact live indicator. Also used by the recording plugin's `header.end` badge. */
+export function RecordingPill({
+  pending = false,
+  testID,
+}: {
+  readonly pending?: boolean;
+  readonly testID?: string;
+}): ReactNode {
+  const styles = useStyles();
+  const labels = useMobileMeetLabels();
+  return (
+    <View
+      style={styles.recPill}
+      testID={testID}
+      accessible
+      accessibilityLabel={pending ? labels.recordingConsentTitle : labels.recordingActiveNotice}
+    >
+      {pending ? <View style={styles.recDot} /> : <Pulse style={styles.recDot} />}
+      <Text style={styles.recText}>
+        {pending ? labels.recordingPendingBadge : labels.recordingBadge}
+      </Text>
+    </View>
+  );
+}
+
+interface SlotErrorProps {
+  readonly pluginErrorFallback: PluginErrorFallback;
+  readonly onPluginError?: (pluginId: string, error: Error, errorInfo: ErrorInfo) => void;
+}
+
+export interface MeetingTopBarProps extends SlotErrorProps {
+  readonly title: string;
+  /** Replaces the timer while the call is connecting, reconnecting or held. */
+  readonly statusText: string | null;
+  readonly startedAt: number | null;
+  readonly encrypted: boolean;
+  readonly currentRoute?: AudioRoute;
+  readonly onOpenAudio: () => void;
+}
+
+export function MeetingTopBar({
+  title,
+  statusText,
+  startedAt,
+  encrypted,
+  currentRoute,
+  onOpenAudio,
+  pluginErrorFallback,
+  onPluginError,
+}: MeetingTopBarProps): ReactNode {
+  const styles = useStyles();
+  const { tokens, labels } = useMobileMeetTheme();
+  const brand = useMobileMeetBrand();
+  const registry = usePluginRegistry();
+  const { recording } = useRecording();
+
+  // People must always be able to see that they are being recorded, even when the host
+  // ships without the built-in recording plugin.
+  const needsOwnRecPill =
+    recording.status === 'recording' &&
+    !registry.getSlot('header.end').some((entry) => entry.id === 'recording-header-badge');
+
+  return (
+    <View style={styles.topBar} testID="mobile-top-bar">
+      <View style={styles.slotRow} testID="slot-header-start">
+        <PluginSlot
+          slotId="header.start"
+          fallback={pluginErrorFallback}
+          onError={onPluginError}
+        />
+        {brand.logo}
+      </View>
+
+      <View style={styles.topCenter} testID="slot-header-center">
+        <Text style={styles.topTitle} numberOfLines={1} accessibilityRole="header">
+          {title}
+        </Text>
+        <View style={styles.topMeta}>
+          {statusText ? (
+            <Text style={styles.topStatus} numberOfLines={1} accessibilityLiveRegion="polite">
+              {statusText}
+            </Text>
+          ) : (
+            startedAt !== null && <ElapsedTime startedAt={startedAt} style={styles.topStatus} />
+          )}
+          {encrypted && (
+            <View
+              style={styles.shield}
+              testID="mobile-encryption-pill"
+              accessible
+              accessibilityLabel={labels.encryptedHint}
+            >
+              <MeetIcon name="shield" size={12} color={tokens.colors.successText} />
+              <Text style={styles.shieldText} numberOfLines={1}>
+                {labels.encrypted}
+              </Text>
+            </View>
+          )}
+        </View>
+        <PluginSlot
+          slotId="header.center"
+          fallback={pluginErrorFallback}
+          onError={onPluginError}
+        />
+      </View>
+
+      <View style={styles.slotRow} testID="slot-header-end">
+        {needsOwnRecPill && <RecordingPill testID="mobile-recording-fallback-pill" />}
+        <PluginSlot slotId="header.end" fallback={pluginErrorFallback} onError={onPluginError} />
+        <ControlButton
+          icon={audioRouteIcon(currentRoute?.kind)}
+          label={
+            currentRoute
+              ? `${labels.chooseAudioOutput}, ${formatAudioRouteLabel(currentRoute, labels)}`
+              : labels.chooseAudioOutput
+          }
+          size={38}
+          onPress={onOpenAudio}
+          testID="mobile-header-audio-route"
+        />
+      </View>
+    </View>
+  );
+}
+
+/** Sums numeric badges; any other badge (such as a live recording) shows as a plain dot. */
+export function summarizeBadges(items: readonly ResolvedToolbarItem[]): BadgeValue {
+  let total = 0;
+  let dot = false;
+  for (const { badgeValue } of items) {
+    if (typeof badgeValue === 'number') total += badgeValue;
+    else if (badgeValue) dot = true;
+  }
+  return total > 0 ? total : dot || null;
+}
+
+/** Labelled pills for `primary` plugin actions, floating just above the dock. */
+function PrimaryPluginActions(): ReactNode {
+  const styles = useStyles();
+  const { tokens, labels } = useMobileMeetTheme();
+  const ctx = usePluginContext();
+  const { toolbar } = usePluginRegistry();
+  if (toolbar.primary.length === 0) return null;
+  return (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      style={styles.actions}
+      contentContainerStyle={styles.actionsContent}
+      testID="mobile-primary-actions"
+    >
+      {toolbar.primary.map((item) => {
+        const label = resolvePluginLabel(item, labels);
+        const color = item.isActive ? tokens.colors.onAccent : tokens.colors.glassText;
+        return (
+          <Pressable
+            key={`${item.pluginId}:${item.id}`}
+            disabled={item.isDisabled}
+            onPress={() => {
+              void item.onPress(ctx);
+            }}
+            testID={`mobile-toolbar-plugin-${item.id}`}
+            accessibilityRole="button"
+            accessibilityLabel={label}
+            accessibilityState={{ selected: item.isActive, disabled: item.isDisabled }}
+            style={({ pressed }) => [
+              styles.actionPill,
+              item.isActive && styles.actionPillActive,
+              pressed && styles.actionPillPressed,
+              item.isDisabled && styles.actionPillDisabled,
+            ]}
+          >
+            {item.icon !== undefined && (
+              <PluginGlyph icon={item.icon} label={label} color={color} size={17} />
+            )}
+            <Text style={[styles.actionText, { color }]} numberOfLines={1}>
+              {label}
+            </Text>
+            <Badge value={item.badgeValue} />
+          </Pressable>
+        );
+      })}
+    </ScrollView>
+  );
+}
+
+export interface MeetingDockProps {
+  readonly micMuted: boolean;
+  readonly camOff: boolean;
+  readonly noiseSuppressionEnabled: boolean;
+  readonly currentRoute?: AudioRoute;
+  readonly pending: ReadonlySet<string>;
+  readonly onToggleMic: () => void;
+  readonly onToggleCam: () => void;
+  readonly onToggleNoiseSuppression: () => void;
+  readonly onOpenAudio: () => void;
+  readonly onOpenTools: () => void;
+  readonly onEndCall: () => void;
+}
+
+export function MeetingDock({
+  micMuted,
+  camOff,
+  noiseSuppressionEnabled,
+  currentRoute,
+  pending,
+  onToggleMic,
+  onToggleCam,
+  onToggleNoiseSuppression,
+  onOpenAudio,
+  onOpenTools,
+  onEndCall,
+}: MeetingDockProps): ReactNode {
+  const styles = useStyles();
+  const labels = useMobileMeetLabels();
+  const { toolbar } = usePluginRegistry();
+  // Six 50pt controls need 320pt; step down to the 44pt minimum target on narrower phones.
+  const [narrow, setNarrow] = useState(false);
+  const size = narrow ? 44 : 50;
+
+  return (
+    <View style={styles.bottomStack} pointerEvents="box-none">
+      <PrimaryPluginActions />
+      <View
+        style={styles.dock}
+        testID="mobile-toolbar"
+        onLayout={(event) => setNarrow(event.nativeEvent.layout.width < 330)}
+      >
+        <ControlButton
+          size={size}
+          icon={micMuted ? 'mic-off' : 'mic'}
+          label={micMuted ? labels.unmuteMic : labels.muteMic}
+          tone={micMuted ? 'off' : 'neutral'}
+          busy={pending.has('mic')}
+          onPress={onToggleMic}
+          testID="mobile-toolbar-mic"
+        />
+        <ControlButton
+          size={size}
+          icon={camOff ? 'camera-off' : 'camera'}
+          label={camOff ? labels.startCamera : labels.stopCamera}
+          tone={camOff ? 'off' : 'neutral'}
+          busy={pending.has('cam')}
+          onPress={onToggleCam}
+          testID="mobile-toolbar-cam"
+        />
+        <ControlButton
+          size={size}
+          icon="waveform"
+          label={labels.toggleNoiseSuppression}
+          tone={noiseSuppressionEnabled ? 'active' : 'neutral'}
+          accessibilityState={{ selected: noiseSuppressionEnabled }}
+          busy={pending.has('noise')}
+          onPress={onToggleNoiseSuppression}
+          testID="mobile-toolbar-noise-suppression"
+        />
+        <ControlButton
+          size={size}
+          icon={audioRouteIcon(currentRoute?.kind)}
+          label={
+            currentRoute
+              ? `${labels.chooseAudioOutput}, ${formatAudioRouteLabel(currentRoute, labels)}`
+              : labels.chooseAudioOutput
+          }
+          onPress={onOpenAudio}
+          testID="mobile-toolbar-audio-route"
+        />
+        <ControlButton
+          size={size}
+          icon="more"
+          label={labels.moreTools}
+          badge={summarizeBadges(toolbar.overflow)}
+          onPress={onOpenTools}
+          testID="mobile-toolbar-overflow"
+        />
+        <ControlButton
+          size={size}
+          icon="end-call"
+          label={labels.endCall}
+          tone="danger"
+          busy={pending.has('leave')}
+          onPress={onEndCall}
+          testID="mobile-toolbar-end-call"
+        />
+      </View>
+    </View>
+  );
+}
+
+const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) => ({
+  topBar: {
+    ...shadows.floating,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    minHeight: 56,
+    marginHorizontal: 12,
+    marginTop: 6,
+    paddingStart: 16,
+    paddingEnd: 9,
+    paddingVertical: 8,
+    borderRadius: 28,
+    borderWidth: 1,
+    borderColor: colors.glassBorder,
+    backgroundColor: colors.glass,
+  },
+  slotRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 },
+  topCenter: { flex: 1, gap: 1 },
+  topTitle: { ...typography.label, fontSize: 15, color: colors.glassText },
+  topMeta: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  topStatus: {
+    ...typography.caption,
+    color: colors.glassTextMuted,
+    fontVariant: ['tabular-nums'],
+    flexShrink: 0,
+  },
+  shield: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 1,
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+    borderRadius: radii.pill,
+    backgroundColor: colors.successSoft,
+  },
+  shieldText: {
+    ...typography.caption,
+    fontSize: 11,
+    lineHeight: 15,
+    color: colors.successText,
+    flexShrink: 1,
+  },
+
+  recPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: radii.pill,
+    backgroundColor: colors.danger,
+  },
+  recDot: { width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.onDanger },
+  recText: { ...typography.caption, fontSize: 11, fontWeight: '700', color: colors.onDanger },
+
+  bottomStack: { gap: 10, paddingHorizontal: 12, paddingBottom: 8 },
+  actions: { flexGrow: 0, marginHorizontal: -12 },
+  actionsContent: {
+    flexDirection: 'row',
+    flexGrow: 1,
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+  },
+  actionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    minHeight: 44,
+    paddingHorizontal: 16,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.glassBorder,
+    backgroundColor: colors.glass,
+  },
+  actionPillActive: { backgroundColor: colors.accentStrong, borderColor: colors.accentStrong },
+  actionPillPressed: { opacity: 0.75 },
+  actionPillDisabled: { opacity: 0.45 },
+  actionText: { ...typography.label },
+
+  dock: {
+    ...shadows.floating,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    alignSelf: 'center',
+    width: '100%',
+    maxWidth: 420,
+    padding: 9,
+    borderRadius: 36,
+    borderWidth: 1,
+    borderColor: colors.glassBorder,
+    backgroundColor: colors.glass,
+  },
+}));

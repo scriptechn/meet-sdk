@@ -41,6 +41,7 @@ import type {
 } from '@scriptechn/meet-react-native-callkit';
 import {
   AudioRouteSheet,
+  DEFAULT_MOBILE_MEET_LABELS,
   MediaCaptureTimeoutError,
   MeetingProvider,
   MobileMeetingScreen,
@@ -52,9 +53,14 @@ import {
   createDefaultMobilePlugins,
   createFallbackRNWebRTCMediaAdapter,
   createMobileChatPlugin,
+  createMobileMeetTheme,
   createMobileParticipantsPlugin,
   createMobileRecordingPlugin,
   createNitroWebRTCMediaAdapter,
+  mobileClinicalLightTheme,
+  mobileMeetDarkTheme,
+  mobileMeetLightTheme,
+  useMobileMeetTheme,
   type DeepFilterNoiseSuppressorLike,
   type MeetingPlugin,
   type NetInfoLike,
@@ -62,6 +68,8 @@ import {
   type NitroRTCVideoViewProps,
   type PluginComponentProps,
 } from '../src/index.js';
+import { formatDuration } from '../src/call-clock.js';
+import { computeGridFrames, pickVisiblePeers } from '../src/components/stage-layout.js';
 
 // ============================================================================
 // Lightweight Stateful React 19 Headless Test Renderer (Zero react-dom / RN)
@@ -87,6 +95,18 @@ interface ComponentRecord {
   hooks: HookSlot[];
   classInstance?: Component<Record<string, unknown>, Record<string, unknown>>;
   pendingEffects: Array<{ slot: HookSlot; create: () => void | (() => void) }>;
+  // React.memo bail-out bookkeeping
+  dirty?: boolean;
+  lastProps?: Record<string, unknown>;
+  lastOutput?: ReactNode;
+  contextReads?: Array<{ ctx: Context<unknown>; value: unknown }>;
+}
+
+function shallowEqualProps(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length && keys.every((k) => k in b && Object.is(a[k], b[k]))
+  );
 }
 
 const REACT_INTERNALS = (
@@ -211,8 +231,14 @@ function createTestRenderer(initialElement: ReactElement) {
       }
     }
 
-    if (typeof el.type === 'function') {
-      const maybeClass = el.type as unknown as {
+    // React.memo: same bail-out rule as React (shallow-equal props, no own state or context change)
+    const memoInner = (el.type as unknown as { $$typeof?: symbol; type?: unknown }) ?? {};
+    const isMemo =
+      typeof el.type === 'object' && memoInner.$$typeof === Symbol.for('react.memo');
+    const componentType = isMemo ? memoInner.type : el.type;
+
+    if (typeof componentType === 'function') {
+      const maybeClass = componentType as unknown as {
         prototype?: { isReactComponent?: unknown };
         getDerivedStateFromError?: (err: Error) => Record<string, unknown>;
         new (props: Record<string, unknown>): Component<
@@ -222,12 +248,12 @@ function createTestRenderer(initialElement: ReactElement) {
       };
 
       let record = records.get(path);
-      if (record && record.type !== el.type) {
+      if (record && record.type !== componentType) {
         cleanupRecord(record);
         record = undefined;
       }
       if (!record) {
-        record = { type: el.type, hooks: [], pendingEffects: [] };
+        record = { type: componentType, hooks: [], pendingEffects: [] };
         records.set(path, record);
       }
       nextMounted.add(path);
@@ -274,6 +300,18 @@ function createTestRenderer(initialElement: ReactElement) {
       let hookIndex = 0;
       const activeRecord = record;
 
+      if (
+        isMemo &&
+        !activeRecord.dirty &&
+        activeRecord.lastProps &&
+        shallowEqualProps(activeRecord.lastProps, el.props) &&
+        activeRecord.contextReads?.every((read) => Object.is(readContext(read.ctx), read.value))
+      ) {
+        return renderNode(activeRecord.lastOutput, `${path}/fn`, nextMounted, effectsToRun);
+      }
+      activeRecord.dirty = false;
+      activeRecord.contextReads = [];
+
       const getSlot = (init?: () => unknown): HookSlot => {
         const idx = hookIndex++;
         let slot = activeRecord.hooks[idx];
@@ -285,7 +323,11 @@ function createTestRenderer(initialElement: ReactElement) {
       };
 
       const dispatcher = {
-        useContext: <T,>(ctx: Context<T>): T => readContext(ctx),
+        useContext: <T,>(ctx: Context<T>): T => {
+          const value = readContext(ctx);
+          activeRecord.contextReads!.push({ ctx: ctx as Context<unknown>, value });
+          return value;
+        },
         useState: <T,>(initial: T | (() => T)) => {
           const slot = getSlot(() =>
             typeof initial === 'function' ? (initial as () => T)() : initial,
@@ -297,6 +339,7 @@ function createTestRenderer(initialElement: ReactElement) {
                 : next;
             if (!Object.is(slot.value, resolved)) {
               slot.value = resolved;
+              activeRecord.dirty = true;
               scheduleUpdate();
             }
           };
@@ -312,6 +355,7 @@ function createTestRenderer(initialElement: ReactElement) {
             const next = reducer(slot.value as S, action);
             if (!Object.is(slot.value, next)) {
               slot.value = next;
+              activeRecord.dirty = true;
               scheduleUpdate();
             }
           };
@@ -377,6 +421,7 @@ function createTestRenderer(initialElement: ReactElement) {
               const latest = getSnapshot();
               if (!Object.is(entry.snapshot, latest)) {
                 entry.snapshot = latest;
+                activeRecord.dirty = true;
                 scheduleUpdate();
               }
             });
@@ -389,10 +434,12 @@ function createTestRenderer(initialElement: ReactElement) {
       REACT_INTERNALS.H = dispatcher;
       let output: ReactNode;
       try {
-        output = (el.type as (p: Record<string, unknown>) => ReactNode)(el.props);
+        output = (componentType as (p: Record<string, unknown>) => ReactNode)(el.props);
       } finally {
         REACT_INTERNALS.H = prevDispatcher;
       }
+      activeRecord.lastProps = el.props;
+      activeRecord.lastOutput = output;
       return renderNode(output, `${path}/fn`, nextMounted, effectsToRun);
     }
 
@@ -1809,6 +1856,642 @@ describe('AudioRouteSheet & CallKit binding', () => {
     (findByTestId(renderer.getTree(), 'mobile-toolbar-end-call')!.props.onPress as () => void)();
     await new Promise((r) => setTimeout(r, 15));
     expect(callKitCommands).toContain('end:local-ended');
+
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+// ============================================================================
+// 7. White-Label Theme, Brand, Labels & Direction
+// ============================================================================
+
+const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+
+function press(renderer: ReturnType<typeof createTestRenderer>, testID: string): void {
+  const node = findByTestId(renderer.getTree(), testID);
+  if (!node) throw new Error(`Nothing to press: ${testID}`);
+  (node.props.onPress as () => void)();
+}
+
+/** Resolves nested React Native style arrays, with later entries winning. */
+function flattenStyle(style: unknown): Record<string, unknown> {
+  if (Array.isArray(style)) {
+    return style.reduce<Record<string, unknown>>(
+      (acc, entry) => ({ ...acc, ...flattenStyle(entry) }),
+      {},
+    );
+  }
+  return style && typeof style === 'object' ? (style as Record<string, unknown>) : {};
+}
+
+function createCallClient(me: ParticipantSnapshot | null, peers: ParticipantSnapshot[] = []) {
+  const transport = new FakeTransport();
+  const client = new MeetClient({ transport, heartbeatIntervalMs: 0, enableEncryption: false });
+  if (me) {
+    client.store.setState({
+      connectionState: 'connected',
+      roomId: 'visit-101',
+      me,
+      participants: Object.fromEntries([me, ...peers].map((peer) => [peer.peerId, peer])),
+    });
+  }
+  return { transport, client };
+}
+
+function contrast(a: string, b: string): number {
+  const luminance = (hex: string) => {
+    const [r, g, bl] = [1, 3, 5].map((i) => {
+      const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    }) as [number, number, number];
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x) as [number, number];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+describe('White-label theming', () => {
+  test('ships three presets whose text stays readable', () => {
+    expect(mobileMeetDarkTheme.tokens.colors.canvas).toBe('#0b0f17');
+    expect(mobileClinicalLightTheme.tokens.colors.accent).toBe('#0d9488');
+
+    for (const theme of [mobileMeetDarkTheme, mobileMeetLightTheme, mobileClinicalLightTheme]) {
+      const { colors } = theme.tokens;
+      expect(theme.brand?.name).toBeUndefined();
+      for (const [fg, bg] of [
+        [colors.text, colors.canvas],
+        [colors.text, colors.surface],
+        [colors.textMuted, colors.surface],
+        [colors.onAccent, colors.accentStrong],
+        [colors.onDanger, colors.danger],
+        [colors.bubbleMineText, colors.bubbleMine],
+        [colors.bubbleOtherText, colors.bubbleOther],
+      ] as const) {
+        expect(contrast(fg, bg)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
+  test('createMobileMeetTheme overrides only what the host supplies', () => {
+    const theme = createMobileMeetTheme({
+      base: mobileMeetLightTheme,
+      name: 'acme',
+      tokens: {
+        colors: { accent: '#7c3aed' },
+        radii: { sheet: 12 },
+        typography: { title: { fontSize: 22 } },
+      },
+      fontFamily: { '700': 'Acme-Bold' },
+      brand: { name: 'Acme Care' },
+      labels: { join: 'Join visit' },
+      rtl: true,
+    });
+    const base = mobileMeetLightTheme.tokens;
+
+    expect(theme.colorScheme).toBe('light');
+    expect(theme.rtl).toBe(true);
+    expect(theme.tokens.colors).toEqual({ ...base.colors, accent: '#7c3aed' });
+    expect(theme.tokens.radii).toEqual({ ...base.radii, sheet: 12 });
+    expect(theme.tokens.typography.title).toEqual({
+      ...base.typography.title,
+      fontSize: 22,
+      fontFamily: 'Acme-Bold',
+    });
+    expect(theme.tokens.typography.body).toEqual(base.typography.body);
+    // The preset itself is never mutated
+    expect(mobileMeetLightTheme.tokens.colors.accent).not.toBe('#7c3aed');
+
+    const nested = createMobileMeetTheme({ base: theme, labels: { rejoin: 'Return' } });
+    expect(nested.labels).toEqual({ join: 'Join visit', rejoin: 'Return' });
+    expect(nested.brand?.name).toBe('Acme Care');
+  });
+
+  test('applies theme, brand, labels and direction to the whole screen, and live theme changes', async () => {
+    const { client } = createCallClient(null);
+    const common = {
+      client,
+      joinOptions: { roomId: 'visit-101', token: 'tok' },
+      brand: { name: 'Acme Care', logo: <Text testID="acme-logo">A</Text> },
+    };
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        {...common}
+        theme={mobileClinicalLightTheme}
+        labels={{ join: 'Enter visit' }}
+        rtl
+      />,
+    );
+
+    const screen = () => findByTestId(renderer.getTree(), 'mobile-meeting-screen-prejoin')!;
+    expect(collectText(screen())).toContain('Acme Care');
+    expect(findByTestId(renderer.getTree(), 'acme-logo')).not.toBeNull();
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-prejoin-join-btn'))).toContain(
+      'Enter visit',
+    );
+    expect(flattenStyle(screen().props.style)).toMatchObject({
+      backgroundColor: mobileClinicalLightTheme.tokens.colors.canvas,
+      direction: 'rtl',
+    });
+
+    renderer.rerender(<MobileMeetingScreen {...common} theme={mobileMeetDarkTheme} rtl={false} />);
+    expect(flattenStyle(screen().props.style)).toMatchObject({
+      backgroundColor: '#0b0f17',
+      direction: 'ltr',
+    });
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-prejoin-join-btn'))).toContain(
+      DEFAULT_MOBILE_MEET_LABELS.join,
+    );
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('exposes the active theme to host plugins', async () => {
+    const { client } = createCallClient(makeDoctor());
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        theme={mobileClinicalLightTheme}
+        plugins={[
+          {
+            id: 'themed',
+            slots: {
+              floating: [
+                {
+                  id: 'swatch',
+                  component: () => (
+                    <Text testID="swatch">{useMobileMeetTheme().tokens.colors.accent}</Text>
+                  ),
+                },
+              ],
+            },
+          },
+        ]}
+      />,
+    );
+    expect(collectText(findByTestId(renderer.getTree(), 'swatch'))).toBe('#0d9488');
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+// ============================================================================
+// 8. Stage Layout, Tile Memoisation & Meeting Chrome
+// ============================================================================
+
+describe('Meeting stage & chrome', () => {
+  test('lays out 1:1 full-bleed with tap-to-swap, then switches to a grid', async () => {
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    const { client } = createCallClient(doctor, [patient]);
+    const renderer = createTestRenderer(<MobileMeetingScreen client={client} />);
+    const has = (testID: string) => findByTestId(renderer.getTree(), testID) !== null;
+
+    expect(has(`stage-full-${patient.peerId}`)).toBe(true);
+    expect(has(`stage-self-view-${doctor.peerId}`)).toBe(true);
+
+    press(renderer, `tile-press-${doctor.peerId}`);
+    expect(has(`stage-full-${doctor.peerId}`)).toBe(true);
+    expect(has(`stage-self-view-${patient.peerId}`)).toBe(true);
+
+    const nurse = makePatient('peer-nurse');
+    const guardian = makePatient('peer-guardian');
+    client.store.setState((prev) => ({
+      ...prev,
+      participants: {
+        ...prev.participants,
+        [nurse.peerId]: nurse,
+        [guardian.peerId]: guardian,
+      },
+    }));
+    for (const peer of [doctor, patient, nurse, guardian]) {
+      expect(has(`stage-cell-${peer.peerId}`)).toBe(true);
+    }
+
+    // Everyone else leaves: the waiting card returns
+    client.store.setState({ participants: { [doctor.peerId]: doctor } });
+    expect(has('mobile-waiting-for-peers')).toBe(true);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('grid frames tile the stage exactly and overflow keeps the active speaker visible', () => {
+    for (const landscape of [false, true]) {
+      for (let count = 1; count <= 6; count += 1) {
+        const frames = computeGridFrames(count, landscape);
+        const area = frames.reduce(
+          (sum, f) => sum + (parseFloat(f.width) * parseFloat(f.height)) / 10_000,
+          0,
+        );
+        expect(frames).toHaveLength(count);
+        expect(area).toBeCloseTo(1, 3);
+      }
+    }
+    expect(computeGridFrames(4, false).map((f) => [f.start, f.top])).toEqual([
+      ['0%', '0%'],
+      ['50%', '0%'],
+      ['0%', '50%'],
+      ['50%', '50%'],
+    ]);
+
+    const peers = ['a', 'b', 'c', 'd'].map((peerId) => ({ peerId }));
+    const { visible, hidden } = pickVisiblePeers(peers, 2, 'd');
+    expect(visible.map((p) => p.peerId)).toEqual(['a', 'd']);
+    expect(hidden.map((p) => p.peerId)).toEqual(['b', 'c']);
+  });
+
+  test('chat traffic never re-renders video surfaces, while a score change updates its own tile', async () => {
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    const { client } = createCallClient(doctor, [patient]);
+    const track = createFakeTrack('video', 'remote-cam');
+    const remoteVideo = {
+      consumerId: 'cons-1',
+      producerId: 'prod-1',
+      peerId: patient.peerId,
+      kind: 'video',
+      source: 'webcam',
+      track,
+      stream: createFakeStream([track]),
+      paused: false,
+      producerPaused: false,
+    };
+    client.store.setState({
+      remoteStreamsByPeer: { [patient.peerId]: { video: remoteVideo } },
+    } as unknown as Parameters<typeof client.store.setState>[0]);
+
+    let surfaceRenders = 0;
+    const renderVideo = () => {
+      surfaceRenders += 1;
+      return <View testID="video-surface" />;
+    };
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={[createMobileChatPlugin()]}
+        renderVideo={renderVideo}
+      />,
+    );
+    expect(findByTestId(renderer.getTree(), 'video-surface')).not.toBeNull();
+
+    const before = surfaceRenders;
+    for (let i = 0; i < 5; i += 1) {
+      client.store.setState((prev) => ({
+        ...prev,
+        messages: [
+          ...prev.messages,
+          {
+            messageId: `m-${i}`,
+            roomId: 'visit-101',
+            senderPeerId: patient.peerId,
+            senderParticipantId: patient.participantId,
+            senderDisplayName: patient.displayName,
+            text: `Message ${i}`,
+            attachments: [],
+            createdAt: 1700000001000 + i,
+          },
+        ],
+      }));
+    }
+    expect(surfaceRenders).toBe(before);
+
+    // Unread messages surface on the overflow button, and clear once chat has been opened
+    const moreLabel = () =>
+      collectText(findByTestId(renderer.getTree(), 'mobile-toolbar-overflow'));
+    expect(moreLabel()).toContain('5');
+    press(renderer, 'mobile-toolbar-overflow');
+    press(renderer, 'mobile-overflow-item-chat-toggle');
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-panel-active-chat'))).toContain(
+      'Message 4',
+    );
+    press(renderer, 'mobile-panel-close-btn');
+    expect(moreLabel()).not.toContain('5');
+
+    const quality = () =>
+      findByTestId(renderer.getTree(), `tile-network-quality-${patient.peerId}`)?.props
+        .accessibilityLabel;
+    const setScore = (score: number) =>
+      client.store.setState({
+        consumerScores: { 'cons-1': { consumerId: 'cons-1', score, producerScore: score } },
+      } as unknown as Parameters<typeof client.store.setState>[0]);
+    setScore(9);
+    expect(quality()).toBe(DEFAULT_MOBILE_MEET_LABELS.networkQuality('good'));
+    setScore(2);
+    expect(quality()).toBe(DEFAULT_MOBILE_MEET_LABELS.networkQuality('poor'));
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('shows encryption, recording and reconnecting state live', async () => {
+    const { client } = createCallClient(makePatient());
+    // No recording plugin: people must still see that they are being recorded
+    const renderer = createTestRenderer(<MobileMeetingScreen client={client} title="Check-up" />);
+    const has = (testID: string) => findByTestId(renderer.getTree(), testID) !== null;
+
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-top-bar'))).toContain('Check-up');
+    expect(has('mobile-elapsed-time')).toBe(true);
+    expect(has('mobile-encryption-pill')).toBe(false);
+
+    client.store.setState({ encryptionActive: true, recording: { status: 'recording' } });
+    expect(has('mobile-encryption-pill')).toBe(true);
+    expect(has('mobile-recording-fallback-pill')).toBe(true);
+
+    client.store.setState({ connectionState: 'reconnecting' });
+    expect(has('mobile-reconnecting-banner')).toBe(true);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('panel tabs switch between sheets without losing a keepMounted draft', async () => {
+    const { client } = createCallClient(makeDoctor());
+    function Notes(): ReactNode {
+      const [text, setText] = useState('empty');
+      return (
+        <Pressable testID="notes" onPress={() => setText('BP stable')}>
+          <Text>{text}</Text>
+        </Pressable>
+      );
+    }
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={[
+          {
+            id: 'notes',
+            panels: [{ id: 'notes', title: 'Notes', keepMounted: true, component: Notes }],
+          },
+          createMobileChatPlugin(),
+        ]}
+      />,
+    );
+
+    press(renderer, 'mobile-toolbar-overflow');
+    press(renderer, 'mobile-overflow-item-chat-toggle');
+    press(renderer, 'mobile-panel-tab-notes');
+    press(renderer, 'notes');
+    press(renderer, 'mobile-panel-tab-chat');
+    expect(findByTestId(renderer.getTree(), 'mobile-panel-active-chat')).not.toBeNull();
+    press(renderer, 'mobile-panel-tab-notes');
+    expect(collectText(findByTestId(renderer.getTree(), 'notes'))).toBe('BP stable');
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('refuses to open an attachment whose download URL is not secure', async () => {
+    const { client, transport } = createCallClient(makeDoctor());
+    let downloadUrl = 'javascript:alert(1)';
+    const opened: string[] = [];
+    transport.onRequest('chat.requestDownload', () => ({ fileId: 'f1', downloadUrl, expiresAt: 0 }));
+    client.store.setState({
+      messages: [
+        {
+          messageId: 'm-1',
+          roomId: 'visit-101',
+          senderPeerId: 'peer-pat',
+          senderParticipantId: 'uid-peer-pat',
+          senderDisplayName: 'Sam Patient',
+          attachments: [
+            {
+              fileId: 'f1',
+              fileName: 'scan.pdf',
+              mimeType: 'application/pdf',
+              size: 10,
+              storageKey: 'k',
+              uploadedBy: 'uid-peer-pat',
+              uploadedAt: 1,
+            },
+          ],
+          createdAt: 1,
+        },
+      ],
+    });
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={[
+          createMobileChatPlugin({
+            placement: 'primary',
+            openUrl: (url) => {
+              opened.push(url);
+            },
+          }),
+        ]}
+      />,
+    );
+    press(renderer, 'mobile-toolbar-plugin-chat-toggle');
+
+    for (const unsafe of ['javascript:alert(1)', 'http://files.example.com/a.pdf', 'not a url']) {
+      downloadUrl = unsafe;
+      press(renderer, 'mobile-chat-attachment-f1');
+      await tick();
+    }
+    expect(opened).toEqual([]);
+
+    downloadUrl = 'https://files.example.com/a.pdf';
+    press(renderer, 'mobile-chat-attachment-f1');
+    await tick();
+    expect(opened).toEqual(['https://files.example.com/a.pdf']);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+// ============================================================================
+// 9. Pre-Join Studio, Post-Call & CallKit Hand-off
+// ============================================================================
+
+describe('Pre-join and post-call', () => {
+  test('previews the camera, applies toggles to the join, and shows why a guard blocked it', async () => {
+    const { client } = createCallClient(null);
+    const captured: MediaTrackLike[] = [];
+    let consented = false;
+    const joins: unknown[] = [];
+    client.join = (async (options: unknown) => {
+      joins.push(options);
+    }) as unknown as typeof client.join;
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        joinOptions={{ roomId: 'visit-101', token: 'tok', audio: true, video: true }}
+        onCancelJoin={() => joins.push('cancelled')}
+        previewMediaAdapter={{
+          getUserMedia: async () => {
+            const track = createFakeTrack('video', `preview-${captured.length}`);
+            captured.push(track);
+            return createFakeStream([track]);
+          },
+        }}
+        plugins={[
+          {
+            id: 'consent',
+            slots: {
+              'prejoin.content': [
+                { id: 'form', component: () => <Text testID="consent-form">Consent</Text> },
+              ],
+            },
+            guards: {
+              beforeJoin: async () =>
+                consented ? { allow: true } : { allow: false, reason: 'Please accept first.' },
+            },
+          },
+        ]}
+      />,
+    );
+    await tick();
+    expect(findByTestId(renderer.getTree(), 'mobile-prejoin-preview-tile')).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), 'consent-form')).not.toBeNull();
+
+    // Turning the camera off releases it immediately
+    press(renderer, 'mobile-prejoin-cam');
+    expect(captured.map((track) => track.readyState)).toEqual(['ended']);
+    expect(findByTestId(renderer.getTree(), 'mobile-prejoin-preview-tile')).toBeNull();
+
+    press(renderer, 'mobile-prejoin-join-btn');
+    await tick();
+    expect(joins).toEqual([]);
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-prejoin-error'))).toBe(
+      'Please accept first.',
+    );
+
+    press(renderer, 'mobile-prejoin-cancel-btn');
+    expect(joins.splice(0)).toEqual(['cancelled']);
+
+    consented = true;
+    press(renderer, 'mobile-prejoin-join-btn');
+    await tick();
+    expect(joins).toEqual([{ roomId: 'visit-101', token: 'tok', audio: true, video: false }]);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('explains a failed join without leaking transport errors, but keeps server reasons', async () => {
+    const { client } = createCallClient(null);
+    const renderer = createTestRenderer(<MobileMeetingScreen client={client} />);
+    const text = () =>
+      collectText(findByTestId(renderer.getTree(), 'mobile-meeting-screen-postcall'));
+
+    client.store.setState({
+      connectionState: 'ended',
+      error: { code: 'CONNECTION_FAILED', message: 'WebSocket closed (code=1006)' },
+    });
+    expect(text()).toContain(DEFAULT_MOBILE_MEET_LABELS.joinFailed);
+    expect(text()).not.toContain('1006');
+
+    client.store.setState({ error: { code: 'ROOM_LOCKED', message: 'This room is locked.' } });
+    expect(text()).toContain('This room is locked.');
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('ends on a summary with duration, a postcall slot, Done and Rejoin', async () => {
+    expect(formatDuration(65_900)).toBe('01:05');
+    expect(formatDuration(3_725_000)).toBe('1:02:05');
+
+    const { client } = createCallClient(makePatient());
+    const calls: string[] = [];
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        title="Cardiology"
+        onRejoin={() => {
+          calls.push('rejoin');
+        }}
+        onPostCallDone={() => calls.push('done')}
+        plugins={[
+          {
+            id: 'survey',
+            slots: {
+              postcall: [{ id: 'survey', component: () => <Text testID="survey">Rate us</Text> }],
+            },
+          },
+        ]}
+      />,
+    );
+    press(renderer, 'mobile-toolbar-end-call');
+    await tick();
+
+    expect(client.getSnapshot().connectionState).toBe('ended');
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-postcall-summary'))).toContain(
+      'Cardiology',
+    );
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-postcall-duration'))).toBe('00:00');
+    expect(findByTestId(renderer.getTree(), 'survey')).not.toBeNull();
+
+    press(renderer, 'mobile-postcall-rejoin-btn');
+    await tick();
+    press(renderer, 'mobile-postcall-done-btn');
+    expect(calls).toEqual(['rejoin', 'done']);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('a call joined from pre-join is promoted on CallKit, and hanging up always leaves the meeting', async () => {
+    const { client } = createCallClient(null);
+    const listeners = new Set<(t: CallTransition) => void>();
+    let snapshot: CallSnapshot = {
+      callId: 'visit-7',
+      direction: 'outgoing',
+      mediaType: 'video',
+      displayName: 'Dr. Ada',
+      handle: 'visit-101',
+      system: 'dialing',
+      session: 'idle',
+      isMuted: false,
+      isHeld: false,
+      seq: 1,
+      createdAt: 0,
+    };
+    const emit = (kind: CallTransition['kind'], patch: Partial<CallSnapshot>) => {
+      snapshot = { ...snapshot, ...patch, seq: snapshot.seq + 1 };
+      for (const l of [...listeners]) {
+        l({ seq: snapshot.seq, at: 0, callId: 'visit-7', kind, owner: 'system', snapshot });
+      }
+    };
+    const phases: string[] = [];
+    const callKit = {
+      getCall: () => snapshot,
+      getAudioSessionState: () => ({ active: true, availableRoutes: [], owner: 'callkit', revision: 1 }),
+      onAudioSessionChanged: () => () => {},
+      onCallTransition: (_id: string, listener: (t: CallTransition) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      onResync: () => () => {},
+      setSessionPhase: async (_id: string, session: CallSnapshot['session']) => {
+        phases.push(session);
+        emit('session', { session });
+        return { snapshot, changed: true };
+      },
+    } as unknown as MeetCallKit;
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen client={client} callKit={{ callKit, callId: 'visit-7', autoJoin: false }} />,
+    );
+    expect(phases).toEqual([]);
+
+    const me = makePatient();
+    client.store.setState({
+      connectionState: 'connected',
+      me,
+      participants: { [me.peerId]: me },
+    });
+    await tick();
+    expect(phases).toEqual(['joined']);
+
+    // The binding did not start this join, so it alone would keep the microphone live
+    emit('system', { system: 'ended', endReason: 'local-ended' });
+    await tick();
+    expect(client.getSnapshot().connectionState).toBe('ended');
 
     renderer.unmount();
     await client.destroy();

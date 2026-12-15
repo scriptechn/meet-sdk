@@ -1,6 +1,6 @@
 /**
- * Expo 58+ / React Native 0.88+ (SwiftPM) configuration for the Scriptech Meet
- * Telemedicine Mobile Example App.
+ * Expo 58+ / React Native 0.88+ (SwiftPM) configuration for PulseCare Mobile,
+ * the Meet SDK telemedicine example app.
  *
  * Demonstrates BOTH supported `@scriptechn/meet-react-native-callkit` deployment modes:
  *
@@ -57,6 +57,7 @@ export interface TelemedExpoConfig {
   readonly version: string;
   readonly scheme: string;
   readonly orientation: 'portrait' | 'default' | 'landscape';
+  readonly userInterfaceStyle: 'light' | 'dark' | 'automatic';
   readonly newArchEnabled: boolean;
   readonly ios: {
     readonly bundleIdentifier: string;
@@ -111,7 +112,7 @@ export function createTelemedExpoConfig(
     maximumCallGroups: 1,
     ringingTimeoutSeconds: 45,
     cancellationMemorySeconds: 60,
-    accentColor: '#0284c7',
+    accentColor: '#0d9488', // Matches `mobileClinicalLightTheme`
     ...(enableScreenBroadcast ? { iosAppGroup: 'group.com.scriptechn.telemed' } : {}),
     ...(enableVoipPush ? { iosApsEnvironment: 'development' as const } : {}),
     channels: {
@@ -134,11 +135,12 @@ export function createTelemedExpoConfig(
   };
 
   return {
-    name: 'Scriptech Telemed',
+    name: 'PulseCare Mobile',
     slug: 'scriptechn-telemed-mobile',
     version: '0.1.0',
     scheme: 'scriptechntelemed',
     orientation: 'portrait',
+    userInterfaceStyle: 'automatic',
     // React Native 0.88+ Bridgeless / New Architecture + SwiftPM native modules
     newArchEnabled: true,
     ios: {

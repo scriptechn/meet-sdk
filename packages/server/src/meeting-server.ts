@@ -53,6 +53,14 @@ const DecryptedChatPayloadSchema = z.object({
   clientMessageId: z.string().max(128).optional(),
 });
 
+export interface MeetingServerStats {
+  readonly connections: number;
+  readonly roomLocalConnections: number;
+  readonly roomSubscriptions: number;
+  readonly disconnectTimers: number;
+  readonly ipConnectionEntries: number;
+}
+
 interface ClientConnection {
   connectionId: string;
   ws: WebSocket;
@@ -70,6 +78,7 @@ interface ClientConnection {
   closed: boolean;
   leftExplicitly: boolean;
   joinTimer?: ReturnType<typeof setTimeout>;
+  closeTimer?: ReturnType<typeof setTimeout>;
   frameQueue: Promise<void>;
 }
 
@@ -187,6 +196,20 @@ export class MeetingServer {
   }
 
   /**
+   * Returns live pod-local connection, room-subscription, and timer counters for
+   * observability, Prometheus metrics, and leak verification.
+   */
+  getStats(): MeetingServerStats {
+    return {
+      connections: this.connections.size,
+      roomLocalConnections: this.roomLocalConnections.size,
+      roomSubscriptions: this.roomUnsubscribers.size,
+      disconnectTimers: this.disconnectTimers.size,
+      ipConnectionEntries: this.ipConnectionCounts.size,
+    };
+  }
+
+  /**
    * Attaches the meeting WebSocket endpoint onto an existing Node HTTP server
    * using `WebSocketServer({ noServer: true })` so other WebSocket upgrade paths
    * on the host application (e.g. `/ws`) are left completely untouched.
@@ -194,7 +217,12 @@ export class MeetingServer {
   attach(httpServer: HttpServer, attachOptions?: AttachOptions): AttachedServerHandle {
     const path = normalizeWsPath(attachOptions?.path);
     const maxPayload = this.options.maxPayloadBytes ?? 256 * 1024;
-    const wss = new WebSocketServer({ noServer: true, maxPayload });
+    // Disable perMessageDeflate to avoid ~300KB zlib context per socket and cut WS CPU >50% on encrypted/small JSON frames
+    const wss = new WebSocketServer({
+      noServer: true,
+      maxPayload,
+      perMessageDeflate: false,
+    });
 
     wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       this.handleNewSocket(ws, req);
@@ -294,6 +322,17 @@ export class MeetingServer {
     }
     this.disconnectTimers.clear();
 
+    for (const conn of this.connections.values()) {
+      if (conn.joinTimer) {
+        clearTimeout(conn.joinTimer);
+        conn.joinTimer = undefined;
+      }
+      if (conn.closeTimer) {
+        clearTimeout(conn.closeTimer);
+        conn.closeTimer = undefined;
+      }
+    }
+
     for (const unsub of this.driverUnsubscribers.splice(0)) {
       try {
         unsub();
@@ -311,6 +350,7 @@ export class MeetingServer {
     this.roomSubPending.clear();
     this.roomLocalConnections.clear();
     this.connections.clear();
+    this.ipConnectionCounts.clear();
 
     await Promise.all(
       unsubs.map(async (unsub) => {
@@ -403,15 +443,55 @@ export class MeetingServer {
         clearTimeout(conn.joinTimer);
         conn.joinTimer = undefined;
       }
+      if (conn.closeTimer) {
+        clearTimeout(conn.closeTimer);
+        conn.closeTimer = undefined;
+      }
+      this.connections.delete(conn.connectionId);
       const nextCount = (this.ipConnectionCounts.get(ip) ?? 1) - 1;
       if (nextCount <= 0) this.ipConnectionCounts.delete(ip);
       else this.ipConnectionCounts.set(ip, nextCount);
-      void this.handleSocketClosed(conn);
+      // Serialize socket-close cleanup behind in-flight frames (e.g. session.leave / session.join)
+      // so rapid leave + TCP close never races to spawn a leaked disconnectTimer or room subscription.
+      conn.frameQueue = conn.frameQueue
+        .catch(() => {})
+        .then(() => this.handleSocketClosed(conn));
     });
 
     ws.on('error', () => {
       // Closed event handles cleanup
     });
+  }
+
+  private clearDisconnectTimer(connectionId?: string): void {
+    if (!connectionId) return;
+    const existing = this.disconnectTimers.get(connectionId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.disconnectTimers.delete(connectionId);
+    }
+  }
+
+  private scheduleSocketClose(conn: ClientConnection, code: number, reason: string): void {
+    if (conn.closeTimer) {
+      clearTimeout(conn.closeTimer);
+    }
+    conn.closeTimer = setTimeout(() => {
+      conn.closeTimer = undefined;
+      if (conn.ws.readyState === WebSocket.OPEN) {
+        conn.ws.close(code, reason);
+      }
+    }, 20);
+    conn.closeTimer.unref();
+  }
+
+  private sendRaw(ws: WebSocket, serialized: string): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(serialized);
+    } catch {
+      // Ignore send errors on closing sockets
+    }
   }
 
   private sendJson(ws: WebSocket, frame: WireResponseFrame | WireEventFrame): void {
@@ -662,6 +742,7 @@ export class MeetingServer {
         for (const conn of localConns) {
           if (conn.peerId === ctrl.peerId && conn.connectionId !== ctrl.keepConnectionId) {
             conn.leftExplicitly = true;
+            this.clearDisconnectTimer(conn.connectionId);
             await this.detachLocalConnectionFromRoom(envelope.roomId, conn.connectionId);
             conn.state = 'unauthenticated';
             try {
@@ -722,14 +803,10 @@ export class MeetingServer {
               data: envelope.data,
             });
             conn.leftExplicitly = true;
+            this.clearDisconnectTimer(conn.connectionId);
             await this.detachLocalConnectionFromRoom(envelope.roomId, conn.connectionId);
             conn.state = 'unauthenticated';
-            const closeTimer = setTimeout(() => {
-              if (conn.ws.readyState === WebSocket.OPEN) {
-                conn.ws.close(4003, ctrl.reason ?? 'Rejected from lobby');
-              }
-            }, 20);
-            closeTimer.unref();
+            this.scheduleSocketClose(conn, 4003, ctrl.reason ?? 'Rejected from lobby');
           }
         }
         return;
@@ -744,46 +821,48 @@ export class MeetingServer {
               data: envelope.data,
             });
             conn.leftExplicitly = true;
+            this.clearDisconnectTimer(conn.connectionId);
             await this.detachLocalConnectionFromRoom(envelope.roomId, conn.connectionId);
             conn.state = 'unauthenticated';
-            const closeTimer = setTimeout(() => {
-              if (conn.ws.readyState === WebSocket.OPEN) {
-                conn.ws.close(4001, ctrl.reason ?? 'Kicked by moderator');
-              }
-            }, 20);
-            closeTimer.unref();
+            this.scheduleSocketClose(conn, 4001, ctrl.reason ?? 'Kicked by moderator');
           }
         }
         return;
       }
 
       if (ctrl.kind === 'closeRoom') {
+        const serializedClose = JSON.stringify({
+          type: 'evt',
+          event: envelope.event,
+          data: envelope.data,
+        });
         for (const conn of localConns) {
-          this.sendJson(conn.ws, {
-            type: 'evt',
-            event: envelope.event,
-            data: envelope.data,
-          });
+          this.sendRaw(conn.ws, serializedClose);
           conn.leftExplicitly = true;
+          this.clearDisconnectTimer(conn.connectionId);
           await this.detachLocalConnectionFromRoom(envelope.roomId, conn.connectionId);
           conn.state = 'unauthenticated';
-          const closeTimer = setTimeout(() => {
-            if (conn.ws.readyState === WebSocket.OPEN) {
-              conn.ws.close(4000, ctrl.reason ?? 'Room closed');
-            }
-          }, 20);
-          closeTimer.unref();
+          this.scheduleSocketClose(conn, 4000, ctrl.reason ?? 'Room closed');
         }
         return;
       }
     }
 
     const audience = envelope.audience ?? 'joined';
+    const targetPeerIdSet =
+      envelope.targetPeerIds && envelope.targetPeerIds.length > 4
+        ? new Set(envelope.targetPeerIds)
+        : null;
 
+    const recipients: ClientConnection[] = [];
     for (const conn of localConns) {
-      if (!conn.peerId) continue;
+      if (!conn.peerId || conn.ws.readyState !== WebSocket.OPEN) continue;
       if (envelope.targetPeerId && conn.peerId !== envelope.targetPeerId) continue;
-      if (envelope.targetPeerIds && !envelope.targetPeerIds.includes(conn.peerId)) continue;
+      if (targetPeerIdSet) {
+        if (!targetPeerIdSet.has(conn.peerId)) continue;
+      } else if (envelope.targetPeerIds && !envelope.targetPeerIds.includes(conn.peerId)) {
+        continue;
+      }
       if (envelope.excludePeerId && conn.peerId === envelope.excludePeerId) continue;
 
       if (audience === 'joined' && conn.state !== 'joined') continue;
@@ -794,75 +873,109 @@ export class MeetingServer {
       ) {
         continue;
       }
+      recipients.push(conn);
+    }
 
-      if (envelope.encryptMode === 'chat') {
-        const msg = envelope.data as ChatMessage;
-        if (conn.cryptoSession && this.cryptoManager.mode !== 'disabled') {
-          const encrypted = await this.cryptoManager.encrypt(conn.cryptoSession, msg);
-          this.sendJson(conn.ws, {
-            type: 'evt',
-            event: 'chat.message',
-            data: {
-              messageId: msg.messageId,
-              roomId: msg.roomId,
-              senderPeerId: msg.senderPeerId,
-              createdAt: msg.createdAt,
-              envelope: encrypted,
-            },
-          });
-        } else if (this.cryptoManager.mode !== 'required') {
-          this.sendJson(conn.ws, {
-            type: 'evt',
-            event: 'chat.message',
-            data: msg,
-          });
-        }
-        continue;
-      }
+    if (recipients.length === 0) return;
 
-      if (envelope.encryptMode === 'plugin') {
-        const pluginMsg = envelope.data as {
-          pluginId: string;
-          topic: string;
-          senderPeerId: string;
-          senderParticipantId: string;
-          targetPeerId?: string;
-          sentAt: number;
-          payload: unknown;
-        };
+    if (envelope.encryptMode === 'chat') {
+      const msg = envelope.data as ChatMessage;
+      let plainSerialized: string | null = null;
+      const encryptTasks: Promise<void>[] = [];
+
+      for (const conn of recipients) {
         if (conn.cryptoSession && this.cryptoManager.mode !== 'disabled') {
-          const encrypted = await this.cryptoManager.encrypt(
-            conn.cryptoSession,
-            pluginMsg.payload,
+          const session = conn.cryptoSession;
+          encryptTasks.push(
+            this.cryptoManager.encrypt(session, msg).then((encrypted) => {
+              this.sendJson(conn.ws, {
+                type: 'evt',
+                event: 'chat.message',
+                data: {
+                  messageId: msg.messageId,
+                  roomId: msg.roomId,
+                  senderPeerId: msg.senderPeerId,
+                  createdAt: msg.createdAt,
+                  envelope: encrypted,
+                },
+              });
+            }),
           );
-          this.sendJson(conn.ws, {
-            type: 'evt',
-            event: 'plugin.message',
-            data: {
-              pluginId: pluginMsg.pluginId,
-              topic: pluginMsg.topic,
-              senderPeerId: pluginMsg.senderPeerId,
-              senderParticipantId: pluginMsg.senderParticipantId,
-              ...(pluginMsg.targetPeerId ? { targetPeerId: pluginMsg.targetPeerId } : {}),
-              sentAt: pluginMsg.sentAt,
-              envelope: encrypted,
-            },
-          });
         } else if (this.cryptoManager.mode !== 'required') {
-          this.sendJson(conn.ws, {
-            type: 'evt',
-            event: 'plugin.message',
-            data: pluginMsg,
-          });
+          if (plainSerialized === null) {
+            plainSerialized = JSON.stringify({
+              type: 'evt',
+              event: 'chat.message',
+              data: msg,
+            });
+          }
+          this.sendRaw(conn.ws, plainSerialized);
         }
-        continue;
       }
+      if (encryptTasks.length > 0) {
+        await Promise.all(encryptTasks);
+      }
+      return;
+    }
 
-      this.sendJson(conn.ws, {
-        type: 'evt',
-        event: envelope.event,
-        data: envelope.data,
-      });
+    if (envelope.encryptMode === 'plugin') {
+      const pluginMsg = envelope.data as {
+        pluginId: string;
+        topic: string;
+        senderPeerId: string;
+        senderParticipantId: string;
+        targetPeerId?: string;
+        sentAt: number;
+        payload: unknown;
+      };
+      let plainSerialized: string | null = null;
+      const encryptTasks: Promise<void>[] = [];
+
+      for (const conn of recipients) {
+        if (conn.cryptoSession && this.cryptoManager.mode !== 'disabled') {
+          const session = conn.cryptoSession;
+          encryptTasks.push(
+            this.cryptoManager.encrypt(session, pluginMsg.payload).then((encrypted) => {
+              this.sendJson(conn.ws, {
+                type: 'evt',
+                event: 'plugin.message',
+                data: {
+                  pluginId: pluginMsg.pluginId,
+                  topic: pluginMsg.topic,
+                  senderPeerId: pluginMsg.senderPeerId,
+                  senderParticipantId: pluginMsg.senderParticipantId,
+                  ...(pluginMsg.targetPeerId ? { targetPeerId: pluginMsg.targetPeerId } : {}),
+                  sentAt: pluginMsg.sentAt,
+                  envelope: encrypted,
+                },
+              });
+            }),
+          );
+        } else if (this.cryptoManager.mode !== 'required') {
+          if (plainSerialized === null) {
+            plainSerialized = JSON.stringify({
+              type: 'evt',
+              event: 'plugin.message',
+              data: pluginMsg,
+            });
+          }
+          this.sendRaw(conn.ws, plainSerialized);
+        }
+      }
+      if (encryptTasks.length > 0) {
+        await Promise.all(encryptTasks);
+      }
+      return;
+    }
+
+    // Pre-serialize non-encrypted room broadcast ONCE for all N recipients
+    const serialized = JSON.stringify({
+      type: 'evt',
+      event: envelope.event,
+      data: envelope.data,
+    });
+    for (const conn of recipients) {
+      this.sendRaw(conn.ws, serialized);
     }
   }
 
@@ -1033,16 +1146,25 @@ export class MeetingServer {
       };
     }
 
-    const iceServers = await this.options.ice.getIceServers(participant);
-
-    const [participants, lobbyPeers, producers, recording] = await Promise.all([
-      this.stateStore.listParticipants(room.roomId),
-      participant.permissions.includes('room:lobby')
-        ? this.stateStore.listLobbyPeers(room.roomId)
-        : Promise.resolve([]),
-      this.stateStore.listProducers(room.roomId),
-      this.stateStore.getRecording(room.roomId),
+    const includeLobby = participant.permissions.includes('room:lobby');
+    const [iceServers, snapshotData] = await Promise.all([
+      this.options.ice.getIceServers(participant),
+      this.stateStore.getRoomSnapshotData
+        ? this.stateStore.getRoomSnapshotData(room.roomId, includeLobby)
+        : Promise.all([
+            this.stateStore.listParticipants(room.roomId),
+            includeLobby ? this.stateStore.listLobbyPeers(room.roomId) : Promise.resolve([]),
+            this.stateStore.listProducers(room.roomId),
+            this.stateStore.getRecording(room.roomId),
+          ]).then(([participants, lobbyPeers, producers, recording]) => ({
+            participants,
+            lobbyPeers,
+            producers,
+            recording,
+          })),
     ]);
+
+    const { participants, lobbyPeers, producers, recording } = snapshotData;
 
     return {
       roomId: room.roomId,
@@ -1153,6 +1275,8 @@ export class MeetingServer {
         return this.handleResumeConsumer(conn, payload as { consumerId: string });
       case 'media.pauseConsumer':
         return this.handlePauseConsumer(conn, payload as { consumerId: string });
+      case 'media.closeConsumer' as ClientAction:
+        return this.handleCloseConsumer(conn, payload as { consumerId: string });
       case 'media.setConsumerPreferredLayers':
         return this.handleSetConsumerPreferredLayers(
           conn,
@@ -1395,6 +1519,10 @@ export class MeetingServer {
       // Evict any prior live session using the same peerId
       const existingPeerSessionId = await this.stateStore.getPeerSessionId(existing.roomId, peerId);
       if (existingPeerSessionId) {
+        const priorSession = await this.stateStore.getSession(existingPeerSessionId);
+        if (priorSession) {
+          this.clearDisconnectTimer(priorSession.connectionId);
+        }
         await this.stateStore.publishRoomEvent(existing.roomId, {
           roomId: existing.roomId,
           event: 'peer.updated',
@@ -1406,6 +1534,10 @@ export class MeetingServer {
             reason: 'Replaced by new connection',
           },
         });
+      }
+
+      if (conn.closed) {
+        throw new MeetProtocolError('UNAUTHORIZED', 'Connection closed during join');
       }
 
       if (conn.joinTimer) {
@@ -1438,18 +1570,19 @@ export class MeetingServer {
         createdAt: now,
         lastSeenAt: now,
       };
-      await this.stateStore.setSession(sessionRecord);
-
-      if (status === 'joined') {
-        await this.stateStore.upsertParticipant(existing.roomId, participant);
-      } else {
-        await this.stateStore.upsertLobbyPeer(existing.roomId, participant);
-      }
+      await Promise.all([
+        this.stateStore.setSession(sessionRecord),
+        status === 'joined'
+          ? this.stateStore.upsertParticipant(existing.roomId, participant)
+          : this.stateStore.upsertLobbyPeer(existing.roomId, participant),
+      ]);
 
       return existing;
     });
 
     if (conn.closed) {
+      conn.leftExplicitly = true;
+      await this.detachLocalConnectionFromRoom(room.roomId, conn.connectionId);
       await this.cleanupParticipant(room.roomId, peerId, sessionId, 'disconnect');
       throw new MeetProtocolError('UNAUTHORIZED', 'Connection closed during join');
     }
@@ -1568,6 +1701,9 @@ export class MeetingServer {
       conn.joinTimer = undefined;
     }
 
+    // Cancel any lingering disconnect grace timer for the previous connection on this pod
+    this.clearDisconnectTimer(existingSession.connectionId);
+
     // Evict previous live connection on any pod if still open
     await this.stateStore.publishRoomEvent(room.roomId, {
       roomId: room.roomId,
@@ -1580,6 +1716,10 @@ export class MeetingServer {
         reason: 'Session resumed on another connection',
       },
     });
+
+    if (conn.closed) {
+      throw new MeetProtocolError('UNAUTHORIZED', 'Connection closed during resume');
+    }
 
     conn.roomId = room.roomId;
     conn.sessionId = existingSession.sessionId;
@@ -1600,12 +1740,17 @@ export class MeetingServer {
       connected: true,
       lastSeenAt: Date.now(),
     };
-    await this.stateStore.setSession(updatedSession);
+    await Promise.all([
+      this.stateStore.setSession(updatedSession),
+      existingSession.status === 'joined'
+        ? this.stateStore.upsertParticipant(room.roomId, refreshedParticipant)
+        : this.stateStore.upsertLobbyPeer(room.roomId, refreshedParticipant),
+    ]);
 
-    if (existingSession.status === 'joined') {
-      await this.stateStore.upsertParticipant(room.roomId, refreshedParticipant);
-    } else {
-      await this.stateStore.upsertLobbyPeer(room.roomId, refreshedParticipant);
+    if (conn.closed) {
+      conn.leftExplicitly = true;
+      await this.detachLocalConnectionFromRoom(room.roomId, conn.connectionId);
+      throw new MeetProtocolError('UNAUTHORIZED', 'Connection closed during resume');
     }
 
     if (this.options.events?.onParticipantJoined) {
@@ -1649,6 +1794,7 @@ export class MeetingServer {
   private async handleSessionLeave(conn: ClientConnection): Promise<{ left: true }> {
     const { roomId, peerId, sessionId } = conn;
     conn.leftExplicitly = true;
+    this.clearDisconnectTimer(conn.connectionId);
 
     if (roomId) {
       await this.detachLocalConnectionFromRoom(roomId, conn.connectionId);
@@ -1673,75 +1819,95 @@ export class MeetingServer {
     sessionId: string,
     reason: string,
   ): Promise<void> {
-    const participant =
-      (await this.stateStore.getParticipant(roomId, peerId)) ??
-      (await this.stateStore.getLobbyPeer(roomId, peerId));
+    // Batch all participant + media state reads in a single concurrent round-trip
+    const [joinedParticipant, lobbyParticipant, producers, consumers, transports, recording] =
+      await Promise.all([
+        this.stateStore.getParticipant(roomId, peerId),
+        this.stateStore.getLobbyPeer(roomId, peerId),
+        this.stateStore.listProducers(roomId, peerId),
+        this.stateStore.listConsumers(roomId, peerId),
+        this.stateStore.listTransports(roomId, peerId),
+        this.stateStore.getRecording(roomId),
+      ]);
 
-    const wasJoined = (await this.stateStore.getParticipant(roomId, peerId)) !== null;
+    const wasJoined = joinedParticipant !== null;
+    const participant = joinedParticipant ?? lobbyParticipant;
 
-    // Close media producers, consumers, and transports belonging to this peer
-    const [producers, consumers, transports, recording] = await Promise.all([
-      this.stateStore.listProducers(roomId, peerId),
-      this.stateStore.listConsumers(roomId, peerId),
-      this.stateStore.listTransports(roomId, peerId),
-      this.stateStore.getRecording(roomId),
+    // Close media producers, consumers, and transports in parallel
+    await Promise.all([
+      ...producers.map(async (producer) => {
+        try {
+          await this.options.media.closeProducer({
+            nodeId: producer.mediaNodeId,
+            producerId: producer.producerId,
+          });
+        } catch {
+          // Best-effort cleanup
+        }
+        if (recording && recording.status === 'recording' && this.options.recorder) {
+          await this.dispatchRecorderCommand(recording, 'detach', {
+            producer: {
+              producerId: producer.producerId,
+              peerId: producer.peerId,
+              kind: producer.kind,
+              source: producer.source,
+            },
+          }).catch(() => {});
+        }
+      }),
+      ...consumers.map(async (consumer) => {
+        try {
+          await this.options.media.closeConsumer({
+            nodeId: consumer.mediaNodeId,
+            consumerId: consumer.consumerId,
+          });
+        } catch {
+          // Best-effort cleanup
+        }
+      }),
+      ...transports.map(async (transport) => {
+        try {
+          await this.options.media.closeTransport({
+            nodeId: transport.mediaNodeId,
+            transportId: transport.transportId,
+          });
+        } catch {
+          // Best-effort cleanup
+        }
+      }),
     ]);
 
-    for (const producer of producers) {
-      try {
-        await this.options.media.closeProducer({
-          nodeId: producer.mediaNodeId,
-          producerId: producer.producerId,
-        });
-      } catch {
-        // Best-effort cleanup
-      }
-      await this.stateStore.deleteProducer(roomId, producer.producerId);
-      if (recording && recording.status === 'recording' && this.options.recorder) {
-        await this.dispatchRecorderCommand(recording, 'detach', {
-          producer: {
-            producerId: producer.producerId,
-            peerId: producer.peerId,
-            kind: producer.kind,
-            source: producer.source,
-          },
-        }).catch(() => {});
-      }
-      await this.stateStore.publishRoomEvent(roomId, {
-        roomId,
-        event: 'media.producerClosed',
-        data: { producerId: producer.producerId, peerId },
-      });
-    }
+    const producerIds = producers.map((p) => p.producerId);
+    const consumerIds = consumers.map((c) => c.consumerId);
+    const transportIds = transports.map((t) => t.transportId);
 
-    for (const consumer of consumers) {
-      try {
-        await this.options.media.closeConsumer({
-          nodeId: consumer.mediaNodeId,
-          consumerId: consumer.consumerId,
-        });
-      } catch {
-        // Best-effort cleanup
-      }
-      await this.stateStore.deleteConsumer(roomId, consumer.consumerId);
-    }
-
-    for (const transport of transports) {
-      try {
-        await this.options.media.closeTransport({
-          nodeId: transport.mediaNodeId,
-          transportId: transport.transportId,
-        });
-      } catch {
-        // Best-effort cleanup
-      }
-      await this.stateStore.deleteTransport(roomId, transport.transportId);
-    }
+    const deleteMediaTask =
+      producerIds.length > 0 || consumerIds.length > 0 || transportIds.length > 0
+        ? this.stateStore.deleteMediaObjectsBatch
+          ? this.stateStore.deleteMediaObjectsBatch(roomId, {
+              producerIds,
+              consumerIds,
+              transportIds,
+            })
+          : Promise.all([
+              ...producerIds.map((id) => this.stateStore.deleteProducer(roomId, id)),
+              ...consumerIds.map((id) => this.stateStore.deleteConsumer(roomId, id)),
+              ...transportIds.map((id) => this.stateStore.deleteTransport(roomId, id)),
+            ])
+        : Promise.resolve();
 
     await Promise.all([
+      deleteMediaTask,
       this.stateStore.removeParticipant(roomId, peerId),
       this.stateStore.removeLobbyPeer(roomId, peerId),
       this.stateStore.deleteSession(sessionId),
+      ...producers.map((producer) =>
+        this.stateStore.publishRoomEvent(roomId, {
+          roomId,
+          event: 'media.producerClosed',
+          data: { producerId: producer.producerId, peerId },
+        }),
+      ),
     ]);
 
     if (wasJoined && participant) {
@@ -2182,6 +2348,19 @@ export class MeetingServer {
     consumer.paused = true;
     await this.stateStore.setConsumer(consumer);
     return { ok: true };
+  }
+
+  private async handleCloseConsumer(
+    conn: ClientConnection,
+    payload: { consumerId: string },
+  ): Promise<{ consumerId: string; closed: true }> {
+    const consumer = await this.getOwnedConsumer(conn, payload.consumerId);
+    await this.options.media.closeConsumer({
+      nodeId: consumer.mediaNodeId,
+      consumerId: consumer.consumerId,
+    });
+    await this.stateStore.deleteConsumer(conn.roomId!, consumer.consumerId);
+    return { consumerId: consumer.consumerId, closed: true };
   }
 
   private async handleSetConsumerPreferredLayers(
@@ -3120,19 +3299,33 @@ export class MeetingServer {
           this.stateStore.getRecording(roomId),
         ]);
 
-        for (const t of transports) {
-          if (t.mediaNodeId === nodeId) {
-            await this.stateStore.deleteTransport(roomId, t.transportId);
-          }
-        }
-        for (const p of producers) {
-          if (p.mediaNodeId === nodeId) {
-            await this.stateStore.deleteProducer(roomId, p.producerId);
-          }
-        }
-        for (const c of consumers) {
-          if (c.mediaNodeId === nodeId) {
-            await this.stateStore.deleteConsumer(roomId, c.consumerId);
+        const staleTransportIds = transports
+          .filter((t) => t.mediaNodeId === nodeId)
+          .map((t) => t.transportId);
+        const staleProducerIds = producers
+          .filter((p) => p.mediaNodeId === nodeId)
+          .map((p) => p.producerId);
+        const staleConsumerIds = consumers
+          .filter((c) => c.mediaNodeId === nodeId)
+          .map((c) => c.consumerId);
+
+        if (
+          staleTransportIds.length > 0 ||
+          staleProducerIds.length > 0 ||
+          staleConsumerIds.length > 0
+        ) {
+          if (this.stateStore.deleteMediaObjectsBatch) {
+            await this.stateStore.deleteMediaObjectsBatch(roomId, {
+              transportIds: staleTransportIds,
+              producerIds: staleProducerIds,
+              consumerIds: staleConsumerIds,
+            });
+          } else {
+            await Promise.all([
+              ...staleTransportIds.map((id) => this.stateStore.deleteTransport(roomId, id)),
+              ...staleProducerIds.map((id) => this.stateStore.deleteProducer(roomId, id)),
+              ...staleConsumerIds.map((id) => this.stateStore.deleteConsumer(roomId, id)),
+            ]);
           }
         }
 
@@ -3426,14 +3619,18 @@ export class MeetingServer {
       // Best-effort cleanup
     }
 
-    const participants = await this.stateStore.listParticipants(roomId);
-    const lobbyPeers = await this.stateStore.listLobbyPeers(roomId);
-    for (const peer of [...participants, ...lobbyPeers]) {
-      const sid = await this.stateStore.getPeerSessionId(roomId, peer.peerId);
-      if (sid) {
-        await this.stateStore.deleteSession(sid);
-      }
-    }
+    const [participants, lobbyPeers] = await Promise.all([
+      this.stateStore.listParticipants(roomId),
+      this.stateStore.listLobbyPeers(roomId),
+    ]);
+    await Promise.all(
+      [...participants, ...lobbyPeers].map(async (peer) => {
+        const sid = await this.stateStore.getPeerSessionId(roomId, peer.peerId);
+        if (sid) {
+          await this.stateStore.deleteSession(sid);
+        }
+      }),
+    );
 
     await this.stateStore.publishRoomEvent(roomId, {
       roomId,

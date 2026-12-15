@@ -5,6 +5,10 @@ import {
   type MeetingPlugin,
   type PluginComponentProps,
 } from '@scriptechn/meet-react-core';
+import { RecordIcon } from '../components/Icons.js';
+import { useMeetLabels } from '../components/MeetUi.js';
+import { defaultMeetLabels, formatMeetLabel } from '../theme.js';
+import { cx } from '../utils.js';
 
 export interface RecordingPluginOptions {
   /** Toolbar sort order (default: `30`). */
@@ -30,7 +34,7 @@ function isActiveRecording(status: RecordingStatus): boolean {
  * Built-in Recording & Consent Gate plugin:
  * - Permission-gated (`recording:control`) Record / Stop toolbar button
  * - Interactive `banner.top` Recording Consent Gate with Accept / Decline wired to `respondRecordingConsent`
- * - Active red "Recording" indicator badge in `header.end`
+ * - Pulsing red REC indicator in `header.end`
  */
 export function createRecordingPlugin(options: RecordingPluginOptions = {}): MeetingPlugin {
   const order = options.order ?? 30;
@@ -38,29 +42,28 @@ export function createRecordingPlugin(options: RecordingPluginOptions = {}): Mee
   const audioOnly = options.audioOnly ?? false;
 
   function RecordingConsentBanner({ ctx }: PluginComponentProps): ReactNode {
+    const labels = useMeetLabels();
     const { recording, respondConsent } = useRecording();
     const [submitting, setSubmitting] = useState<'accepted' | 'declined' | null>(null);
     const [errorText, setErrorText] = useState<string | null>(null);
 
-    if (recording.status !== 'consent_pending' || !recording.recordingId) {
+    const { recordingId, consent } = recording;
+    if (recording.status !== 'consent_pending' || !recordingId) {
       return null;
     }
 
     const myPeerId = ctx.state.me?.peerId;
-    const myDecision = myPeerId ? recording.consent?.responses[myPeerId] : undefined;
-    const requesterName =
-      (recording.consent?.requestedBy &&
-        ctx.state.participants[recording.consent.requestedBy]?.displayName) ??
-      'The host';
+    const myDecision = myPeerId ? consent?.responses[myPeerId] : undefined;
+    const requester = consent ? ctx.state.participants[consent.requestedBy] : undefined;
 
-    const handleDecision = async (decision: 'accepted' | 'declined') => {
-      if (!recording.recordingId || submitting) return;
+    const respond = async (decision: 'accepted' | 'declined') => {
+      if (submitting) return;
       setSubmitting(decision);
       setErrorText(null);
       try {
-        await respondConsent(recording.recordingId, decision);
+        await respondConsent(recordingId, decision);
       } catch (err) {
-        setErrorText(err instanceof Error ? err.message : 'Failed to submit consent');
+        setErrorText(err instanceof Error ? err.message : labels.consentFailed);
       } finally {
         setSubmitting(null);
       }
@@ -68,87 +71,93 @@ export function createRecordingPlugin(options: RecordingPluginOptions = {}): Mee
 
     return (
       <div
-        className="meet-banner meet-banner--consent"
+        className="meet-consent"
         role="alertdialog"
-        aria-label="Recording consent required"
+        aria-label={labels.consentTitle}
         data-recording-consent-banner="true"
-        data-recording-id={recording.recordingId}
+        data-recording-id={recordingId}
       >
-        <div className="meet-banner__content">
-          <span className="meet-rec-dot meet-rec-dot--amber" aria-hidden="true" />
-          <div className="meet-banner__copy">
-            <strong>Recording Consent Required</strong>
-            <span>
-              {requesterName} requested to record this session. Recording will only start once all
-              participants consent.
-            </span>
-          </div>
-        </div>
-
-        <div className="meet-banner__actions">
-          {myDecision ? (
-            <span className="meet-pill meet-pill--muted" data-consent-decision={myDecision}>
-              You {myDecision} — waiting for others…
-            </span>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="meet-btn meet-btn--primary meet-btn--sm"
-                disabled={submitting !== null}
-                data-consent-action="accept"
-                onClick={() => void handleDecision('accepted')}
-              >
-                {submitting === 'accepted' ? 'Accepting…' : 'Accept'}
-              </button>
-              <button
-                type="button"
-                className="meet-btn meet-btn--danger meet-btn--sm"
-                disabled={submitting !== null}
-                data-consent-action="decline"
-                onClick={() => void handleDecision('declined')}
-              >
-                {submitting === 'declined' ? 'Declining…' : 'Decline'}
-              </button>
-            </>
+        <span className="meet-consent__icon">
+          <RecordIcon />
+        </span>
+        <div className="meet-consent__copy">
+          <strong>{labels.consentTitle}</strong>
+          <p>
+            {formatMeetLabel(labels.consentBody, {
+              name: requester?.displayName ?? labels.consentFallbackName,
+            })}
+          </p>
+          {errorText && (
+            <p className="meet-consent__error" role="alert">
+              {errorText}
+            </p>
           )}
-          {errorText && <span className="meet-banner__error">{errorText}</span>}
         </div>
+        {myDecision ? (
+          <span
+            className={cx(
+              'meet-pill',
+              myDecision === 'accepted' ? 'meet-pill--success' : 'meet-pill--muted',
+            )}
+            data-consent-decision={myDecision}
+          >
+            {myDecision === 'accepted' ? labels.consentYouAccepted : labels.consentYouDeclined}
+          </span>
+        ) : (
+          <div className="meet-consent__actions">
+            <button
+              type="button"
+              className="meet-btn meet-btn--outline"
+              disabled={submitting !== null}
+              data-consent-action="decline"
+              onClick={() => void respond('declined')}
+            >
+              {submitting === 'declined' ? labels.consentDeclining : labels.consentDecline}
+            </button>
+            <button
+              type="button"
+              className="meet-btn meet-btn--primary"
+              disabled={submitting !== null}
+              data-consent-action="accept"
+              onClick={() => void respond('accepted')}
+            >
+              {submitting === 'accepted' ? labels.consentAccepting : labels.consentAccept}
+            </button>
+          </div>
+        )}
       </div>
     );
   }
 
   function RecordingStatusBadge(): ReactNode {
+    const labels = useMeetLabels();
     const { recording } = useRecording();
-    if (!isActiveRecording(recording.status) && recording.status !== 'composing') {
+    const { status } = recording;
+    if (!isActiveRecording(status) && status !== 'composing') {
       return null;
     }
 
-    const label =
-      recording.status === 'recording'
-        ? 'Recording'
-        : recording.status === 'consent_pending'
-          ? 'Consent Pending'
-          : recording.status === 'starting'
-            ? 'Starting Rec…'
-            : recording.status === 'stopping'
-              ? 'Stopping Rec…'
-              : 'Processing Rec…';
-
-    const isLive = recording.status === 'recording';
+    const isLive = status === 'recording';
+    const name = isLive
+      ? labels.recording
+      : status === 'consent_pending'
+        ? labels.recordingConsentPending
+        : status === 'starting'
+          ? labels.recordingStarting
+          : status === 'stopping'
+            ? labels.recordingStopping
+            : labels.recordingProcessing;
 
     return (
       <div
-        className={`meet-rec-badge ${isLive ? 'meet-rec-badge--live' : 'meet-rec-badge--pending'}`}
+        className={cx('meet-rec', isLive && 'meet-rec--live')}
         role="status"
-        aria-live="polite"
-        data-recording-badge={recording.status}
+        aria-label={name}
+        title={name}
+        data-recording-badge={status}
       >
-        <span
-          className={`meet-rec-dot ${isLive ? 'meet-rec-dot--live' : 'meet-rec-dot--amber'}`}
-          aria-hidden="true"
-        />
-        <span>{label}</span>
+        <span className="meet-rec__dot" aria-hidden="true" />
+        <span>{isLive ? labels.recordingShort : name}</span>
       </div>
     );
   }
@@ -158,14 +167,14 @@ export function createRecordingPlugin(options: RecordingPluginOptions = {}): Mee
     toolbar: [
       {
         id: 'recording',
-        label: 'Record',
+        label: defaultMeetLabels.record,
+        icon: 'record',
         placement: 'primary',
         order,
         visible: (ctx) => Boolean(ctx.state.me?.permissions.includes('recording:control')),
         active: (ctx) => isActiveRecording(ctx.state.recording.status),
         disabled: (ctx) =>
           ctx.state.recording.status === 'starting' || ctx.state.recording.status === 'stopping',
-        badge: (ctx) => (ctx.state.recording.status === 'recording' ? 'REC' : null),
         onPress: async (ctx) => {
           if (isActiveRecording(ctx.state.recording.status)) {
             await ctx.commands.stopRecording();

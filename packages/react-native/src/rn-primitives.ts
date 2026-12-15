@@ -28,6 +28,10 @@ export interface RNCommonProps {
   readonly accessibilityLabel?: string;
   readonly accessibilityRole?: string;
   readonly accessibilityState?: Record<string, unknown>;
+  readonly accessibilityHint?: string;
+  readonly accessibilityValue?: Record<string, unknown>;
+  readonly accessibilityLiveRegion?: 'none' | 'polite' | 'assertive';
+  readonly accessible?: boolean;
   readonly pointerEvents?: 'box-none' | 'none' | 'box-only' | 'auto';
   readonly children?: ReactNode;
 }
@@ -42,6 +46,7 @@ export interface RNTextProps extends RNCommonProps {
 }
 
 export interface RNPressableProps extends Omit<RNCommonProps, 'style' | 'children'> {
+  readonly onLayout?: (event: RNLayoutEvent) => void;
   readonly style?: RNStyle | ((state: { readonly pressed: boolean }) => RNStyle);
   readonly children?: ReactNode | ((state: { readonly pressed: boolean }) => ReactNode);
   readonly disabled?: boolean | null;
@@ -56,6 +61,14 @@ export interface RNScrollViewProps extends RNCommonProps {
   readonly showsVerticalScrollIndicator?: boolean;
   readonly showsHorizontalScrollIndicator?: boolean;
   readonly keyboardShouldPersistTaps?: 'always' | 'never' | 'handled';
+  readonly onContentSizeChange?: (width: number, height: number) => void;
+  readonly onLayout?: (event: RNLayoutEvent) => void;
+  readonly ref?: { current: RNScrollViewHandle | null };
+}
+
+export interface RNScrollViewHandle {
+  scrollToEnd?(options?: { readonly animated?: boolean }): void;
+  scrollTo?(options: { readonly x?: number; readonly y?: number; readonly animated?: boolean }): void;
 }
 
 export interface RNTextInputProps extends RNCommonProps {
@@ -80,6 +93,9 @@ export interface RNModalProps {
   readonly animationType?: 'none' | 'slide' | 'fade';
   readonly presentationStyle?: string;
   readonly onRequestClose?: () => void;
+  /** Android: draw behind the status and navigation bars so the scrim covers the full screen. */
+  readonly statusBarTranslucent?: boolean;
+  readonly navigationBarTranslucent?: boolean;
   readonly testID?: string;
   readonly children?: ReactNode;
 }
@@ -103,6 +119,68 @@ export interface RNPlatformLike {
   readonly OS: 'ios' | 'android' | 'web' | 'macos' | 'windows' | string;
 }
 
+export interface RNKeyboardAvoidingViewProps extends RNViewProps {
+  readonly behavior?: 'height' | 'position' | 'padding';
+  readonly keyboardVerticalOffset?: number;
+}
+
+/** Opaque handle accepted by `Animated.View` styles. */
+export interface RNAnimatedValue {
+  setValue(value: number): void;
+  interpolate(config: {
+    readonly inputRange: readonly number[];
+    readonly outputRange: readonly (number | string)[];
+    readonly extrapolate?: 'clamp' | 'extend' | 'identity';
+  }): unknown;
+}
+
+export interface RNAnimation {
+  start(callback?: (result: { readonly finished: boolean }) => void): void;
+  stop(): void;
+}
+
+export interface RNAnimatedLike {
+  readonly Value: new (value: number) => RNAnimatedValue;
+  readonly View: ComponentType<RNViewProps>;
+  timing(
+    value: RNAnimatedValue,
+    config: {
+      readonly toValue: number;
+      readonly duration?: number;
+      readonly easing?: (t: number) => number;
+      readonly useNativeDriver: boolean;
+    },
+  ): RNAnimation;
+  sequence(animations: readonly RNAnimation[]): RNAnimation;
+  loop(animation: RNAnimation): RNAnimation;
+}
+
+export interface RNGestureState {
+  readonly dx: number;
+  readonly dy: number;
+  readonly vy: number;
+}
+
+export interface RNPanResponderLike {
+  create(config: {
+    readonly onMoveShouldSetPanResponder?: (event: unknown, gesture: RNGestureState) => boolean;
+    readonly onPanResponderMove?: (event: unknown, gesture: RNGestureState) => void;
+    readonly onPanResponderRelease?: (event: unknown, gesture: RNGestureState) => void;
+    readonly onPanResponderTerminate?: (event: unknown, gesture: RNGestureState) => void;
+  }): { readonly panHandlers: Record<string, unknown> };
+}
+
+export interface RNAccessibilityInfoLike {
+  isReduceMotionEnabled?(): Promise<boolean>;
+}
+
+export interface RNBackHandlerLike {
+  addEventListener(
+    event: 'hardwareBackPress',
+    handler: () => boolean,
+  ): { readonly remove: () => void };
+}
+
 export interface RNPrimitives {
   readonly View: ComponentType<RNViewProps>;
   readonly Text: ComponentType<RNTextProps>;
@@ -114,6 +192,13 @@ export interface RNPrimitives {
   readonly ActivityIndicator: ComponentType<RNActivityIndicatorProps>;
   readonly Linking?: RNLinkingLike;
   readonly Platform?: RNPlatformLike;
+  // Optional platform services. Components degrade to static layouts when they are absent.
+  readonly KeyboardAvoidingView?: ComponentType<RNKeyboardAvoidingViewProps>;
+  readonly Animated?: RNAnimatedLike;
+  readonly PanResponder?: RNPanResponderLike;
+  readonly AccessibilityInfo?: RNAccessibilityInfoLike;
+  readonly BackHandler?: RNBackHandlerLike;
+  readonly StatusBar?: { readonly currentHeight?: number | null };
 }
 
 interface GlobalRuntimeShape {
@@ -137,6 +222,23 @@ export function isReactNativeRuntime(): boolean {
       g.__fbBatchedBridge ||
       g.RN$Bridgeless,
   );
+}
+
+// Metro supplies `require` to each module at bundle time; it is never a global.
+declare const require: ((id: string) => unknown) | undefined;
+
+/**
+ * Loads `react-native` with a literal `require` so Metro can see and bundle it. A computed
+ * `require(name)` is invisible to Metro and always misses on device.
+ */
+function loadReactNative(): Partial<RNPrimitives> | null {
+  try {
+    return typeof require === 'function'
+      ? (require('react-native') as Partial<RNPrimitives>)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -260,7 +362,7 @@ export function getDefaultRNPrimitives(): RNPrimitives {
   }
 
   if (isReactNativeRuntime()) {
-    const rn = loadOptionalModule<Partial<RNPrimitives>>('react-native');
+    const rn = loadReactNative();
     if (rn && rn.View && rn.Text) {
       cachedResolvedPrimitives = {
         View: rn.View,
@@ -273,6 +375,12 @@ export function getDefaultRNPrimitives(): RNPrimitives {
         ActivityIndicator: rn.ActivityIndicator ?? FALLBACK_RN_PRIMITIVES.ActivityIndicator,
         Linking: rn.Linking,
         Platform: rn.Platform ?? { OS: 'unknown' },
+        KeyboardAvoidingView: rn.KeyboardAvoidingView,
+        Animated: rn.Animated,
+        PanResponder: rn.PanResponder,
+        AccessibilityInfo: rn.AccessibilityInfo,
+        BackHandler: rn.BackHandler,
+        StatusBar: rn.StatusBar,
       };
       return cachedResolvedPrimitives;
     }
