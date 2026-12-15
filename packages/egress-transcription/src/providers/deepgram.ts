@@ -101,8 +101,11 @@ export class DeepgramSttProvider implements SttProvider {
     url.searchParams.set('smart_format', String(this.smartFormat));
     url.searchParams.set('punctuate', String(this.punctuate));
     url.searchParams.set('utterances', String(this.utterances));
-    if (input.languageHint) {
-      url.searchParams.set('language', input.languageHint);
+    const normalizedHint = input.languageHint?.trim();
+    if (normalizedHint && normalizedHint.toLowerCase() !== 'auto') {
+      url.searchParams.set('language', normalizedHint);
+    } else {
+      url.searchParams.set('detect_language', 'true');
     }
 
     const headers: Record<string, string> = {

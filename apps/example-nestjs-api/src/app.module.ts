@@ -25,6 +25,16 @@ import { VisitsService } from './visits.service.js';
 const TELEMED_MEDIA_PLANE = Symbol.for('TELEMED_MEDIA_PLANE');
 const TELEMED_EGRESS_CLEANUP = Symbol.for('TELEMED_EGRESS_CLEANUP');
 
+export function resolveDefaultLanguageHint(
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const raw = env.STT_LANGUAGE_HINT?.trim();
+  if (!raw || raw.toLowerCase() === 'auto') {
+    return undefined;
+  }
+  return raw;
+}
+
 /**
  * Resolves the configured Speech-to-Text provider in priority order:
  * 1. `DEEPGRAM_API_KEY` -> Deepgram (`nova-3-medical` by default)
@@ -45,12 +55,20 @@ export function createConfiguredSttProvider(
   const openAiKey = env.OPENAI_API_KEY?.trim();
   const whisperBaseUrl = env.WHISPER_BASE_URL?.trim();
   if (openAiKey || whisperBaseUrl) {
+    const parsedTimeout = Number.parseInt(env.WHISPER_TIMEOUT_MS?.trim() ?? '', 10);
+    const timeoutMs =
+      Number.isFinite(parsedTimeout) && parsedTimeout > 0
+        ? parsedTimeout
+        : whisperBaseUrl
+          ? 300_000
+          : 120_000;
     return createOpenAIWhisperSttProvider({
       apiKey: openAiKey || 'local',
       baseUrl: whisperBaseUrl || 'https://api.openai.com/v1',
       model:
         env.WHISPER_MODEL?.trim() ||
-        (whisperBaseUrl ? 'Systran/faster-whisper-tiny' : 'whisper-1'),
+        (whisperBaseUrl ? 'Systran/faster-whisper-small' : 'whisper-1'),
+      timeoutMs,
     });
   }
 
@@ -217,9 +235,10 @@ class MediaPlaneModule implements OnModuleDestroy {
         }
 
         const sttProvider = createConfiguredSttProvider();
+        const defaultLanguageHint = resolveDefaultLanguageHint();
         const rawTranscription = createTranscriptionPipeline({
           sttProvider,
-          defaultLanguageHint: process.env.STT_LANGUAGE_HINT?.trim() || 'en',
+          ...(defaultLanguageHint ? { defaultLanguageHint } : {}),
         });
 
         const transcription: TranscriptionPipelineDriver = {

@@ -28,7 +28,7 @@ const SECTIONS = [
 ] as const;
 
 const POLL_INTERVAL_MS = 3_000;
-const POLL_TIMEOUT_MS = 90_000;
+const POLL_TIMEOUT_MS = 180_000;
 
 function isProcessingStatus(status: VisitSummaryStatus | undefined): boolean {
   return status === 'recording' || status === 'composing' || status === 'transcribing';
@@ -310,7 +310,11 @@ function TranscriptSection({
                 </div>
                 <div className="tm-transcript__turns">
                   {group.segments.map((seg, idx) => (
-                    <p key={seg.id ?? `${group.id}-${idx}`} className="tm-transcript__text">
+                    <p
+                      key={seg.id ?? `${group.id}-${idx}`}
+                      className="tm-transcript__text"
+                      dir="auto"
+                    >
                       {seg.text}
                     </p>
                   ))}
@@ -319,7 +323,9 @@ function TranscriptSection({
             ))}
           </ol>
         ) : (
-          <pre className="tm-transcript__raw">{fullText}</pre>
+          <pre className="tm-transcript__raw" dir="auto">
+            {fullText}
+          </pre>
         )}
       </div>
     </details>
@@ -446,7 +452,12 @@ function SoapSummary({ ctx }: PluginComponentProps): ReactNode {
         {summary?.provider === 'mock' ? (
           <span className="meet-pill meet-pill--muted">Sample transcript</span>
         ) : summary?.provider ? (
-          <span className="meet-pill meet-pill--success">{summary.provider}</span>
+          <span style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+            {summary.language && (
+              <span className="meet-pill meet-pill--muted">{summary.language.toUpperCase()}</span>
+            )}
+            <span className="meet-pill meet-pill--success">{summary.provider}</span>
+          </span>
         ) : processing ? (
           <span className="meet-pill meet-pill--warning">{status}</span>
         ) : null}
@@ -487,7 +498,7 @@ function SoapSummary({ ctx }: PluginComponentProps): ReactNode {
             {SECTIONS.map(([label, key]) => (
               <div key={key}>
                 <dt>{label}</dt>
-                <dd>{summary[key]}</dd>
+                <dd dir="auto">{summary[key]}</dd>
               </div>
             ))}
           </dl>

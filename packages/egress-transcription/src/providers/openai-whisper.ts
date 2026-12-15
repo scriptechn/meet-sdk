@@ -145,8 +145,9 @@ export class OpenAIWhisperSttProvider implements SttProvider {
       form.append('response_format', 'json');
     }
 
-    if (input.languageHint) {
-      form.append('language', input.languageHint);
+    const normalizedHint = input.languageHint?.trim();
+    if (normalizedHint && normalizedHint.toLowerCase() !== 'auto') {
+      form.append('language', normalizedHint);
     }
     if (this.prompt) {
       form.append('prompt', this.prompt);

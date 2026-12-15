@@ -19,7 +19,7 @@ import {
   type WireEventFrame,
   type WireResponseFrame,
 } from '@scriptechn/meet-protocol';
-import { AppModule, createConfiguredSttProvider } from '../src/app.module.js';
+import { AppModule, createConfiguredSttProvider, resolveDefaultLanguageHint } from '../src/app.module.js';
 import { LocalStorageService } from '../src/storage.service.js';
 import { VisitsService } from '../src/visits.service.js';
 import { configureStaticWebUi } from '../src/web-static.js';
@@ -613,6 +613,9 @@ describe('Telemedicine NestJS API (apps/example-nestjs-api)', () => {
       }).name,
     ).toBe('openai-whisper');
     expect(createConfiguredSttProvider({}).name).toBe('mock');
+    expect(resolveDefaultLanguageHint({})).toBeUndefined();
+    expect(resolveDefaultLanguageHint({ STT_LANGUAGE_HINT: 'auto' })).toBeUndefined();
+    expect(resolveDefaultLanguageHint({ STT_LANGUAGE_HINT: ' ar ' })).toBe('ar');
 
     const app = await NestFactory.create<NestExpressApplication>(AppModule, {
       logger: false,

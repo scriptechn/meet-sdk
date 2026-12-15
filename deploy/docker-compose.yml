@@ -166,6 +166,8 @@ services:
       RECORDER_URL: ${RECORDER_URL:-http://host.docker.internal:3100}
       WHISPER_BASE_URL: ${WHISPER_BASE_URL:-}
       WHISPER_MODEL: ${WHISPER_MODEL:-}
+      WHISPER_TIMEOUT_MS: ${WHISPER_TIMEOUT_MS:-}
+      STT_LANGUAGE_HINT: ${STT_LANGUAGE_HINT:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
       DEEPGRAM_MODEL: ${DEEPGRAM_MODEL:-}
@@ -277,7 +279,7 @@ services:
     expose:
       - "8000"
     environment:
-      WHISPER__MODEL: ${WHISPER_MODEL:-Systran/faster-whisper-tiny}
+      WHISPER__MODEL: ${WHISPER_MODEL:-Systran/faster-whisper-small}
       WHISPER__INFERENCE_DEVICE: ${WHISPER_INFERENCE_DEVICE:-cpu}
       WHISPER__COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
     volumes:

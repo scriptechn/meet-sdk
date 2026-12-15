@@ -493,6 +493,70 @@ describe('Built-in STT Providers', () => {
     }
   });
 
+  test('omits language on Whisper and enables detect_language on Deepgram for auto-detect (Arabic/multilingual)', async () => {
+    const capturedForms: FormData[] = [];
+    const whisper = new OpenAIWhisperSttProvider({
+      baseUrl: 'http://whisper:8000/v1',
+      model: 'Systran/faster-whisper-small',
+      fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedForms.push(init?.body as FormData);
+        return new Response(
+          JSON.stringify({
+            language: 'ar',
+            segments: [{ start: 0.1, end: 2.3, text: 'مرحبا دكتور عندي صداع' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const arSegs = await whisper.transcribeTrack({
+      recordingId: 'rec-ar',
+      roomId: 'room-ar',
+      peerId: 'p-pat',
+      participantId: 'u-pat',
+      displayName: 'Patient',
+      trackOffsetMs: 0,
+      mimeType: 'audio/mp4',
+      audioBytes: new Uint8Array([1, 2, 3]),
+      languageHint: 'auto',
+    });
+    expect(capturedForms[0]?.get('language')).toBeNull();
+    expect(arSegs[0]?.language).toBe('ar');
+    expect(arSegs[0]?.text).toBe('مرحبا دكتور عندي صداع');
+
+    let dgUrl = '';
+    const dg = new DeepgramSttProvider({
+      apiKey: 'dg-key',
+      model: 'nova-3',
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        dgUrl = String(input);
+        return new Response(
+          JSON.stringify({
+            results: {
+              utterances: [{ start: 0, end: 1.5, transcript: 'السلام عليكم', confidence: 0.95 }],
+              channels: [{ detected_language: 'ar' }],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch,
+    });
+    await dg.transcribeTrack({
+      recordingId: 'rec-ar',
+      roomId: 'room-ar',
+      peerId: 'p-pat',
+      participantId: 'u-pat',
+      displayName: 'Patient',
+      trackOffsetMs: 0,
+      mimeType: 'audio/mp4',
+      audioBytes: new Uint8Array([1, 2, 3]),
+    });
+    const parsed = new URL(dgUrl);
+    expect(parsed.searchParams.get('language')).toBeNull();
+    expect(parsed.searchParams.get('detect_language')).toBe('true');
+  });
+
   test('parses real scriptechn/mediasoup-recorder:1 manifest.json (kind=mic, startT, userId/name/userType) and events.jsonl (t/at) with custom baseUrl Whisper STT', async () => {
     const storage = createTestMemoryStorage();
     const prefix = 'meet/visit-101/recordings/rec-real-v1';
