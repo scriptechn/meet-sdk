@@ -206,12 +206,13 @@ describe('S3StorageAdapter', () => {
     expect(uploadUrl.searchParams.get('X-Amz-Signature')).toBeTruthy();
     expect(uploadUrl.searchParams.get('X-Amz-Expires')).toBe('90');
     expect(upload.headers['Content-Type']).toBe('application/pdf');
-    expect(upload.headers['Content-Length']).toBe('4096');
+    expect(upload.headers['Content-Length']).toBeUndefined();
     expect(upload.headers['x-amz-server-side-encryption']).toBe('aws:kms');
     expect(upload.headers['x-amz-server-side-encryption-aws-kms-key-id']).toBe(
       'arn:aws:kms:us-east-1:111122223333:key/test-kms-key',
     );
-    expect(upload.headers['x-amz-meta-roomid']).toBe('room-99');
+    expect(uploadUrl.searchParams.get('x-amz-meta-roomid')).toBe('room-99');
+    expect(upload.headers['x-amz-meta-roomid']).toBeUndefined();
 
     const download = await adapter.createPresignedDownload({
       key: 'room-99/files/f-1/labs.pdf',

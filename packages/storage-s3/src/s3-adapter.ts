@@ -132,17 +132,34 @@ export function createS3StorageAdapter(config: S3StorageConfig): StorageAdapter 
 
       const headers: Record<string, string> = {
         'Content-Type': params.contentType,
-        'Content-Length': String(params.contentLength),
       };
 
+      // `@aws-sdk/s3-request-presigner` hoists `x-amz-meta-*` and `x-amz-server-side-encryption*`
+      // into query parameters by default. Only send them as HTTP headers if a custom presigner
+      // did NOT hoist them into the URL query string (sending duplicate unsigned `x-amz-*`
+      // headers causes strict S3-compatible servers like SeaweedFS to return 403 SignatureDoesNotMatch).
+      let hoistedParams: URLSearchParams | null = null;
+      try {
+        hoistedParams = new URL(uploadUrl).searchParams;
+      } catch {
+        hoistedParams = null;
+      }
+
       if (kmsKeyId) {
-        headers['x-amz-server-side-encryption'] = 'aws:kms';
-        headers['x-amz-server-side-encryption-aws-kms-key-id'] = kmsKeyId;
+        if (!hoistedParams?.has('x-amz-server-side-encryption')) {
+          headers['x-amz-server-side-encryption'] = 'aws:kms';
+        }
+        if (!hoistedParams?.has('x-amz-server-side-encryption-aws-kms-key-id')) {
+          headers['x-amz-server-side-encryption-aws-kms-key-id'] = kmsKeyId;
+        }
       }
 
       if (params.metadata) {
         for (const [k, v] of Object.entries(params.metadata)) {
-          headers[`x-amz-meta-${k.toLowerCase()}`] = v;
+          const headerName = `x-amz-meta-${k.toLowerCase()}`;
+          if (!hoistedParams?.has(headerName)) {
+            headers[headerName] = v;
+          }
         }
       }
 
