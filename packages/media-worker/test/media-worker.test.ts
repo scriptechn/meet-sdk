@@ -1,0 +1,687 @@
+import { describe, expect, test } from 'bun:test';
+import { EventEmitter } from 'node:events';
+import { MeetProtocolError, type MediaNodeHeartbeat } from '@scriptechn/meet-protocol';
+import {
+  DEFAULT_MEDIA_CODECS,
+  VIDEO_ORIENTATION_HEADER_EXTENSION_URI,
+  createEmbeddedMediaDriver,
+  createRemoteMediaDriver,
+  mediaNodeKey,
+  startMediaWorker,
+  type ConsumerLike,
+  type MediasoupEngineFactory,
+  type PlainTransportLike,
+  type ProducerLike,
+  type RedisCommandClientLike,
+  type RedisSubClientLike,
+  type RouterLike,
+  type WebRtcServerLike,
+  type WebRtcTransportLike,
+  type WorkerLike,
+} from '../src/index.js';
+
+/**
+ * Lightweight, spec-faithful mock mediasoup engine factory for fast deterministic tests.
+ * Tracks listener counts on every emitter to prove zero listener leaks.
+ */
+function createMockMediasoupFactory(): {
+  factory: MediasoupEngineFactory;
+  createdCodecs: unknown[][];
+  keyFrameRequests: string[];
+  preferredLayersCalls: Array<{ consumerId: string; spatialLayer: number; temporalLayer?: number }>;
+  priorityCalls: Array<{ consumerId: string; priority: number }>;
+  allEmitters: EventEmitter[];
+} {
+  let seq = 0;
+  const nextId = (prefix: string) => `${prefix}-${++seq}`;
+  const createdCodecs: unknown[][] = [];
+  const keyFrameRequests: string[] = [];
+  const preferredLayersCalls: Array<{
+    consumerId: string;
+    spatialLayer: number;
+    temporalLayer?: number;
+  }> = [];
+  const priorityCalls: Array<{ consumerId: string; priority: number }> = [];
+  const allEmitters: EventEmitter[] = [];
+
+  const trackEmitter = <T extends EventEmitter>(e: T): T => {
+    allEmitters.push(e);
+    return e;
+  };
+
+  const factory: MediasoupEngineFactory = {
+    async createWorker() {
+      const workerEmitter = trackEmitter(new EventEmitter());
+      const workerObserver = trackEmitter(new EventEmitter());
+      let workerClosed = false;
+
+      const worker: WorkerLike = Object.assign(workerEmitter, {
+        pid: 1000 + seq,
+        get closed() {
+          return workerClosed;
+        },
+        observer: workerObserver,
+        async createWebRtcServer() {
+          const srvEmitter = trackEmitter(new EventEmitter());
+          const srvObserver = trackEmitter(new EventEmitter());
+          let srvClosed = false;
+          const server: WebRtcServerLike = Object.assign(srvEmitter, {
+            id: nextId('wsrv'),
+            get closed() {
+              return srvClosed;
+            },
+            observer: srvObserver,
+            close() {
+              if (srvClosed) return;
+              srvClosed = true;
+              srvObserver.emit('close');
+            },
+          });
+          return server;
+        },
+        async createRouter(options: { mediaCodecs: unknown[] }) {
+          createdCodecs.push(options.mediaCodecs);
+          const routerEmitter = trackEmitter(new EventEmitter());
+          const routerObserver = trackEmitter(new EventEmitter());
+          let routerClosed = false;
+          const routerProducers = new Map<string, ProducerLike>();
+
+          const rtpCapabilities: Record<string, unknown> = {
+            codecs: options.mediaCodecs,
+            headerExtensions: [
+              {
+                kind: 'video',
+                uri: VIDEO_ORIENTATION_HEADER_EXTENSION_URI,
+                preferredId: 4,
+                preferredEncrypt: false,
+                direction: 'sendrecv',
+              },
+              {
+                kind: 'audio',
+                uri: 'urn:ietf:params:rtp-hdrext:ssrc-audio-level',
+                preferredId: 10,
+                preferredEncrypt: false,
+                direction: 'sendrecv',
+              },
+            ],
+          };
+
+          const makeProducer = (
+            kind: 'audio' | 'video',
+            appData: Record<string, unknown>,
+            forcedId?: string,
+          ): ProducerLike => {
+            const pEmitter = trackEmitter(new EventEmitter());
+            const pObserver = trackEmitter(new EventEmitter());
+            let pClosed = false;
+            let pPaused = false;
+            const pid = forcedId ?? nextId('prod');
+            const producer: ProducerLike = Object.assign(pEmitter, {
+              id: pid,
+              kind,
+              get closed() {
+                return pClosed;
+              },
+              get paused() {
+                return pPaused;
+              },
+              appData,
+              observer: pObserver,
+              async pause() {
+                pPaused = true;
+              },
+              async resume() {
+                pPaused = false;
+              },
+              close() {
+                if (pClosed) return;
+                pClosed = true;
+                routerProducers.delete(pid);
+                pObserver.emit('close');
+              },
+            });
+            routerProducers.set(pid, producer);
+            return producer;
+          };
+
+          const makeConsumer = (producerId: string, paused = true): ConsumerLike => {
+            const cEmitter = trackEmitter(new EventEmitter());
+            const cObserver = trackEmitter(new EventEmitter());
+            let cClosed = false;
+            const producer = routerProducers.get(producerId);
+            const cid = nextId('cons');
+            const consumer: ConsumerLike = Object.assign(cEmitter, {
+              id: cid,
+              producerId,
+              kind: producer?.kind ?? 'video',
+              rtpParameters: {
+                codecs: [{ mimeType: producer?.kind === 'audio' ? 'audio/opus' : 'video/VP8' }],
+                encodings: [{ ssrc: 12345 }],
+              },
+              type: 'simulcast',
+              get closed() {
+                return cClosed;
+              },
+              producerPaused: producer?.paused ?? paused,
+              observer: cObserver,
+              async pause() {},
+              async resume() {},
+              async setPreferredLayers(layers: { spatialLayer: number; temporalLayer?: number }) {
+                preferredLayersCalls.push({ consumerId: cid, ...layers });
+              },
+              async setPriority(priority: number) {
+                priorityCalls.push({ consumerId: cid, priority });
+              },
+              async requestKeyFrame() {
+                keyFrameRequests.push(cid);
+              },
+              close() {
+                if (cClosed) return;
+                cClosed = true;
+                cObserver.emit('close');
+              },
+            });
+            return consumer;
+          };
+
+          const router: RouterLike = Object.assign(routerEmitter, {
+            id: nextId('rtr'),
+            get closed() {
+              return routerClosed;
+            },
+            rtpCapabilities,
+            observer: routerObserver,
+            canConsume({ producerId }: { producerId: string }) {
+              return routerProducers.has(producerId);
+            },
+            async createWebRtcTransport() {
+              const tEmitter = trackEmitter(new EventEmitter());
+              const tObserver = trackEmitter(new EventEmitter());
+              let tClosed = false;
+              const transport: WebRtcTransportLike = Object.assign(tEmitter, {
+                id: nextId('wtr'),
+                get closed() {
+                  return tClosed;
+                },
+                iceParameters: { usernameFragment: 'ufrag1', password: 'pwd1' },
+                iceCandidates: [{ ip: '127.0.0.1', port: 40000, protocol: 'udp' }],
+                dtlsParameters: { role: 'auto', fingerprints: [] },
+                observer: tObserver,
+                async connect() {},
+                async restartIce() {
+                  return { usernameFragment: 'ufrag2', password: 'pwd2' };
+                },
+                async produce(params: {
+                  kind: 'audio' | 'video';
+                  rtpParameters: Record<string, unknown>;
+                  appData?: Record<string, unknown>;
+                }) {
+                  return makeProducer(params.kind, params.appData ?? {});
+                },
+                async consume(params: { producerId: string; paused?: boolean }) {
+                  return makeConsumer(params.producerId, params.paused);
+                },
+                close() {
+                  if (tClosed) return;
+                  tClosed = true;
+                  tObserver.emit('close');
+                },
+              });
+              return transport;
+            },
+            async createPlainTransport(opts: { enableSrtp?: boolean; rtcpMux?: boolean }) {
+              const tEmitter = trackEmitter(new EventEmitter());
+              const tObserver = trackEmitter(new EventEmitter());
+              let tClosed = false;
+              const port = 45000 + seq;
+              const transport: PlainTransportLike = Object.assign(tEmitter, {
+                id: nextId('ptr'),
+                get closed() {
+                  return tClosed;
+                },
+                tuple: { localAddress: '10.0.0.5', localPort: port },
+                ...(opts.rtcpMux ? {} : { rtcpTuple: { localAddress: '10.0.0.5', localPort: port + 1 } }),
+                ...(opts.enableSrtp
+                  ? { srtpParameters: { cryptoSuite: 'AES_CM_128_HMAC_SHA1_80', keyBase64: 'AAAA' } }
+                  : {}),
+                observer: tObserver,
+                async connect() {},
+                async produce(params: {
+                  kind: 'audio' | 'video';
+                  rtpParameters: Record<string, unknown>;
+                  appData?: Record<string, unknown>;
+                }) {
+                  return makeProducer(params.kind, params.appData ?? {});
+                },
+                async consume(params: { producerId: string; paused?: boolean }) {
+                  return makeConsumer(params.producerId, params.paused);
+                },
+                close() {
+                  if (tClosed) return;
+                  tClosed = true;
+                  tObserver.emit('close');
+                },
+              });
+              return transport;
+            },
+            async pipeToRouter(opts: { producerId: string; router: RouterLike; keepId?: boolean }) {
+              const orig = routerProducers.get(opts.producerId);
+              if (!orig) throw new Error('Producer not found on source router');
+              // Create piped producer directly on target router via temporary plain transport or direct hook
+              const tempTransport = await opts.router.createPlainTransport({
+                listenInfo: { protocol: 'udp', ip: '127.0.0.1' },
+                rtcpMux: true,
+              });
+              const pipeProducer = await tempTransport.produce({
+                kind: orig.kind,
+                rtpParameters: {},
+                appData: { pipedFrom: opts.producerId },
+              });
+              return { pipeProducer };
+            },
+            close() {
+              if (routerClosed) return;
+              routerClosed = true;
+              routerObserver.emit('close');
+            },
+          });
+
+          return router;
+        },
+        close() {
+          if (workerClosed) return;
+          workerClosed = true;
+          workerObserver.emit('close');
+        },
+      });
+      return worker;
+    },
+  };
+
+  return {
+    factory,
+    createdCodecs,
+    keyFrameRequests,
+    preferredLayersCalls,
+    priorityCalls,
+    allEmitters,
+  };
+}
+
+/**
+ * In-memory Redis mock supporting key TTLs, scan/mget, and pub/sub channels.
+ */
+class InMemoryRedisBroker {
+  readonly kv = new Map<string, { value: string; expiresAt: number }>();
+  private readonly subs = new Map<string, Set<(channel: string, message: string) => void>>();
+
+  private getLive(key: string): string | null {
+    const entry = this.kv.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      this.kv.delete(key);
+      return null;
+    }
+    return entry.value;
+  }
+
+  createCommandClient(): RedisCommandClientLike {
+    return {
+      setex: async (key, seconds, value) => {
+        this.kv.set(key, { value, expiresAt: Date.now() + seconds * 1000 });
+        return 'OK';
+      },
+      del: async (...keys) => {
+        let count = 0;
+        for (const k of keys) {
+          if (this.kv.delete(k)) count += 1;
+        }
+        return count;
+      },
+      get: async (key) => this.getLive(key),
+      mget: async (...keys) => keys.map((k) => this.getLive(k)),
+      scan: async (_cursor, ...args) => {
+        const matchIdx = args.indexOf('MATCH');
+        const pattern = matchIdx >= 0 ? String(args[matchIdx + 1] ?? '*') : '*';
+        const prefix = pattern.endsWith('*') ? pattern.slice(0, -1) : pattern;
+        const matched: string[] = [];
+        for (const key of Array.from(this.kv.keys())) {
+          if (this.getLive(key) !== null && key.startsWith(prefix)) {
+            matched.push(key);
+          }
+        }
+        return ['0', matched];
+      },
+      publish: async (channel, message) => {
+        const listeners = this.subs.get(channel);
+        if (!listeners) return 0;
+        for (const fn of Array.from(listeners)) {
+          queueMicrotask(() => fn(channel, message));
+        }
+        return listeners.size;
+      },
+    };
+  }
+
+  createSubClient(): RedisSubClientLike {
+    const localChannels = new Set<string>();
+    const localHandlers = new Set<(channel: string, message: string) => void>();
+
+    const dispatch = (channel: string, message: string) => {
+      if (!localChannels.has(channel)) return;
+      for (const fn of Array.from(localHandlers)) {
+        fn(channel, message);
+      }
+    };
+
+    return {
+      subscribe: async (...channels) => {
+        for (const ch of channels) {
+          localChannels.add(ch);
+          let set = this.subs.get(ch);
+          if (!set) {
+            set = new Set();
+            this.subs.set(ch, set);
+          }
+          set.add(dispatch);
+        }
+      },
+      unsubscribe: async (...channels) => {
+        for (const ch of channels) {
+          localChannels.delete(ch);
+          this.subs.get(ch)?.delete(dispatch);
+        }
+      },
+      on: (_event, listener) => {
+        localHandlers.add(listener);
+      },
+      off: (_event, listener) => {
+        localHandlers.delete(listener);
+      },
+    };
+  }
+}
+
+describe('EmbeddedMediaDriver', () => {
+  test('full SFU lifecycle preserves urn:3gpp:video-orientation and leaves zero leaked maps or listeners', async () => {
+    const mock = createMockMediasoupFactory();
+    const driver = createEmbeddedMediaDriver({
+      nodeId: 'embedded-1',
+      region: 'eu-central',
+      announcedIp: '198.51.100.10',
+      numWorkers: 2,
+      engineFactory: mock.factory,
+    });
+
+    const healthy = await driver.listHealthyNodes('eu-central');
+    expect(healthy).toHaveLength(1);
+    expect(healthy[0]?.nodeId).toBe('embedded-1');
+    expect(healthy[0]?.status).toBe('ready');
+
+    // Create router & verify codecs + urn:3gpp:video-orientation preservation
+    const { nodeId, routerId, rtpCapabilities } = await driver.createRouter({ roomId: 'room-1' });
+    expect(nodeId).toBe('embedded-1');
+
+    const headerExts = rtpCapabilities.headerExtensions as Array<{ uri: string }>;
+    expect(headerExts.some((h) => h.uri === VIDEO_ORIENTATION_HEADER_EXTENSION_URI)).toBe(true);
+
+    const fetchedCaps = await driver.getRouterRtpCapabilities({ nodeId, routerId });
+    const fetchedExts = fetchedCaps.headerExtensions as Array<{ uri: string }>;
+    expect(fetchedExts.some((h) => h.uri === VIDEO_ORIENTATION_HEADER_EXTENSION_URI)).toBe(true);
+    expect(mock.createdCodecs[0]).toHaveLength(DEFAULT_MEDIA_CODECS.length);
+
+    // WebRTC transport send + recv + connect + restartIce
+    const sendT = await driver.createWebRtcTransport({
+      nodeId,
+      routerId,
+      peerId: 'peer-a',
+      direction: 'send',
+    });
+    await driver.connectWebRtcTransport({ nodeId, transportId: sendT.id, dtlsParameters: {} });
+    const newIce = await driver.restartIce({ nodeId, transportId: sendT.id });
+    expect(newIce.usernameFragment).toBe('ufrag2');
+
+    const recvT = await driver.createWebRtcTransport({
+      nodeId,
+      routerId,
+      peerId: 'peer-b',
+      direction: 'recv',
+      forceTcp: true,
+    });
+    await driver.connectWebRtcTransport({ nodeId, transportId: recvT.id, dtlsParameters: {} });
+
+    // Produce + pause/resume
+    const { producerId } = await driver.produce({
+      nodeId,
+      transportId: sendT.id,
+      kind: 'video',
+      source: 'webcam',
+      rtpParameters: {},
+    });
+    await driver.pauseProducer({ nodeId, producerId });
+    await driver.resumeProducer({ nodeId, producerId });
+
+    // Consume + pause/resume + layers + priority + keyframe
+    const consumer = await driver.consume({
+      nodeId,
+      routerId,
+      transportId: recvT.id,
+      producerId,
+      rtpCapabilities,
+      paused: true,
+    });
+    await driver.resumeConsumer({ nodeId, consumerId: consumer.id });
+    await driver.pauseConsumer({ nodeId, consumerId: consumer.id });
+    await driver.setConsumerPreferredLayers({
+      nodeId,
+      consumerId: consumer.id,
+      spatialLayer: 2,
+      temporalLayer: 1,
+    });
+    await driver.setConsumerPriority({ nodeId, consumerId: consumer.id, priority: 200 });
+    await driver.requestConsumerKeyFrame({ nodeId, consumerId: consumer.id });
+
+    expect(mock.preferredLayersCalls).toEqual([
+      { consumerId: consumer.id, spatialLayer: 2, temporalLayer: 1 },
+    ]);
+    expect(mock.priorityCalls).toEqual([{ consumerId: consumer.id, priority: 200 }]);
+    expect(mock.keyFrameRequests).toEqual([consumer.id]);
+
+    // PlainTransport + connect
+    const plain = await driver.createPlainTransport({
+      nodeId,
+      routerId,
+      enableSrtp: false,
+      rtcpMux: false,
+      comedia: false,
+    });
+    expect(plain.port).toBeGreaterThan(0);
+    expect(plain.rtcpPort).toBeGreaterThan(0);
+    await driver.connectPlainTransport({
+      nodeId,
+      transportId: plain.id,
+      ip: '10.0.0.99',
+      port: 50000,
+      rtcpPort: 50001,
+    });
+
+    // Verify resources tracked before close
+    const midStats = driver.getStats();
+    expect(midStats.routers).toBe(1);
+    expect(midStats.transports).toBe(3);
+    expect(midStats.producers).toBe(1);
+    expect(midStats.consumers).toBe(1);
+    expect(midStats.activeListeners).toBeGreaterThan(0);
+
+    // Close router cascades all transports, producers, consumers and removes their listeners
+    await driver.closeRouter({ nodeId, routerId });
+    const postRouterStats = driver.getStats();
+    expect(postRouterStats.routers).toBe(0);
+    expect(postRouterStats.transports).toBe(0);
+    expect(postRouterStats.producers).toBe(0);
+    expect(postRouterStats.consumers).toBe(0);
+
+    // Close driver completely -> ZERO workers, ZERO maps, ZERO listeners
+    await driver.close();
+    const finalStats = driver.getStats();
+    expect(finalStats).toEqual({
+      workers: 0,
+      routers: 0,
+      transports: 0,
+      producers: 0,
+      consumers: 0,
+      activeListeners: 0,
+    });
+
+    const totalEmitterListeners = mock.allEmitters.reduce(
+      (sum, e) => sum + e.eventNames().reduce((s, name) => s + e.listenerCount(name), 0),
+      0,
+    );
+    expect(totalEmitterListeners).toBe(0);
+  });
+
+  test('drain() excludes node from listHealthyNodes and rejects new routers while allowing active calls', async () => {
+    const mock = createMockMediasoupFactory();
+    const driver = createEmbeddedMediaDriver({
+      nodeId: 'embedded-drain',
+      engineFactory: mock.factory,
+    });
+
+    const { nodeId, routerId } = await driver.createRouter({ roomId: 'active-room' });
+    const sendT = await driver.createWebRtcTransport({
+      nodeId,
+      routerId,
+      peerId: 'p1',
+      direction: 'send',
+    });
+
+    driver.drain();
+    expect(driver.getStatus()).toBe('draining');
+    expect(await driver.listHealthyNodes()).toEqual([]);
+
+    // New rooms rejected
+    await expect(driver.createRouter({ roomId: 'new-room' })).rejects.toThrow(MeetProtocolError);
+
+    // Existing room continues working cleanly until finished
+    const { producerId } = await driver.produce({
+      nodeId,
+      transportId: sendT.id,
+      kind: 'audio',
+      source: 'mic',
+      rtpParameters: {},
+    });
+    expect(producerId).toBeTruthy();
+
+    await driver.closeRouter({ nodeId, routerId });
+    await driver.close();
+  });
+});
+
+describe('RemoteMediaDriver <-> MediaWorkerNode Redis RPC', () => {
+  test('full RPC round-trip, region/load placement, drain exclusion, cross-node piping, timeout, and node-loss detection', async () => {
+    const broker = new InMemoryRedisBroker();
+    const mockA = createMockMediasoupFactory();
+    const mockB = createMockMediasoupFactory();
+
+    const nodeA = await startMediaWorker({
+      nodeId: 'node-eu-1',
+      region: 'eu-central',
+      announcedIp: '10.1.0.1',
+      numWorkers: 1,
+      engineFactory: mockA.factory,
+      redis: broker.createCommandClient(),
+      subRedis: broker.createSubClient(),
+      heartbeatIntervalMs: 60_000,
+      heartbeatTtlSeconds: 10,
+    });
+
+    const nodeB = await startMediaWorker({
+      nodeId: 'node-us-1',
+      region: 'us-east',
+      announcedIp: '10.2.0.1',
+      numWorkers: 1,
+      engineFactory: mockB.factory,
+      redis: broker.createCommandClient(),
+      subRedis: broker.createSubClient(),
+      heartbeatIntervalMs: 60_000,
+      heartbeatTtlSeconds: 10,
+    });
+
+    // Simulate node-eu-1 having lower CPU load by adjusting heartbeat directly
+    const hbRaw = await broker.createCommandClient().get(mediaNodeKey('node-us-1'));
+    const hbUs = JSON.parse(hbRaw!) as MediaNodeHeartbeat;
+    await broker
+      .createCommandClient()
+      .setex(mediaNodeKey('node-us-1'), 10, JSON.stringify({ ...hbUs, cpuLoad: 0.75 }));
+
+    const driver = await createRemoteMediaDriver({
+      redis: broker.createCommandClient(),
+      subRedis: broker.createSubClient(),
+      rpcTimeoutMs: 200,
+      heartbeatPollIntervalMs: 0,
+    });
+
+    const lostNodes: string[] = [];
+    const unsubscribeLost = driver.onNodeLost!((id) => lostNodes.push(id));
+
+    // Region-preferred placement
+    const routerUs = await driver.createRouter({ roomId: 'room-us', region: 'us-east' });
+    expect(routerUs.nodeId).toBe('node-us-1');
+
+    const routerEu = await driver.createRouter({ roomId: 'room-eu', region: 'eu-central' });
+    expect(routerEu.nodeId).toBe('node-eu-1');
+
+    // Produce on EU node and pipe across nodes to US node!
+    const euTransport = await driver.createWebRtcTransport({
+      nodeId: routerEu.nodeId,
+      routerId: routerEu.routerId,
+      peerId: 'doc-1',
+      direction: 'send',
+    });
+    const { producerId } = await driver.produce({
+      nodeId: routerEu.nodeId,
+      transportId: euTransport.id,
+      kind: 'audio',
+      source: 'mic',
+      rtpParameters: {},
+    });
+
+    const piped = await driver.pipeProducerToRouter({
+      sourceNodeId: routerEu.nodeId,
+      sourceRouterId: routerEu.routerId,
+      targetNodeId: routerUs.nodeId,
+      targetRouterId: routerUs.routerId,
+      producerId,
+    });
+    expect(piped.pipedProducerId).toBeTruthy();
+
+    // Drain node-eu-1 -> immediately excluded from listHealthyNodes while active router finishes
+    await nodeA.drain();
+    const healthyAfterDrain = await driver.listHealthyNodes();
+    expect(healthyAfterDrain.map((n) => n.nodeId)).toEqual(['node-us-1']);
+
+    const drainPromise = nodeA.waitForDrain(2000);
+    await driver.closeRouter({ nodeId: routerEu.nodeId, routerId: routerEu.routerId });
+    expect(await drainPromise).toBe(true);
+
+    // Timeout handling against a non-existent/unresponsive node
+    try {
+      await driver.createRouter({ nodeId: 'node-dead-999', roomId: 'room-timeout' });
+      expect.unreachable('expected MEDIA_WORKER_TIMEOUT');
+    } catch (err) {
+      expect(err).toBeInstanceOf(MeetProtocolError);
+      expect((err as MeetProtocolError).code).toBe('MEDIA_WORKER_TIMEOUT');
+    }
+
+    // Simulate node-us-1 TTL expiration -> triggers onNodeLost!
+    await broker.createCommandClient().del(mediaNodeKey('node-us-1'));
+    const lost = await driver.checkNodesNow();
+    expect(lost).toEqual(['node-us-1']);
+    expect(lostNodes).toEqual(['node-us-1']);
+
+    unsubscribeLost();
+    await driver.close();
+    await nodeA.close();
+    await nodeB.close();
+  });
+});

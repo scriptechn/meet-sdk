@@ -1,0 +1,19 @@
+{
+  "name": "@scriptechn/meet-egress-recorder",
+  "version": "0.1.0",
+  "description": "Multi-sink recording egress plugin speaking scriptechn/mediasoup-recorder protocol.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/"
+  },
+  "dependencies": {
+    "@scriptechn/meet-protocol": "workspace:*",
+    "ioredis": "^5.6.0",
+    "socket.io-client": "^4.8.1"
+  }
+}

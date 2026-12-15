@@ -1,0 +1,589 @@
+import {
+  ChatMessageSchema,
+  EncryptedEnvelopeSchema,
+  decryptEnvelope,
+  encryptEnvelope,
+  type ChatMessage,
+  type EncryptedEnvelope,
+  type PresignedDownloadResult,
+  type PresignedUploadResult,
+} from '@scriptechn/meet-protocol';
+import type { SignalingTransport } from './transport.js';
+import type { FileUploadEntry, MeetStateStore } from './state.js';
+
+export type UploadBinaryData = Blob | ArrayBuffer | Uint8Array;
+
+export interface CustomUploadInput {
+  readonly name: string;
+  readonly type: string;
+  readonly size: number;
+  readonly data: UploadBinaryData;
+  readonly sha256?: string;
+}
+
+/**
+ * Accepts either a standard Web `File` (Blob with name/type/size) or a portable
+ * descriptor usable in React Native, Bun, Node, and tests.
+ */
+export type UploadInput = CustomUploadInput | (Blob & { readonly name: string; readonly sha256?: string });
+
+export interface FileUploadTransportParams {
+  readonly url: string;
+  readonly method: 'PUT';
+  readonly headers: Record<string, string>;
+  readonly body: UploadBinaryData;
+  readonly signal: AbortSignal;
+  readonly onProgress: (loadedBytes: number, totalBytes: number) => void;
+}
+
+export type FileUploader = (params: FileUploadTransportParams) => Promise<void>;
+
+export interface UploadFileOptions {
+  onProgress?: (progress: number, loadedBytes: number, totalBytes: number) => void;
+}
+
+export interface UploadedFileResult {
+  readonly uploadId: string;
+  readonly fileId: string;
+  readonly storageKey: string;
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly size: number;
+  readonly cancel: () => void;
+}
+
+export interface UploadHandle extends PromiseLike<UploadedFileResult> {
+  readonly uploadId: string;
+  /** Populated once `chat.requestUpload` resolves with the server-issued `fileId`. */
+  readonly fileId: string | undefined;
+  readonly promise: Promise<UploadedFileResult>;
+  cancel(): void;
+}
+
+export interface SendChatMessageOptions {
+  text?: string;
+  files?: readonly UploadInput[];
+  attachmentIds?: readonly string[];
+  clientMessageId?: string;
+  onUploadProgress?: (fileIndex: number, progress: number) => void;
+}
+
+export interface ChatCryptoContext {
+  readonly key: CryptoKey;
+  readonly kid: string;
+  readonly roomId: string;
+}
+
+export class UploadCancelledError extends Error {
+  readonly code = 'UPLOAD_CANCELLED';
+
+  constructor(message = 'File upload cancelled') {
+    super(message);
+    this.name = 'UploadCancelledError';
+  }
+}
+
+interface XhrLike {
+  upload?: {
+    onprogress: ((ev: { lengthComputable?: boolean; loaded: number; total: number }) => void) | null;
+  };
+  status: number;
+  statusText: string;
+  onload: (() => void) | null;
+  onerror: (() => void) | null;
+  onabort: (() => void) | null;
+  open(method: string, url: string, async?: boolean): void;
+  setRequestHeader(name: string, value: string): void;
+  send(body?: unknown): void;
+  abort(): void;
+}
+
+function normalizeUploadInput(input: UploadInput): CustomUploadInput {
+  if ('data' in input) {
+    return input;
+  }
+  return {
+    name: input.name || 'attachment',
+    type: input.type || 'application/octet-stream',
+    size: input.size,
+    data: input,
+    sha256: input.sha256,
+  };
+}
+
+function isAbortError(err: unknown): boolean {
+  if (err instanceof UploadCancelledError) {
+    return true;
+  }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Default S3 presigned-PUT uploader. Uses XMLHttpRequest when available (for granular
+ * upload progress in browsers and React Native) and falls back to `fetch` in Bun/Node.
+ */
+export const defaultFileUploader: FileUploader = async ({
+  url,
+  method,
+  headers,
+  body,
+  signal,
+  onProgress,
+}) => {
+  if (signal.aborted) {
+    throw new UploadCancelledError();
+  }
+
+  const totalBytes =
+    body instanceof Uint8Array
+      ? body.byteLength
+      : body instanceof ArrayBuffer
+        ? body.byteLength
+        : body.size;
+
+  const XhrCtor = (globalThis as { XMLHttpRequest?: new () => XhrLike }).XMLHttpRequest;
+  if (XhrCtor) {
+    await new Promise<void>((resolve, reject) => {
+      const xhr = new XhrCtor();
+      let settled = false;
+
+      const cleanup = () => {
+        signal.removeEventListener('abort', handleAbort);
+        xhr.onload = null;
+        xhr.onerror = null;
+        xhr.onabort = null;
+        if (xhr.upload) {
+          xhr.upload.onprogress = null;
+        }
+      };
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+
+      const handleAbort = () => {
+        try {
+          xhr.abort();
+        } catch {
+          // Ignore abort errors
+        }
+        finish(new UploadCancelledError());
+      };
+
+      signal.addEventListener('abort', handleAbort, { once: true });
+
+      xhr.open(method, url, true);
+      for (const [k, v] of Object.entries(headers)) {
+        xhr.setRequestHeader(k, v);
+      }
+
+      if (xhr.upload) {
+        xhr.upload.onprogress = (ev) => {
+          const total = ev.lengthComputable && ev.total > 0 ? ev.total : totalBytes;
+          onProgress(ev.loaded, total);
+        };
+      }
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress(totalBytes, totalBytes);
+          finish();
+        } else {
+          finish(new Error(`S3 upload failed with HTTP ${xhr.status} ${xhr.statusText}`.trim()));
+        }
+      };
+
+      xhr.onerror = () => finish(new Error('S3 upload network error'));
+      xhr.onabort = () => finish(new UploadCancelledError());
+
+      xhr.send(body);
+    });
+    return;
+  }
+
+  // Fallback to standard fetch (Bun, Node 22+, Edge runtimes)
+  onProgress(0, totalBytes);
+  const fetchBody: BodyInit =
+    body instanceof Uint8Array
+      ? new Uint8Array(body)
+      : body;
+  const response = await fetch(url, {
+    method,
+    headers,
+    body: fetchBody,
+    signal,
+  });
+
+  if (!response.ok) {
+    throw new Error(`S3 upload failed with HTTP ${response.status} ${response.statusText}`.trim());
+  }
+  onProgress(totalBytes, totalBytes);
+};
+
+export interface MeetChatClientDeps {
+  readonly transport: SignalingTransport;
+  readonly store: MeetStateStore;
+  readonly getCryptoContext: () => ChatCryptoContext | null;
+  readonly getRoomId: () => string | null;
+  readonly uploader?: FileUploader;
+}
+
+export class MeetChatClient {
+  private readonly transport: SignalingTransport;
+  private readonly store: MeetStateStore;
+  private readonly getCryptoContext: () => ChatCryptoContext | null;
+  private readonly getRoomId: () => string | null;
+  private readonly uploader: FileUploader;
+
+  private uploadCounter = 0;
+  private readonly activeControllers = new Map<string, AbortController>();
+
+  constructor(deps: MeetChatClientDeps) {
+    this.transport = deps.transport;
+    this.store = deps.store;
+    this.getCryptoContext = deps.getCryptoContext;
+    this.getRoomId = deps.getRoomId;
+    this.uploader = deps.uploader ?? defaultFileUploader;
+  }
+
+  uploadFile(input: UploadInput, options?: UploadFileOptions): UploadHandle {
+    const file = normalizeUploadInput(input);
+    const uploadId = `upl_${++this.uploadCounter}_${Math.random().toString(36).slice(2, 8)}`;
+    const controller = new AbortController();
+    this.activeControllers.set(uploadId, controller);
+
+    let resolvedFileId: string | undefined;
+    let cancelled = false;
+
+    const patchUpload = (patch: Partial<FileUploadEntry>) => {
+      this.store.setState((prev) => {
+        const existing = prev.uploads[uploadId];
+        if (!existing) {
+          return prev;
+        }
+        return {
+          ...prev,
+          uploads: {
+            ...prev.uploads,
+            [uploadId]: {
+              ...existing,
+              ...patch,
+            },
+          },
+        };
+      });
+    };
+
+    const cancel = () => {
+      if (cancelled) {
+        return;
+      }
+      cancelled = true;
+      patchUpload({ status: 'cancelled', error: 'Cancelled' });
+      controller.abort();
+      this.activeControllers.delete(uploadId);
+    };
+
+    this.store.setState((prev) => ({
+      ...prev,
+      uploads: {
+        ...prev.uploads,
+        [uploadId]: {
+          uploadId,
+          fileName: file.name,
+          mimeType: file.type,
+          size: file.size,
+          progress: 0,
+          loadedBytes: 0,
+          status: 'pending',
+          cancel,
+        },
+      },
+    }));
+
+    const promise = (async (): Promise<UploadedFileResult> => {
+      try {
+        if (cancelled || controller.signal.aborted) {
+          throw new UploadCancelledError();
+        }
+
+        const presigned = await this.transport.request<PresignedUploadResult>('chat.requestUpload', {
+          fileName: file.name,
+          mimeType: file.type,
+          size: file.size,
+          ...(file.sha256 ? { sha256: file.sha256 } : {}),
+        });
+
+        resolvedFileId = presigned.fileId;
+
+        if (cancelled || controller.signal.aborted) {
+          throw new UploadCancelledError();
+        }
+
+        patchUpload({
+          fileId: presigned.fileId,
+          status: 'uploading',
+        });
+
+        await this.uploader({
+          url: presigned.uploadUrl,
+          method: presigned.method ?? 'PUT',
+          headers: {
+            'Content-Type': file.type,
+            ...(presigned.headers ?? {}),
+          },
+          body: file.data,
+          signal: controller.signal,
+          onProgress: (loadedBytes, totalBytes) => {
+            if (cancelled) {
+              return;
+            }
+            const denom = totalBytes > 0 ? totalBytes : Math.max(file.size, 1);
+            const progress = Math.max(0, Math.min(1, loadedBytes / denom));
+            patchUpload({
+              progress,
+              loadedBytes,
+              status: 'uploading',
+            });
+            options?.onProgress?.(progress, loadedBytes, denom);
+          },
+        });
+
+        if (cancelled || controller.signal.aborted) {
+          throw new UploadCancelledError();
+        }
+
+        patchUpload({
+          fileId: presigned.fileId,
+          progress: 1,
+          loadedBytes: file.size,
+          status: 'uploaded',
+        });
+
+        return {
+          uploadId,
+          fileId: presigned.fileId,
+          storageKey: presigned.storageKey,
+          fileName: file.name,
+          mimeType: file.type,
+          size: file.size,
+          cancel,
+        };
+      } catch (err) {
+        if (cancelled || controller.signal.aborted || isAbortError(err)) {
+          patchUpload({ status: 'cancelled', error: 'Cancelled' });
+          throw err instanceof UploadCancelledError ? err : new UploadCancelledError();
+        }
+        const message = err instanceof Error ? err.message : 'Upload failed';
+        patchUpload({ status: 'failed', error: message });
+        throw err;
+      } finally {
+        this.activeControllers.delete(uploadId);
+      }
+    })();
+
+    const handle: UploadHandle = {
+      uploadId,
+      get fileId() {
+        return resolvedFileId;
+      },
+      promise,
+      cancel,
+      then: promise.then.bind(promise),
+    };
+
+    return handle;
+  }
+
+  async sendChatMessage(options: SendChatMessageOptions): Promise<ChatMessage | undefined> {
+    const uploadedIds: string[] = [];
+
+    if (options.files && options.files.length > 0) {
+      const results = await Promise.all(
+        options.files.map((file, idx) =>
+          this.uploadFile(file, {
+            onProgress: (progress) => options.onUploadProgress?.(idx, progress),
+          }).promise,
+        ),
+      );
+      for (const res of results) {
+        uploadedIds.push(res.fileId);
+      }
+    }
+
+    const attachmentIds = [...(options.attachmentIds ?? []), ...uploadedIds];
+    const clientMessageId =
+      options.clientMessageId ?? `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const cryptoCtx = this.getCryptoContext();
+
+    let response: unknown;
+    if (cryptoCtx) {
+      const envelope = await encryptEnvelope({
+        key: cryptoCtx.key,
+        kid: cryptoCtx.kid,
+        payload: {
+          ...(options.text !== undefined ? { text: options.text } : {}),
+          ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+          clientMessageId,
+        },
+        aad: cryptoCtx.roomId,
+      });
+
+      response = await this.transport.request('chat.send', {
+        envelope,
+        clientMessageId,
+      });
+    } else {
+      response = await this.transport.request('chat.send', {
+        ...(options.text !== undefined ? { text: options.text } : {}),
+        ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+        clientMessageId,
+      });
+    }
+
+    if (response && typeof response === 'object') {
+      const maybeMsg =
+        'message' in response ? (response as { message: unknown }).message : response;
+      const decoded = await this.decodeIncomingMessage(maybeMsg);
+      if (decoded) {
+        this.appendMessage(decoded);
+        return decoded;
+      }
+    }
+
+    return undefined;
+  }
+
+  async getAttachmentDownloadUrl(fileId: string): Promise<PresignedDownloadResult> {
+    return this.transport.request<PresignedDownloadResult>('chat.requestDownload', { fileId });
+  }
+
+  async getHistory(options?: { limit?: number; before?: number }): Promise<ChatMessage[]> {
+    const raw = await this.transport.request<unknown>('chat.getHistory', {
+      limit: options?.limit ?? 100,
+      ...(options?.before !== undefined ? { before: options.before } : {}),
+    });
+
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === 'object' && Array.isArray((raw as { messages?: unknown[] }).messages)
+        ? (raw as { messages: unknown[] }).messages
+        : [];
+
+    const decoded: ChatMessage[] = [];
+    for (const item of list) {
+      const msg = await this.decodeIncomingMessage(item);
+      if (msg) {
+        decoded.push(msg);
+      }
+    }
+
+    if (decoded.length > 0) {
+      this.mergeMessages(decoded);
+    }
+    return decoded;
+  }
+
+  async handleIncomingEvent(raw: unknown): Promise<ChatMessage | null> {
+    const decoded = await this.decodeIncomingMessage(raw);
+    if (!decoded) {
+      return null;
+    }
+    this.appendMessage(decoded);
+    return decoded;
+  }
+
+  async decodeIncomingMessage(raw: unknown): Promise<ChatMessage | null> {
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+
+    const record = raw as Record<string, unknown>;
+    let candidate: Record<string, unknown> = record;
+
+    if ('envelope' in record && record.envelope !== undefined) {
+      const parsedEnv = EncryptedEnvelopeSchema.safeParse(record.envelope);
+      if (!parsedEnv.success) {
+        return null;
+      }
+      const cryptoCtx = this.getCryptoContext();
+      if (!cryptoCtx) {
+        throw new Error('Received encrypted chat message without an active session key');
+      }
+      const envelope: EncryptedEnvelope = parsedEnv.data;
+      const decrypted = await decryptEnvelope<Record<string, unknown>>({
+        key: cryptoCtx.key,
+        envelope,
+        expectedAad: envelope.aad !== undefined ? (this.getRoomId() ?? cryptoCtx.roomId) : undefined,
+      });
+
+      const { envelope: _ignored, ...rest } = record;
+      candidate = {
+        ...rest,
+        ...(decrypted && typeof decrypted === 'object' ? decrypted : {}),
+      };
+    }
+
+    const parsed = ChatMessageSchema.safeParse({
+      attachments: [],
+      ...candidate,
+    });
+    return parsed.success ? parsed.data : null;
+  }
+
+  cancelAllUploads(): void {
+    for (const controller of this.activeControllers.values()) {
+      controller.abort();
+    }
+    this.activeControllers.clear();
+  }
+
+  private appendMessage(message: ChatMessage): void {
+    this.store.setState((prev) => {
+      if (prev.messages.some((m) => m.messageId === message.messageId)) {
+        return prev;
+      }
+      const next = [...prev.messages, message];
+      next.sort((a, b) => a.createdAt - b.createdAt);
+      return {
+        ...prev,
+        messages: next,
+      };
+    });
+  }
+
+  private mergeMessages(incoming: readonly ChatMessage[]): void {
+    this.store.setState((prev) => {
+      const byId = new Map<string, ChatMessage>();
+      for (const m of prev.messages) {
+        byId.set(m.messageId, m);
+      }
+      let added = false;
+      for (const m of incoming) {
+        if (!byId.has(m.messageId)) {
+          byId.set(m.messageId, m);
+          added = true;
+        }
+      }
+      if (!added) {
+        return prev;
+      }
+      const sorted = [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
+      return {
+        ...prev,
+        messages: sorted,
+      };
+    });
+  }
+}

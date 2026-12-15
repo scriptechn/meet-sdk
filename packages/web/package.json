@@ -1,0 +1,32 @@
+{
+  "name": "@scriptechn/meet-web",
+  "version": "0.1.0",
+  "description": "Drop-in Web Meeting UI with pluggable slots, built-in Chat + S3 Files, Participants, Recording Consent, and automatic viewport simulcast layer control.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./styles.css": "./src/styles.css"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/"
+  },
+  "dependencies": {
+    "@scriptechn/meet-client-core": "workspace:*",
+    "@scriptechn/meet-protocol": "workspace:*",
+    "@scriptechn/meet-react-core": "workspace:*"
+  },
+  "peerDependencies": {
+    "react": "^18.3.0 || ^19.0.0",
+    "react-dom": "^18.3.0 || ^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  }
+}

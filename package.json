@@ -1,0 +1,20 @@
+{
+  "name": "scriptechn-meet-sdk",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "bun run --filter './packages/*' --if-present typecheck",
+    "test": "bun run --filter './packages/*' --if-present test",
+    "build": "bun run --filter './packages/*' --if-present build"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.2"
+  }
+}

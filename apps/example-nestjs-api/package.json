@@ -1,0 +1,29 @@
+{
+  "name": "@scriptechn/example-nestjs-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/"
+  },
+  "dependencies": {
+    "@nestjs/common": "^11.0.12",
+    "@nestjs/core": "^11.0.12",
+    "@nestjs/platform-express": "^11.0.12",
+    "@scriptechn/meet-egress-recorder": "workspace:*",
+    "@scriptechn/meet-egress-transcription": "workspace:*",
+    "@scriptechn/meet-media-worker": "workspace:*",
+    "@scriptechn/meet-nestjs": "workspace:*",
+    "@scriptechn/meet-protocol": "workspace:*",
+    "@scriptechn/meet-server": "workspace:*",
+    "@scriptechn/meet-storage-s3": "workspace:*",
+    "ioredis": "^5.6.0",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
+  },
+  "devDependencies": {
+    "@scriptechn/meet-client-core": "workspace:*"
+  }
+}

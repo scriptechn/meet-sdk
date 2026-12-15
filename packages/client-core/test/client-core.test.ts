@@ -1,0 +1,1291 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  decryptEnvelope,
+  deriveSessionAesKey,
+  encryptEnvelope,
+  generateEcdhKeyPair,
+  type ClientAction,
+  type IceServer,
+  type ParticipantSnapshot,
+  type RoomStateSnapshot,
+  type ServerEventName,
+} from '@scriptechn/meet-protocol';
+import {
+  DEFAULT_SIMULCAST_ENCODINGS,
+  MeetClient,
+  SignalingError,
+  UploadCancelledError,
+  WebSocketSignalingTransport,
+  computePreferredSpatialLayer,
+  computeReconnectDelayMs,
+  normalizeSignalingUrl,
+  unwrapIceParameters,
+  type FileUploadTransportParams,
+  type IceParameters,
+  type MediaConsumerLike,
+  type MediaDeviceLike,
+  type MediaEngineAdapter,
+  type MediaProducerLike,
+  type MediaStreamLike,
+  type MediaTrackLike,
+  type MediaTransportLike,
+  type PluginMessageEvent,
+  type SignalingConnectionState,
+  type SignalingEventHandler,
+  type SignalingStateHandler,
+  type SignalingTransport,
+  type TransportOptions,
+  type WebSocketLike,
+} from '../src/index.js';
+
+// --- Test Helpers & Mocks ---
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+class FakeTrack implements MediaTrackLike {
+  readonly id: string;
+  readonly kind: string;
+  enabled = true;
+  stopped = false;
+  onended: ((ev: unknown) => void) | null = null;
+
+  constructor(kind: 'audio' | 'video', id?: string) {
+    this.kind = kind;
+    this.id = id ?? `track_${kind}_${Math.random().toString(36).slice(2, 7)}`;
+  }
+
+  stop(): void {
+    this.stopped = true;
+  }
+
+  triggerEnded(): void {
+    this.onended?.({});
+  }
+}
+
+class FakeStream implements MediaStreamLike {
+  readonly id: string;
+  private tracks: MediaTrackLike[];
+
+  constructor(tracks: MediaTrackLike[]) {
+    this.id = `stream_${Math.random().toString(36).slice(2, 8)}`;
+    this.tracks = [...tracks];
+  }
+
+  getTracks(): MediaTrackLike[] {
+    return [...this.tracks];
+  }
+  getAudioTracks(): MediaTrackLike[] {
+    return this.tracks.filter((t) => t.kind === 'audio');
+  }
+  getVideoTracks(): MediaTrackLike[] {
+    return this.tracks.filter((t) => t.kind === 'video');
+  }
+}
+
+class FakeProducer implements MediaProducerLike {
+  readonly id: string;
+  readonly kind: 'audio' | 'video';
+  readonly track: MediaTrackLike | null;
+  readonly appData: Record<string, unknown>;
+  readonly produceOptions: Record<string, unknown>;
+  closed = false;
+  paused = false;
+  private readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+
+  constructor(
+    id: string,
+    kind: 'audio' | 'video',
+    track: MediaTrackLike | null,
+    produceOptions: Record<string, unknown>,
+  ) {
+    this.id = id;
+    this.kind = kind;
+    this.track = track;
+    this.appData = (produceOptions.appData as Record<string, unknown>) ?? {};
+    this.produceOptions = produceOptions;
+  }
+
+  pause(): void {
+    this.paused = true;
+  }
+  resume(): void {
+    this.paused = false;
+  }
+  close(): void {
+    this.closed = true;
+  }
+  on(event: string, listener: (...args: unknown[]) => void): this {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(listener);
+    return this;
+  }
+  emit(event: string, ...args: unknown[]): void {
+    for (const fn of this.listeners.get(event) ?? []) {
+      fn(...args);
+    }
+  }
+}
+
+class FakeConsumer implements MediaConsumerLike {
+  readonly id: string;
+  readonly producerId: string;
+  readonly kind: 'audio' | 'video';
+  readonly track: MediaTrackLike;
+  readonly appData: Record<string, unknown>;
+  closed = false;
+  paused = false;
+  private readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+
+  constructor(options: {
+    id: string;
+    producerId: string;
+    kind: 'audio' | 'video';
+    appData?: Record<string, unknown>;
+  }) {
+    this.id = options.id;
+    this.producerId = options.producerId;
+    this.kind = options.kind;
+    this.track = new FakeTrack(options.kind, `remote_${options.id}`);
+    this.appData = options.appData ?? {};
+  }
+
+  pause(): void {
+    this.paused = true;
+  }
+  resume(): void {
+    this.paused = false;
+  }
+  close(): void {
+    this.closed = true;
+  }
+  on(event: string, listener: (...args: unknown[]) => void): this {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(listener);
+    return this;
+  }
+}
+
+class FakeTransport implements MediaTransportLike {
+  readonly id: string;
+  readonly direction: 'send' | 'recv';
+  readonly createdWithOptions: TransportOptions;
+  closed = false;
+  connectionState: 'new' | 'connecting' | 'connected' | 'failed' | 'disconnected' | 'closed' = 'new';
+  readonly restartIceCalls: Array<{ iceParameters: IceParameters }> = [];
+  readonly updatedIceServers: RTCIceServer[][] = [];
+  readonly produced: FakeProducer[] = [];
+  readonly consumed: FakeConsumer[] = [];
+  private readonly listeners = new Map<string, Set<(...args: any[]) => void>>();
+  private produceSeq = 0;
+
+  constructor(direction: 'send' | 'recv', options: TransportOptions) {
+    this.id = options.id;
+    this.direction = direction;
+    this.createdWithOptions = options;
+  }
+
+  on(event: string, listener: (...args: any[]) => void): this {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(listener);
+    return this;
+  }
+
+  emitConnectionState(state: FakeTransport['connectionState']): void {
+    this.connectionState = state;
+    for (const fn of this.listeners.get('connectionstatechange') ?? []) {
+      fn(state);
+    }
+  }
+
+  async restartIce(params: { iceParameters: IceParameters }): Promise<void> {
+    this.restartIceCalls.push(params);
+  }
+
+  async updateIceServers(params?: { iceServers?: RTCIceServer[] }): Promise<void> {
+    if (params?.iceServers) {
+      this.updatedIceServers.push(params.iceServers);
+    }
+  }
+
+  async produce(options: Record<string, unknown> = {}): Promise<MediaProducerLike> {
+    const track = options.track as MediaTrackLike;
+    const kind = track.kind === 'audio' ? 'audio' : 'video';
+    const appData = (options.appData as Record<string, unknown>) ?? {};
+
+    let serverId = `local_prod_${++this.produceSeq}`;
+    const produceListeners = [...(this.listeners.get('produce') ?? [])];
+    if (produceListeners.length > 0) {
+      serverId = await new Promise<string>((resolve, reject) => {
+        produceListeners[0]!(
+          { kind, rtpParameters: { codecs: [] }, appData },
+          ({ id }: { id: string }) => resolve(id),
+          (err: Error) => reject(err),
+        );
+      });
+    }
+
+    const producer = new FakeProducer(serverId, kind, track, options);
+    this.produced.push(producer);
+    return producer;
+  }
+
+  async consume(options: Record<string, unknown>): Promise<MediaConsumerLike> {
+    const consumer = new FakeConsumer({
+      id: String(options.id),
+      producerId: String(options.producerId),
+      kind: options.kind as 'audio' | 'video',
+      appData: options.appData as Record<string, unknown>,
+    });
+    this.consumed.push(consumer);
+    return consumer;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.connectionState = 'closed';
+  }
+}
+
+class MockMediaHarness {
+  readonly devices: FakeDevice[] = [];
+  readonly sendTransports: FakeTransport[] = [];
+  readonly recvTransports: FakeTransport[] = [];
+  readonly createdStreams: FakeStream[] = [];
+  readonly createdTracks: FakeTrack[] = [];
+  noiseSuppressionHistory: boolean[] = [];
+  private networkListeners = new Set<() => void>();
+
+  readonly adapter: MediaEngineAdapter = {
+    createDevice: () => {
+      const device = new FakeDevice(this);
+      this.devices.push(device);
+      return device;
+    },
+    getUserMedia: async (constraints) => {
+      const tracks: MediaTrackLike[] = [];
+      if (constraints.audio) {
+        const t = new FakeTrack('audio');
+        this.createdTracks.push(t);
+        tracks.push(t);
+      }
+      if (constraints.video) {
+        const t = new FakeTrack('video');
+        this.createdTracks.push(t);
+        tracks.push(t);
+      }
+      return new FakeStream(tracks);
+    },
+    getDisplayMedia: async () => {
+      const t = new FakeTrack('video', 'screen_track');
+      this.createdTracks.push(t);
+      return new FakeStream([t]);
+    },
+    createMediaStream: (tracks) => {
+      const s = new FakeStream(tracks);
+      this.createdStreams.push(s);
+      return s;
+    },
+    observeNetworkChange: (cb) => {
+      this.networkListeners.add(cb);
+      return () => {
+        this.networkListeners.delete(cb);
+      };
+    },
+    setNoiseSuppression: async (enabled) => {
+      this.noiseSuppressionHistory.push(enabled);
+    },
+  };
+
+  triggerNetworkChange(): void {
+    for (const cb of [...this.networkListeners]) {
+      cb();
+    }
+  }
+
+  get activeNetworkObserverCount(): number {
+    return this.networkListeners.size;
+  }
+}
+
+class FakeDevice implements MediaDeviceLike {
+  loaded = false;
+  handlerName = 'Chrome111';
+  rtpCapabilities = {
+    codecs: [{ mimeType: 'video/VP8', kind: 'video' as const, clockRate: 90000, preferredPayloadType: 96 }],
+  };
+
+  constructor(private readonly harness: MockMediaHarness) {}
+
+  async load(): Promise<void> {
+    this.loaded = true;
+  }
+
+  canProduce(): boolean {
+    return true;
+  }
+
+  createSendTransport(options: TransportOptions): MediaTransportLike {
+    const t = new FakeTransport('send', options);
+    this.harness.sendTransports.push(t);
+    return t;
+  }
+
+  createRecvTransport(options: TransportOptions): MediaTransportLike {
+    const t = new FakeTransport('recv', options);
+    this.harness.recvTransports.push(t);
+    return t;
+  }
+}
+
+class MockSignalingTransport implements SignalingTransport {
+  private _state: SignalingConnectionState = 'disconnected';
+  private readonly eventHandlers = new Set<SignalingEventHandler>();
+  private readonly stateHandlers = new Set<SignalingStateHandler>();
+  readonly requests: Array<{ action: ClientAction; data: unknown }> = [];
+  private readonly responders = new Map<ClientAction, (data: any) => unknown | Promise<unknown>>();
+
+  get state(): SignalingConnectionState {
+    return this._state;
+  }
+
+  onRequest(action: ClientAction, fn: (data: any) => unknown | Promise<unknown>): void {
+    this.responders.set(action, fn);
+  }
+
+  setState(next: SignalingConnectionState): void {
+    this._state = next;
+    for (const h of [...this.stateHandlers]) {
+      h(next);
+    }
+  }
+
+  emitEvent(event: ServerEventName, data: unknown): void {
+    for (const h of [...this.eventHandlers]) {
+      h(event, data);
+    }
+  }
+
+  async connect(): Promise<void> {
+    this.setState('connected');
+  }
+
+  async request<T = unknown>(action: ClientAction, data: unknown = {}): Promise<T> {
+    this.requests.push({ action, data });
+    const handler = this.responders.get(action);
+    if (!handler) {
+      return {} as T;
+    }
+    return (await handler(data)) as T;
+  }
+
+  onEvent(handler: SignalingEventHandler): () => void {
+    this.eventHandlers.add(handler);
+    return () => {
+      this.eventHandlers.delete(handler);
+    };
+  }
+
+  onStateChange(handler: SignalingStateHandler): () => void {
+    this.stateHandlers.add(handler);
+    return () => {
+      this.stateHandlers.delete(handler);
+    };
+  }
+
+  close(): void {
+    this.setState('closed');
+  }
+}
+
+const SAMPLE_ICE_SERVERS: IceServer[] = [
+  { urls: 'stun:stun.example.org:3478' },
+  {
+    urls: ['turn:turn.example.org:3478?transport=udp', 'turns:turn.example.org:5349?transport=tcp'],
+    username: 'meet-turn-user',
+    credential: 'meet-turn-secret',
+  },
+];
+
+const ME_PARTICIPANT: ParticipantSnapshot = {
+  peerId: 'peer-me',
+  participantId: 'user-dr-1',
+  displayName: 'Dr. Ada',
+  role: 'doctor',
+  permissions: [
+    'media:audio',
+    'media:video',
+    'media:screen',
+    'chat:send',
+    'chat:file',
+    'plugin:message',
+    'recording:control',
+    'room:lock',
+    'room:lobby',
+    'room:moderate',
+    'room:close',
+  ],
+  joinedAt: 1700000000000,
+};
+
+const REMOTE_PARTICIPANT: ParticipantSnapshot = {
+  peerId: 'peer-remote',
+  participantId: 'user-pt-2',
+  displayName: 'Patient Sam',
+  role: 'patient',
+  permissions: ['media:audio', 'media:video', 'chat:send'],
+  joinedAt: 1700000001000,
+};
+
+function makeSnapshot(overrides: Partial<RoomStateSnapshot> = {}): RoomStateSnapshot {
+  return {
+    roomId: 'room-42',
+    sessionId: 'sess-100',
+    peerId: 'peer-me',
+    status: 'joined',
+    locked: false,
+    me: ME_PARTICIPANT,
+    participants: [ME_PARTICIPANT, REMOTE_PARTICIPANT],
+    lobbyPeers: [],
+    producers: [],
+    iceServers: SAMPLE_ICE_SERVERS,
+    recording: { status: 'idle' },
+    ...overrides,
+  };
+}
+
+function wireStandardMediaHandlers(transport: MockSignalingTransport, opts?: {
+  joinSnapshot?: (data: any) => RoomStateSnapshot | Promise<RoomStateSnapshot>;
+  resumeSnapshot?: (data: any) => RoomStateSnapshot | Promise<RoomStateSnapshot>;
+  restartIceResponse?: (data: any) => unknown;
+}): void {
+  let transportSeq = 0;
+  let producerSeq = 0;
+  let consumerSeq = 0;
+
+  transport.onRequest('session.join', async (data) =>
+    opts?.joinSnapshot ? await opts.joinSnapshot(data) : makeSnapshot(),
+  );
+  transport.onRequest('session.resume', async (data) =>
+    opts?.resumeSnapshot ? await opts.resumeSnapshot(data) : makeSnapshot(),
+  );
+  transport.onRequest('media.getRouterRtpCapabilities', () => ({
+    rtpCapabilities: { codecs: [{ mimeType: 'video/VP8', kind: 'video', clockRate: 90000 }] },
+  }));
+  transport.onRequest('media.setRtpCapabilities', () => ({ ok: true }));
+  transport.onRequest('media.createTransport', (data) => ({
+    id: `tr_${data.direction}_${++transportSeq}`,
+    iceParameters: { usernameFragment: `u_${transportSeq}`, password: `p_${transportSeq}` },
+    iceCandidates: [],
+    dtlsParameters: { fingerprints: [] },
+  }));
+  transport.onRequest('media.connectTransport', () => ({ ok: true }));
+  transport.onRequest('media.produce', () => ({ producerId: `prod_${++producerSeq}` }));
+  transport.onRequest('media.consume', (data) => ({
+    id: `cons_${++consumerSeq}`,
+    producerId: data.producerId,
+    kind: String(data.producerId).includes('audio') ? 'audio' : 'video',
+    rtpParameters: { codecs: [] },
+    type: 'simulcast',
+    producerPaused: false,
+  }));
+  transport.onRequest('media.resumeConsumer', () => ({ ok: true }));
+  transport.onRequest('media.restartIce', (data) =>
+    opts?.restartIceResponse
+      ? opts.restartIceResponse(data)
+      : {
+          iceParameters: {
+            usernameFragment: `restarted_ufrag_${data.transportId}`,
+            password: `restarted_pwd_${data.transportId}`,
+          },
+        },
+  );
+}
+
+// --- Tests ---
+
+describe('WebSocketSignalingTransport', () => {
+  test('normalizes URL to /meet-ws, correlates req/res, enforces timeout, reconnects with backoff, and disposes cleanly', async () => {
+    expect(normalizeSignalingUrl('https://meet.example.com')).toBe('wss://meet.example.com/meet-ws');
+    expect(normalizeSignalingUrl('http://localhost:4000')).toBe('ws://localhost:4000/meet-ws');
+    expect(normalizeSignalingUrl('wss://meet.example.com/custom-ws')).toBe(
+      'wss://meet.example.com/custom-ws',
+    );
+
+    // Backoff schedule: 1s -> 2s -> 4s -> 8s -> 8s (capped) with deterministic random
+    const delays = [0, 1, 2, 3, 4].map((attempt) =>
+      computeReconnectDelayMs({
+        attempt,
+        baseDelayMs: 1000,
+        maxDelayMs: 8000,
+        jitterRatio: 0,
+      }),
+    );
+    expect(delays).toEqual([1000, 2000, 4000, 8000, 8000]);
+
+    const sockets: FakeWs[] = [];
+    class FakeWs implements WebSocketLike {
+      readyState = 0;
+      onopen: ((ev: unknown) => void) | null = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      onclose: ((ev: { code?: number; reason?: string }) => void) | null = null;
+      readonly sent: string[] = [];
+
+      constructor(readonly url: string) {
+        sockets.push(this);
+      }
+      send(data: string): void {
+        this.sent.push(data);
+      }
+      close(code?: number, reason?: string): void {
+        this.readyState = 3;
+        this.onclose?.({ code, reason });
+      }
+      triggerOpen(): void {
+        this.readyState = 1;
+        this.onopen?.({});
+      }
+      triggerMessage(obj: unknown): void {
+        this.onmessage?.({ data: JSON.stringify(obj) });
+      }
+      triggerDrop(): void {
+        this.readyState = 3;
+        this.onclose?.({ code: 1006, reason: 'network_drop' });
+      }
+    }
+
+    const transport = new WebSocketSignalingTransport({
+      url: 'https://api.example.com',
+      WebSocket: FakeWs,
+      defaultRequestTimeoutMs: 40,
+      reconnectBaseDelayMs: 25,
+      reconnectMaxDelayMs: 100,
+      reconnectMaxWindowMs: 5_000,
+      reconnectJitterRatio: 0,
+    });
+
+    const states: SignalingConnectionState[] = [];
+    const unsubState = transport.onStateChange((s) => states.push(s));
+
+    const connectP = transport.connect();
+    expect(sockets.length).toBe(1);
+    expect(sockets[0]!.url).toBe('wss://api.example.com/meet-ws');
+    sockets[0]!.triggerOpen();
+    await connectP;
+
+    // Request/response correlation
+    const reqP = transport.request<{ pong: boolean }>('session.heartbeat', {});
+    const sentFrame = JSON.parse(sockets[0]!.sent[0]!);
+    expect(sentFrame.type).toBe('req');
+    expect(sentFrame.action).toBe('session.heartbeat');
+    sockets[0]!.triggerMessage({ type: 'res', id: sentFrame.id, ok: true, data: { pong: true } });
+    expect(await reqP).toEqual({ pong: true });
+
+    // Timeout enforcement
+    const timeoutP = transport.request('session.heartbeat', {}, 30);
+    await expect(timeoutP).rejects.toBeInstanceOf(SignalingError);
+
+    // Event emission + unsubscribe cleanup
+    const events: ServerEventName[] = [];
+    const unsubEvent = transport.onEvent((ev) => events.push(ev));
+    sockets[0]!.triggerMessage({ type: 'evt', event: 'room.lockChanged', data: { locked: true } });
+    expect(events).toEqual(['room.lockChanged']);
+    unsubEvent();
+    sockets[0]!.triggerMessage({ type: 'evt', event: 'room.lockChanged', data: { locked: false } });
+    expect(events).toEqual(['room.lockChanged']);
+
+    // Auto-reconnect on drop
+    sockets[0]!.triggerDrop();
+    expect(transport.state).toBe('reconnecting');
+    await sleep(45);
+    expect(sockets.length).toBe(2);
+    sockets[1]!.triggerOpen();
+    expect(transport.state).toBe('connected');
+
+    // Close & zero leaked handlers
+    transport.dispose();
+    unsubState();
+    expect(transport.state).toBe('closed');
+    expect(sockets[1]!.onmessage).toBeNull();
+    expect(sockets[1]!.onclose).toBeNull();
+    expect(states).toContain('reconnecting');
+    expect(states[states.length - 1]).toBe('closed');
+  });
+});
+
+describe('MeetClient state machine & hold/resume', () => {
+  test('transitions idle -> joining -> connected -> reconnecting -> connected -> held -> ended', async () => {
+    const transport = new MockSignalingTransport();
+    const media = new MockMediaHarness();
+    wireStandardMediaHandlers(transport, {
+      joinSnapshot: () =>
+        makeSnapshot({
+          producers: [
+            {
+              producerId: 'remote_video_1',
+              peerId: 'peer-remote',
+              kind: 'video',
+              source: 'webcam',
+              paused: false,
+            },
+          ],
+        }),
+      resumeSnapshot: () =>
+        makeSnapshot({
+          producers: [
+            {
+              producerId: 'remote_video_1',
+              peerId: 'peer-remote',
+              kind: 'video',
+              source: 'webcam',
+              paused: false,
+            },
+          ],
+        }),
+    });
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    const transitions: string[] = [client.getSnapshot().connectionState];
+    const unsub = client.subscribe(() => {
+      const s = client.getSnapshot().connectionState;
+      if (transitions[transitions.length - 1] !== s) {
+        transitions.push(s);
+      }
+    });
+
+    await client.join({ roomId: 'room-42', token: 'jwt-123', audio: true, video: true });
+    expect(client.getSnapshot().connectionState).toBe('connected');
+
+    // Simulate transport drop and seamless session.resume
+    transport.setState('reconnecting');
+    expect(client.getSnapshot().connectionState).toBe('reconnecting');
+
+    transport.setState('connected');
+    await sleep(20);
+    expect(client.getSnapshot().connectionState).toBe('connected');
+    expect(transport.requests.some((r) => r.action === 'session.resume')).toBe(true);
+
+    // Hold / Resume (CallKit multi-call)
+    await client.setHeld(true);
+    expect(client.getSnapshot().connectionState).toBe('held');
+    expect(media.sendTransports[0]!.produced.every((p) => p.paused)).toBe(true);
+    expect(media.recvTransports[0]!.consumed.every((c) => c.paused)).toBe(true);
+
+    await client.setHeld(false);
+    expect(client.getSnapshot().connectionState).toBe('connected');
+    expect(media.sendTransports[0]!.produced.every((p) => !p.paused)).toBe(true);
+    expect(media.recvTransports[0]!.consumed.every((c) => !c.paused)).toBe(true);
+
+    await client.leave();
+    expect(client.getSnapshot().connectionState).toBe('ended');
+    expect(media.activeNetworkObserverCount).toBe(0);
+
+    expect(transitions).toEqual([
+      'idle',
+      'joining',
+      'connected',
+      'reconnecting',
+      'connected',
+      'held',
+      'connected',
+      'ended',
+    ]);
+
+    unsub();
+    await client.destroy();
+  });
+});
+
+describe('Mediasoup orchestration (Zero Chat Bugs)', () => {
+  test('forwards iceServers to BOTH send and recv transports, enables 3-layer simulcast, unwraps ICE restart cleanly, and triggers ICE restart on network change', async () => {
+    const transport = new MockSignalingTransport();
+    const media = new MockMediaHarness();
+    wireStandardMediaHandlers(transport);
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      iceDisconnectRestartDelayMs: 30,
+      enableEncryption: false,
+    });
+
+    await client.join({ roomId: 'room-42', token: 'tok', video: true });
+
+    // 1. ICE servers MUST be passed to BOTH send & recv transports
+    expect(media.sendTransports.length).toBe(1);
+    expect(media.recvTransports.length).toBe(1);
+    expect(media.sendTransports[0]!.createdWithOptions.iceServers).toEqual(SAMPLE_ICE_SERVERS);
+    expect(media.recvTransports[0]!.createdWithOptions.iceServers).toEqual(SAMPLE_ICE_SERVERS);
+
+    // 2. Simulcast 3 layers enabled by default for webcam
+    const camProducer = media.sendTransports[0]!.produced[0]!;
+    expect(camProducer.produceOptions.encodings).toEqual(DEFAULT_SIMULCAST_ENCODINGS);
+    expect(camProducer.produceOptions.stopTracks).toBe(false);
+
+    // 3. Helper unwraps single or double-wrapped iceParameters cleanly
+    expect(
+      unwrapIceParameters({ iceParameters: { usernameFragment: 'u1', password: 'p1' } }),
+    ).toEqual({ usernameFragment: 'u1', password: 'p1' });
+    expect(
+      unwrapIceParameters({
+        iceParameters: { iceParameters: { usernameFragment: 'u2', password: 'p2' } },
+      }),
+    ).toEqual({ usernameFragment: 'u2', password: 'p2' });
+    expect(unwrapIceParameters({ usernameFragment: 'u3', password: 'p3' })).toEqual({
+      usernameFragment: 'u3',
+      password: 'p3',
+    });
+
+    // 4. Transport 'failed' triggers immediate ICE restart with NON-double-wrapped iceParameters
+    const sendTr = media.sendTransports[0]!;
+    sendTr.emitConnectionState('failed');
+    await sleep(15);
+    expect(sendTr.restartIceCalls.length).toBe(1);
+    const restarted = sendTr.restartIceCalls[0]!;
+    expect(restarted.iceParameters.usernameFragment).toBe(`restarted_ufrag_${sendTr.id}`);
+    expect(restarted.iceParameters.password).toBe(`restarted_pwd_${sendTr.id}`);
+    // Explicitly assert NOT double-wrapped!
+    expect((restarted.iceParameters as unknown as Record<string, unknown>).iceParameters).toBeUndefined();
+
+    // 5. Sustained 'disconnected' triggers ICE restart after debounce
+    const recvTr = media.recvTransports[0]!;
+    recvTr.emitConnectionState('disconnected');
+    await sleep(10);
+    expect(recvTr.restartIceCalls.length).toBe(0);
+    await sleep(40);
+    expect(recvTr.restartIceCalls.length).toBe(1);
+    expect((recvTr.restartIceCalls[0]!.iceParameters as unknown as Record<string, unknown>).iceParameters).toBeUndefined();
+
+    // 6. OS network interface switch (Wi-Fi <-> 5G) triggers proactive ICE restart on BOTH transports
+    media.triggerNetworkChange();
+    await sleep(15);
+    expect(sendTr.restartIceCalls.length).toBe(2);
+    expect(recvTr.restartIceCalls.length).toBe(2);
+
+    // 7. Noise suppression hooks straight into adapter (e.g. DeepFilterNet3 on RN)
+    await client.setNoiseSuppression(true);
+    expect(client.getSnapshot().noiseSuppressionEnabled).toBe(true);
+    expect(media.noiseSuppressionHistory).toEqual([true]);
+
+    await client.destroy();
+  });
+
+  test('viewport-aware setTileViewport debounces and maps dimensions to spatial layers', async () => {
+    expect(computePreferredSpatialLayer({ width: 1200, height: 800, visible: false })).toBe(0);
+    expect(computePreferredSpatialLayer({ width: 240, height: 180, visible: true })).toBe(0);
+    expect(computePreferredSpatialLayer({ width: 480, height: 360, visible: true })).toBe(1);
+    expect(computePreferredSpatialLayer({ width: 640, height: 480, visible: true })).toBe(2);
+
+    const transport = new MockSignalingTransport();
+    const media = new MockMediaHarness();
+    wireStandardMediaHandlers(transport, {
+      joinSnapshot: () =>
+        makeSnapshot({
+          producers: [
+            {
+              producerId: 'remote_video_1',
+              peerId: 'peer-remote',
+              kind: 'video',
+              source: 'webcam',
+              paused: false,
+            },
+            {
+              producerId: 'remote_audio_1',
+              peerId: 'peer-remote',
+              kind: 'audio',
+              source: 'mic',
+              paused: false,
+            },
+          ],
+        }),
+    });
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      viewportLayerDebounceMs: 30,
+      enableEncryption: false,
+    });
+
+    await client.join({ roomId: 'room-42', token: 'tok' });
+
+    const remoteEntries = Object.values(client.getSnapshot().remoteStreams);
+    const videoEntry = remoteEntries.find((e) => e.kind === 'video')!;
+    const audioEntry = remoteEntries.find((e) => e.kind === 'audio')!;
+    expect(videoEntry).toBeDefined();
+    expect(audioEntry).toBeDefined();
+
+    // Cached remote stream reference MUST survive unrelated state updates
+    const initialStreamRef = videoEntry.stream;
+    transport.emitEvent('room.lockChanged', { locked: true });
+    expect(client.getSnapshot().remoteStreams[videoEntry.consumerId]!.stream).toBe(initialStreamRef);
+
+    // Rapid resizing coalesces into a single debounced RPC with the final spatial layer (2)
+    client.setTileViewport(videoEntry.consumerId, { width: 200, height: 150, visible: true });
+    client.setTileViewport(videoEntry.consumerId, { width: 450, height: 320, visible: true });
+    client.setTileViewport(videoEntry.consumerId, { width: 900, height: 600, visible: true });
+    // Audio consumer is ignored
+    client.setTileViewport(audioEntry.consumerId, { width: 900, height: 600, visible: true });
+
+    await sleep(55);
+
+    const layerCalls = transport.requests.filter(
+      (r) => r.action === 'media.setConsumerPreferredLayers',
+    );
+    expect(layerCalls.length).toBe(1);
+    expect(layerCalls[0]!.data).toEqual({
+      consumerId: videoEntry.consumerId,
+      spatialLayer: 2,
+    });
+
+    // Redundant same layer does NOT spam RPCs
+    client.setTileViewport(videoEntry.consumerId, { width: 1024, height: 768, visible: true });
+    await sleep(55);
+    expect(
+      transport.requests.filter((r) => r.action === 'media.setConsumerPreferredLayers').length,
+    ).toBe(1);
+
+    // Moving off-screen drops to spatialLayer 0
+    client.setTileViewport(videoEntry.consumerId, { width: 1024, height: 768, visible: false });
+    await sleep(55);
+    const allLayerCalls = transport.requests.filter(
+      (r) => r.action === 'media.setConsumerPreferredLayers',
+    );
+    expect(allLayerCalls.length).toBe(2);
+    expect(allLayerCalls[1]!.data).toEqual({
+      consumerId: videoEntry.consumerId,
+      spatialLayer: 0,
+    });
+
+    await client.destroy();
+  });
+});
+
+describe('ECDH + AES-256-GCM Encrypted Chat & Plugin Messaging', () => {
+  test('encrypts outgoing chat & plugin messages and decrypts incoming envelopes automatically', async () => {
+    const serverEcdh = await generateEcdhKeyPair();
+    let serverAesKey: CryptoKey | null = null;
+    const capturedChatRequests: any[] = [];
+    const capturedPluginRequests: any[] = [];
+
+    const transport = new MockSignalingTransport();
+    const media = new MockMediaHarness();
+    wireStandardMediaHandlers(transport, {
+      joinSnapshot: async (data) => {
+        expect(typeof data.clientPublicKey).toBe('string');
+        serverAesKey = await deriveSessionAesKey({
+          privateKey: serverEcdh.privateKey,
+          peerPublicKeyRaw: data.clientPublicKey,
+          salt: 'room-42:sess-enc-1',
+        });
+        return makeSnapshot({
+          sessionId: 'sess-enc-1',
+          serverPublicKey: serverEcdh.publicKeyRaw,
+          encryptionKeyId: 'kid-enc-1',
+        });
+      },
+    });
+
+    transport.onRequest('chat.send', (data) => {
+      capturedChatRequests.push(data);
+      return { ok: true };
+    });
+    transport.onRequest('plugin.send', (data) => {
+      capturedPluginRequests.push(data);
+      return { ok: true };
+    });
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: true,
+    });
+
+    await client.join({ roomId: 'room-42', token: 'tok' });
+    expect(client.getSnapshot().encryptionActive).toBe(true);
+    expect(serverAesKey).not.toBeNull();
+
+    // Outgoing chat message MUST be encrypted (no plaintext `text` on wire)
+    await client.sendChatMessage({ text: 'Prescribing 500mg amoxicillin BID' });
+    expect(capturedChatRequests.length).toBe(1);
+    expect(capturedChatRequests[0].text).toBeUndefined();
+    expect(capturedChatRequests[0].envelope).toBeDefined();
+
+    const decryptedChatOnServer = await decryptEnvelope<{ text: string }>({
+      key: serverAesKey!,
+      envelope: capturedChatRequests[0].envelope,
+      expectedAad: 'room-42',
+    });
+    expect(decryptedChatOnServer.text).toBe('Prescribing 500mg amoxicillin BID');
+
+    // Incoming encrypted chat.message MUST be auto-decrypted into state.messages
+    const serverChatEnvelope = await encryptEnvelope({
+      key: serverAesKey!,
+      kid: 'kid-enc-1',
+      payload: { text: 'Thank you doctor!', attachments: [] },
+      aad: 'room-42',
+    });
+    transport.emitEvent('chat.message', {
+      messageId: 'm-1',
+      roomId: 'room-42',
+      senderPeerId: 'peer-remote',
+      senderParticipantId: 'user-pt-2',
+      senderDisplayName: 'Patient Sam',
+      createdAt: 1700000010000,
+      envelope: serverChatEnvelope,
+    });
+    await sleep(20);
+    expect(client.getSnapshot().messages.length).toBe(1);
+    expect(client.getSnapshot().messages[0]!.text).toBe('Thank you doctor!');
+
+    // Outgoing plugin message MUST be encrypted
+    await client.sendPluginMessage(
+      'ehr-clinical',
+      'prescription.draft',
+      { medication: 'Amoxicillin', doseMg: 500 },
+      'peer-remote',
+    );
+    expect(capturedPluginRequests.length).toBe(1);
+    expect(capturedPluginRequests[0].pluginId).toBe('ehr-clinical');
+    expect(capturedPluginRequests[0].topic).toBe('prescription.draft');
+    expect(capturedPluginRequests[0].targetPeerId).toBe('peer-remote');
+    expect(capturedPluginRequests[0].payload).toBeUndefined();
+    expect(capturedPluginRequests[0].envelope).toBeDefined();
+
+    const decryptedPluginOnServer = await decryptEnvelope<{ medication: string; doseMg: number }>({
+      key: serverAesKey!,
+      envelope: capturedPluginRequests[0].envelope,
+      expectedAad: 'room-42',
+    });
+    expect(decryptedPluginOnServer).toEqual({ medication: 'Amoxicillin', doseMg: 500 });
+
+    // Incoming encrypted plugin message dispatches to exact & wildcard listeners
+    const receivedPluginEvents: PluginMessageEvent[] = [];
+    const receivedWildcard: PluginMessageEvent[] = [];
+    const unsubExact = client.onPluginMessage('ehr-clinical', 'vitals.update', (ev) =>
+      receivedPluginEvents.push(ev),
+    );
+    const unsubWild = client.onPluginMessage('ehr-clinical', '*', (ev) =>
+      receivedWildcard.push(ev),
+    );
+
+    const serverPluginEnvelope = await encryptEnvelope({
+      key: serverAesKey!,
+      kid: 'kid-enc-1',
+      payload: { hr: 72, bp: '120/80' },
+      aad: 'room-42',
+    });
+    transport.emitEvent('plugin.message', {
+      pluginId: 'ehr-clinical',
+      topic: 'vitals.update',
+      senderPeerId: 'peer-remote',
+      sentAt: 1700000020000,
+      envelope: serverPluginEnvelope,
+    });
+    await sleep(20);
+
+    expect(receivedPluginEvents.length).toBe(1);
+    expect(receivedPluginEvents[0]!.encrypted).toBe(true);
+    expect(receivedPluginEvents[0]!.payload).toEqual({ hr: 72, bp: '120/80' });
+    expect(receivedWildcard.length).toBe(1);
+
+    unsubExact();
+    unsubWild();
+    await client.destroy();
+  });
+});
+
+describe('S3 File Upload Progress, Cancel & Chat Attachments', () => {
+  test('reports upload progress, cancels cleanly via AbortController, and sends chat.send with attachmentIds', async () => {
+    const transport = new MockSignalingTransport();
+    const media = new MockMediaHarness();
+    wireStandardMediaHandlers(transport);
+
+    let fileSeq = 0;
+    transport.onRequest('chat.requestUpload', (data) => {
+      const id = `file_${++fileSeq}`;
+      return {
+        fileId: id,
+        storageKey: `rooms/room-42/${id}/${data.fileName}`,
+        uploadUrl: `https://s3.example.org/upload/${id}`,
+        method: 'PUT',
+        headers: { 'x-amz-acl': 'private' },
+        expiresAt: Date.now() + 60_000,
+      };
+    });
+    transport.onRequest('chat.requestDownload', (data) => ({
+      fileId: data.fileId,
+      downloadUrl: `https://s3.example.org/download/${data.fileId}?sig=abc`,
+      expiresAt: Date.now() + 300_000,
+    }));
+
+    const sentChatPayloads: any[] = [];
+    transport.onRequest('chat.send', (data) => {
+      sentChatPayloads.push(data);
+      return { ok: true };
+    });
+
+    let uploadMode: 'succeed' | 'wait-for-abort' = 'succeed';
+    let abortObserved = false;
+
+    const uploader = async ({ onProgress, signal }: FileUploadTransportParams) => {
+      if (uploadMode === 'wait-for-abort') {
+        await new Promise<void>((_, reject) => {
+          onProgress(100, 1000);
+          signal.addEventListener('abort', () => {
+            abortObserved = true;
+            reject(new UploadCancelledError());
+          });
+        });
+        return;
+      }
+      onProgress(250, 1000);
+      await sleep(5);
+      onProgress(750, 1000);
+      await sleep(5);
+      onProgress(1000, 1000);
+    };
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+      fileUploader: uploader,
+    });
+
+    await client.join({ roomId: 'room-42', token: 'tok' });
+
+    // 1. Upload with progress callbacks
+    const progressValues: number[] = [];
+    const bytes = new Uint8Array(1000);
+    const uploadResult = await client.uploadFile(
+      { name: 'lab-report.pdf', type: 'application/pdf', size: 1000, data: bytes },
+      { onProgress: (p) => progressValues.push(p) },
+    );
+
+    expect(uploadResult.fileId).toBe('file_1');
+    expect(progressValues).toEqual([0.25, 0.75, 1]);
+    expect(client.getSnapshot().uploads[uploadResult.uploadId]!.status).toBe('uploaded');
+    expect(client.getSnapshot().uploads[uploadResult.uploadId]!.progress).toBe(1);
+
+    // 2. Cancel mid-upload via AbortController
+    uploadMode = 'wait-for-abort';
+    const cancelTask = client.uploadFile({
+      name: 'large-scan.dcm',
+      type: 'application/dicom',
+      size: 1000,
+      data: bytes,
+    });
+    await sleep(15);
+    cancelTask.cancel();
+    await expect(cancelTask.promise).rejects.toBeInstanceOf(UploadCancelledError);
+    expect(abortObserved).toBe(true);
+    expect(client.getSnapshot().uploads[cancelTask.uploadId]!.status).toBe('cancelled');
+
+    // 3. sendChatMessage with files uploads & sends attachmentIds
+    uploadMode = 'succeed';
+    await client.sendChatMessage({
+      text: 'Attached MRI scan',
+      files: [{ name: 'mri.png', type: 'image/png', size: 1000, data: bytes }],
+    });
+    expect(sentChatPayloads.length).toBe(1);
+    expect(sentChatPayloads[0].text).toBe('Attached MRI scan');
+    expect(sentChatPayloads[0].attachmentIds).toEqual(['file_3']);
+
+    // 4. Presigned download URL
+    const dl = await client.getAttachmentDownloadUrl('file_3');
+    expect(dl.downloadUrl).toContain('file_3');
+
+    await client.destroy();
+  });
+});
+
+describe('Media Worker Failover Recovery', () => {
+  test('transparently rebuilds transports & re-produces local tracks while preserving chat and participants', async () => {
+    const transport = new MockSignalingTransport();
+    const media = new MockMediaHarness();
+    wireStandardMediaHandlers(transport, {
+      joinSnapshot: () =>
+        makeSnapshot({
+          producers: [
+            {
+              producerId: 'remote_video_old',
+              peerId: 'peer-remote',
+              kind: 'video',
+              source: 'webcam',
+              paused: false,
+            },
+          ],
+        }),
+    });
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    await client.join({ roomId: 'room-42', token: 'tok', audio: true, video: true });
+
+    // Deliver a chat message before failover
+    transport.emitEvent('chat.message', {
+      messageId: 'msg-before-failover',
+      roomId: 'room-42',
+      senderPeerId: 'peer-remote',
+      senderParticipantId: 'user-pt-2',
+      senderDisplayName: 'Patient Sam',
+      text: 'Still here?',
+      attachments: [],
+      createdAt: 1700000050000,
+    });
+    await sleep(10);
+
+    const oldSend = media.sendTransports[0]!;
+    const oldRecv = media.recvTransports[0]!;
+    const micTrack = client.getSnapshot().localTracks.mic as FakeTrack;
+    const camTrack = client.getSnapshot().localTracks.webcam as FakeTrack;
+
+    // Trigger media.workerFailover
+    transport.emitEvent('media.workerFailover', {
+      producers: [
+        {
+          producerId: 'remote_video_new',
+          peerId: 'peer-remote',
+          kind: 'video',
+          source: 'webcam',
+          paused: false,
+        },
+      ],
+    });
+    await sleep(30);
+
+    // Old transports closed, new transports created with iceServers
+    expect(oldSend.closed).toBe(true);
+    expect(oldRecv.closed).toBe(true);
+    expect(media.sendTransports.length).toBe(2);
+    expect(media.recvTransports.length).toBe(2);
+    expect(media.sendTransports[1]!.createdWithOptions.iceServers).toEqual(SAMPLE_ICE_SERVERS);
+    expect(media.recvTransports[1]!.createdWithOptions.iceServers).toEqual(SAMPLE_ICE_SERVERS);
+
+    // Local tracks were NOT stopped and were re-produced on the new send transport
+    expect(micTrack.stopped).toBe(false);
+    expect(camTrack.stopped).toBe(false);
+    expect(media.sendTransports[1]!.produced.length).toBe(2);
+    const newCamProd = media.sendTransports[1]!.produced.find((p) => p.kind === 'video')!;
+    expect(newCamProd.track).toBe(camTrack);
+    expect(newCamProd.produceOptions.encodings).toEqual(DEFAULT_SIMULCAST_ENCODINGS);
+
+    // New remote producer was consumed
+    const remoteStreams = Object.values(client.getSnapshot().remoteStreams);
+    expect(remoteStreams.length).toBe(1);
+    expect(remoteStreams[0]!.producerId).toBe('remote_video_new');
+
+    // Chat messages & participants remained untouched!
+    expect(client.getSnapshot().messages.length).toBe(1);
+    expect(client.getSnapshot().messages[0]!.text).toBe('Still here?');
+    expect(Object.keys(client.getSnapshot().participants).sort()).toEqual([
+      'peer-me',
+      'peer-remote',
+    ]);
+    expect(client.getSnapshot().connectionState).toBe('connected');
+
+    await client.destroy();
+  });
+});
+
+describe('Recording, Moderation & Lobby Actions', () => {
+  test('wires recording consent/control and moderation RPCs cleanly', async () => {
+    const transport = new MockSignalingTransport();
+    const media = new MockMediaHarness();
+    wireStandardMediaHandlers(transport);
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    await client.join({ roomId: 'room-42', token: 'tok', audio: true, video: true });
+
+    await client.startRecording({ requireConsent: true, title: 'Visit #1' });
+    transport.emitEvent('recording.consentRequired', {
+      recordingId: 'rec-1',
+      consent: {
+        recordingId: 'rec-1',
+        required: true,
+        requestedBy: 'peer-me',
+        requestedAt: 1700000000000,
+        responses: {},
+      },
+    });
+    expect(client.getSnapshot().recording.status).toBe('consent_pending');
+    await client.respondRecordingConsent('rec-1', 'accepted');
+    transport.emitEvent('recording.statusChanged', { recordingId: 'rec-1', status: 'recording' });
+    expect(client.getSnapshot().recording.status).toBe('recording');
+    await client.stopRecording();
+
+    await client.lockRoom();
+    await client.unlockRoom();
+    await client.admitLobbyPeer('peer-lobby-1');
+    await client.rejectLobbyPeer('peer-lobby-2');
+    await client.mutePeer('peer-remote');
+    await client.stopPeerVideo('peer-remote');
+    await client.kickPeer('peer-remote');
+    await client.closeRoom();
+
+    // Moderator muted us
+    transport.emitEvent('moderator.muted', {});
+    expect(client.getSnapshot().micMuted).toBe(true);
+
+    // Moderator stopped our video
+    transport.emitEvent('moderator.videoStopped', {});
+    await sleep(10);
+    expect(client.getSnapshot().camOff).toBe(true);
+
+    const actions = transport.requests.map((r) => r.action);
+    expect(actions).toEqual(
+      expect.arrayContaining([
+        'recording.start',
+        'recording.respondConsent',
+        'recording.stop',
+        'room.lock',
+        'room.unlock',
+        'lobby.admit',
+        'lobby.reject',
+        'moderator.mutePeer',
+        'moderator.stopPeerVideo',
+        'moderator.kickPeer',
+        'moderator.closeRoom',
+      ]),
+    );
+
+    await client.destroy();
+  });
+});

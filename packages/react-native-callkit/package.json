@@ -1,0 +1,51 @@
+{
+  "name": "@scriptechn/meet-react-native-callkit",
+  "version": "0.1.0",
+  "description": "CallKit (iOS) and Core Telecom (Android) integration for Scriptech Meet telemedicine apps: scheduled-visit and ringing-call flows, VoIP push with native cancellation, and engine-agnostic WebRTC audio-session handoff.",
+  "license": "MIT",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "react-native": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./app.plugin.js": "./app.plugin.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "ios",
+    "android/build.gradle",
+    "android/consumer-rules.pro",
+    "android/src",
+    "app.plugin.js",
+    "expo-module.config.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "react-native",
+    "expo",
+    "callkit",
+    "pushkit",
+    "voip",
+    "core-telecom",
+    "telemedicine",
+    "webrtc"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/"
+  },
+  "peerDependencies": {
+    "expo": ">=52.0.0",
+    "react-native": "*"
+  },
+  "peerDependenciesMeta": {
+    "expo": {
+      "optional": true
+    },
+    "react-native": {
+      "optional": true
+    }
+  }
+}

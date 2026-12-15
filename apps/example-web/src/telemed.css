@@ -1,0 +1,402 @@
+/* Telemedicine App Theme — overrides @scriptechn/meet-web CSS variables */
+:root {
+  --meet-bg: #08121f;
+  --meet-surface: #0e1b2d;
+  --meet-surface-elevated: #16263d;
+  --meet-surface-hover: #1f3351;
+  --meet-border: rgba(148, 163, 184, 0.22);
+  --meet-accent: #0ea5e9;
+  --meet-accent-hover: #0284c7;
+  --meet-accent-soft: rgba(14, 165, 233, 0.18);
+  --meet-speaking-ring: #14b8a6;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--meet-bg);
+  color: #f8fafc;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.tm-shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+/* --- Landing Setup Card --- */
+
+.tm-landing {
+  min-height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(circle at 20% 20%, rgba(14, 165, 233, 0.14), transparent 45%),
+    radial-gradient(circle at 80% 80%, rgba(20, 184, 166, 0.12), transparent 45%),
+    var(--meet-bg);
+}
+
+.tm-landing__card {
+  width: 100%;
+  max-width: 520px;
+  background: var(--meet-surface);
+  border: 1px solid var(--meet-border);
+  border-radius: 16px;
+  padding: 28px;
+  box-shadow: 0 20px 50px rgba(2, 6, 23, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.tm-brand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tm-brand__title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.tm-brand__subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #94a3b8;
+}
+
+.tm-role-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tm-role-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--meet-border);
+  background: var(--meet-surface-elevated);
+  color: #f8fafc;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.tm-role-card--selected {
+  border-color: var(--meet-accent);
+  background: var(--meet-accent-soft);
+}
+
+.tm-role-card strong {
+  font-size: 14px;
+}
+
+.tm-role-card span {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.tm-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tm-form__row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.tm-muted {
+  margin: 0;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+/* --- Telemedicine Plugins --- */
+
+.tm-panel {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.tm-panel__banner {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(14, 165, 233, 0.14);
+  border: 1px solid rgba(14, 165, 233, 0.3);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.tm-panel__banner span {
+  color: #cbd5e1;
+}
+
+.tm-success-box {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.15);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+  font-size: 12px;
+}
+
+.tm-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tm-section__title {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #94a3b8;
+}
+
+.tm-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tm-card-item {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--meet-surface-elevated);
+  border: 1px solid var(--meet-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.tm-card-item__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tm-pill--danger {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+}
+
+.tm-chart-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--meet-border);
+}
+
+.tm-chart-header__name {
+  margin: 0 0 3px;
+  font-size: 16px;
+}
+
+.tm-chart-complaint {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--meet-surface-elevated);
+  border: 1px solid var(--meet-border);
+  font-size: 13px;
+}
+
+.tm-labs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.tm-labs-table th,
+.tm-labs-table td {
+  text-align: left;
+  padding: 7px 6px;
+  border-bottom: 1px solid var(--meet-border);
+}
+
+.tm-labs-table th {
+  color: #94a3b8;
+  font-weight: 600;
+}
+
+.tm-labs-table__date {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.tm-lab-abnormal {
+  color: #fbbf24;
+  font-weight: 700;
+}
+
+/* --- Live Vitals Badge (`tile.badge`) --- */
+
+.tm-vitals-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(6, 78, 59, 0.85);
+  border: 1px solid rgba(20, 184, 166, 0.55);
+  backdrop-filter: blur(6px);
+  color: #ecfdf5;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tm-vitals-pill__metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tm-vitals-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2dd4bf;
+}
+
+.tm-vitals-pill__sep {
+  opacity: 0.45;
+}
+
+/* --- Prejoin Telehealth Consent Card --- */
+
+.tm-consent-card {
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--meet-surface-elevated);
+  border: 1px solid var(--meet-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tm-consent-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tm-consent-card__body {
+  margin: 0;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+.tm-consent-card__checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.tm-consent-card__checkbox input {
+  margin-top: 3px;
+  accent-color: var(--meet-accent);
+}
+
+/* --- Floating e-Prescription Toast --- */
+
+.tm-toast-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 340px;
+}
+
+.tm-rx-toast {
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--meet-surface-elevated);
+  border: 1px solid rgba(14, 165, 233, 0.45);
+  box-shadow: 0 12px 30px rgba(2, 6, 23, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tm-rx-toast__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tm-rx-toast__med {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #38bdf8;
+}
+
+.tm-rx-toast__meta,
+.tm-rx-toast__note {
+  margin: 0;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+/* --- Postcall SOAP Summary Box --- */
+
+.tm-soap-card {
+  text-align: left;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--meet-surface-elevated);
+  border: 1px solid var(--meet-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.tm-soap-card p {
+  margin: 0;
+  color: #cbd5e1;
+}

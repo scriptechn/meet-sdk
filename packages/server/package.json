@@ -1,0 +1,23 @@
+{
+  "name": "@scriptechn/meet-server",
+  "version": "0.1.0",
+  "description": "Stateless Redis-backed embeddable meeting control plane with default-deny authorization, encrypted chat + S3 uploads, and multi-sink egress.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/"
+  },
+  "dependencies": {
+    "@scriptechn/meet-protocol": "workspace:*",
+    "ioredis": "^5.6.0",
+    "ws": "^8.18.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.1"
+  }
+}

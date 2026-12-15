@@ -1,0 +1,25 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.scriptechn.meet.callkit'
+version = '0.1.0'
+
+android {
+  namespace "com.scriptechn.meet.callkit"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+    consumerProguardFiles "consumer-rules.pro"
+  }
+  lintOptions {
+    abortOnError false
+  }
+}
+
+dependencies {
+  implementation("androidx.core:core-telecom:1.1.0-alpha06")
+  // No WebRTC dependency: react-native-webrtc's media-projection switch is set
+  // reflectively (MeetCallKitPackage), and audio is owned by Core Telecom.
+}

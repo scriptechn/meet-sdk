@@ -1,0 +1,1700 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import WebSocket, { WebSocketServer } from 'ws';
+import {
+  ALL_PERMISSIONS,
+  decryptEnvelope,
+  deriveSessionAesKey,
+  encryptEnvelope,
+  generateEcdhKeyPair,
+  type ChatMessage,
+  type CreatedConsumerInfo,
+  type CreatedTransportInfo,
+  type EgressStartParams,
+  type HeadObjectResult,
+  type MediaNodeHeartbeat,
+  type MediaPlaneDriver,
+  type Permission,
+  type PlainTransportInfo,
+  type RecorderEgressDriver,
+  type RecordingArtifact,
+  type RecordingStopReason,
+  type RoomStateSnapshot,
+  type StorageAdapter,
+  type WireEventFrame,
+  type WireResponseFrame,
+} from '@scriptechn/meet-protocol';
+import {
+  MeetingServer,
+  MemoryEventBus,
+  MemoryRoomStateStore,
+  RedisRoomStateStore,
+  type AuditEvent,
+  type AuthorizeJoinContext,
+  type AuthorizeJoinResult,
+} from '../src/index.js';
+import type { Redis } from 'ioredis';
+
+// --- Test Doubles ---
+
+class MockMediaDriver implements MediaPlaneDriver {
+  readonly mode = 'embedded' as const;
+  private counter = 0;
+  private nodeLostHandlers = new Set<(nodeId: string) => void>();
+  private nextNodeSeq = 1;
+
+  readonly createdRouters: Array<{ nodeId: string; routerId: string; roomId: string }> = [];
+  readonly closedRouters: Array<{ nodeId: string; routerId: string }> = [];
+  readonly closedProducers: string[] = [];
+  readonly pausedProducers: string[] = [];
+
+  async listHealthyNodes(): Promise<MediaNodeHeartbeat[]> {
+    return [
+      {
+        nodeId: `media-node-${this.nextNodeSeq}`,
+        region: 'us-east',
+        announcedIp: '127.0.0.1',
+        status: 'ready',
+        cpuLoad: 0.1,
+        workerCount: 2,
+        activeRouters: this.createdRouters.length,
+        activeTransports: 0,
+        updatedAt: Date.now(),
+      },
+    ];
+  }
+
+  async createRouter(params: {
+    nodeId?: string;
+    roomId: string;
+    region?: string;
+  }): Promise<{ nodeId: string; routerId: string; rtpCapabilities: Record<string, unknown> }> {
+    const nodeId = params.nodeId ?? `media-node-${this.nextNodeSeq}`;
+    const routerId = `router_${++this.counter}`;
+    this.createdRouters.push({ nodeId, routerId, roomId: params.roomId });
+    return {
+      nodeId,
+      routerId,
+      rtpCapabilities: { codecs: [{ mimeType: 'audio/opus', clockRate: 48000 }] },
+    };
+  }
+
+  async closeRouter(params: { nodeId: string; routerId: string }): Promise<void> {
+    this.closedRouters.push(params);
+  }
+
+  async getRouterRtpCapabilities(): Promise<Record<string, unknown>> {
+    return { codecs: [{ mimeType: 'audio/opus', clockRate: 48000 }] };
+  }
+
+  async createWebRtcTransport(): Promise<CreatedTransportInfo> {
+    return {
+      id: `transport_${++this.counter}`,
+      iceParameters: { usernameFragment: 'ufrag', password: 'pwd' },
+      iceCandidates: [{ ip: '127.0.0.1', port: 40000, protocol: 'udp' }],
+      dtlsParameters: { fingerprints: [] },
+    };
+  }
+
+  async connectWebRtcTransport(): Promise<void> {}
+
+  async restartIce(params: {
+    nodeId: string;
+    transportId: string;
+  }): Promise<Record<string, unknown>> {
+    return {
+      usernameFragment: `restarted_${params.transportId}`,
+      password: 'new-ice-password',
+      iceLite: true,
+    };
+  }
+
+  async closeTransport(): Promise<void> {}
+
+  async produce(): Promise<{ producerId: string }> {
+    return { producerId: `producer_${++this.counter}` };
+  }
+
+  async closeProducer(params: { nodeId: string; producerId: string }): Promise<void> {
+    this.closedProducers.push(params.producerId);
+  }
+
+  async pauseProducer(params: { nodeId: string; producerId: string }): Promise<void> {
+    this.pausedProducers.push(params.producerId);
+  }
+
+  async resumeProducer(): Promise<void> {}
+
+  async consume(params: {
+    nodeId: string;
+    routerId: string;
+    transportId: string;
+    producerId: string;
+    rtpCapabilities: Record<string, unknown>;
+    paused?: boolean;
+  }): Promise<CreatedConsumerInfo> {
+    return {
+      id: `consumer_${++this.counter}`,
+      producerId: params.producerId,
+      kind: 'audio',
+      rtpParameters: { codecs: [] },
+      type: 'simple',
+      producerPaused: false,
+    };
+  }
+
+  async closeConsumer(): Promise<void> {}
+  async pauseConsumer(): Promise<void> {}
+  async resumeConsumer(): Promise<void> {}
+  async setConsumerPreferredLayers(): Promise<void> {}
+  async setConsumerPriority(): Promise<void> {}
+  async requestConsumerKeyFrame(): Promise<void> {}
+
+  async createPlainTransport(): Promise<PlainTransportInfo> {
+    return { id: `plain_${++this.counter}`, ip: '127.0.0.1', port: 45000 };
+  }
+
+  async connectPlainTransport(): Promise<void> {}
+
+  async pipeProducerToRouter(): Promise<{ pipedProducerId: string }> {
+    return { pipedProducerId: `piped_${++this.counter}` };
+  }
+
+  onNodeLost(handler: (nodeId: string) => void): () => void {
+    this.nodeLostHandlers.add(handler);
+    return () => {
+      this.nodeLostHandlers.delete(handler);
+    };
+  }
+
+  simulateNodeLost(deadNodeId: string): void {
+    this.nextNodeSeq += 1;
+    for (const handler of this.nodeLostHandlers) {
+      handler(deadNodeId);
+    }
+  }
+
+  async close(): Promise<void> {}
+}
+
+class MockStorageAdapter implements StorageAdapter {
+  readonly objects = new Map<string, { body: Uint8Array; contentType: string }>();
+
+  async createPresignedUpload(params: {
+    key: string;
+    contentType: string;
+    contentLength: number;
+    expiresInSeconds: number;
+    metadata?: Record<string, string>;
+  }): Promise<{ uploadUrl: string; headers: Record<string, string>; expiresAt: number }> {
+    return {
+      uploadUrl: `https://s3.mock.local/upload/${encodeURIComponent(params.key)}`,
+      headers: { 'content-type': params.contentType },
+      expiresAt: Date.now() + params.expiresInSeconds * 1000,
+    };
+  }
+
+  async headObject(key: string): Promise<HeadObjectResult> {
+    const obj = this.objects.get(key);
+    if (!obj) return { exists: false };
+    return {
+      exists: true,
+      size: obj.body.byteLength,
+      contentType: obj.contentType,
+      etag: `"etag-${obj.body.byteLength}"`,
+    };
+  }
+
+  async createPresignedDownload(params: {
+    key: string;
+    fileName?: string;
+    expiresInSeconds: number;
+  }): Promise<{ downloadUrl: string; expiresAt: number }> {
+    return {
+      downloadUrl: `https://s3.mock.local/download/${encodeURIComponent(params.key)}?fn=${encodeURIComponent(params.fileName ?? '')}`,
+      expiresAt: Date.now() + params.expiresInSeconds * 1000,
+    };
+  }
+
+  async putObject(params: {
+    key: string;
+    body: Uint8Array | string;
+    contentType: string;
+  }): Promise<void> {
+    const bytes =
+      typeof params.body === 'string' ? new TextEncoder().encode(params.body) : params.body;
+    this.objects.set(params.key, { body: bytes, contentType: params.contentType });
+  }
+
+  async getObject(key: string): Promise<Uint8Array> {
+    const obj = this.objects.get(key);
+    if (!obj) throw new Error('Not found');
+    return obj.body;
+  }
+
+  async deleteObject(key: string): Promise<void> {
+    this.objects.delete(key);
+  }
+}
+
+class MockRecorderDriver implements RecorderEgressDriver {
+  readonly startCalls: EgressStartParams[] = [];
+  readonly attachedProducers: Array<{ recordingId: string; producerId: string }> = [];
+  readonly detachedProducers: Array<{ recordingId: string; producerId: string }> = [];
+  readonly stopCalls: Array<{ recordingId: string; reason: RecordingStopReason }> = [];
+  readonly lostMediaNodes: string[] = [];
+  private artifactHandlers = new Set<(artifact: RecordingArtifact) => void>();
+
+  async startRecording(params: EgressStartParams): Promise<{ recorderId: string }> {
+    this.startCalls.push(params);
+    return { recorderId: `recorder_${this.startCalls.length}` };
+  }
+
+  async attachProducer(params: {
+    recordingId: string;
+    producerId: string;
+    peerId: string;
+    kind: 'audio' | 'video';
+    source: 'mic' | 'webcam' | 'screen' | 'screen-audio';
+  }): Promise<void> {
+    this.attachedProducers.push({ recordingId: params.recordingId, producerId: params.producerId });
+  }
+
+  async detachProducer(params: { recordingId: string; producerId: string }): Promise<void> {
+    this.detachedProducers.push(params);
+  }
+
+  async emitEvent(): Promise<void> {}
+
+  async stopRecording(recordingId: string, reason: RecordingStopReason): Promise<void> {
+    this.stopCalls.push({ recordingId, reason });
+  }
+
+  async handleMediaNodeLost(mediaNodeId: string): Promise<string[]> {
+    this.lostMediaNodes.push(mediaNodeId);
+    return [];
+  }
+
+  onArtifactEvent(handler: (artifact: RecordingArtifact) => void): () => void {
+    this.artifactHandlers.add(handler);
+    return () => {
+      this.artifactHandlers.delete(handler);
+    };
+  }
+
+  emitArtifact(artifact: RecordingArtifact): void {
+    for (const h of this.artifactHandlers) h(artifact);
+  }
+
+  async close(): Promise<void> {}
+}
+
+// --- Test WS Client Helper ---
+
+class TestWsClient {
+  readonly ws: WebSocket;
+  readonly rawFrames: string[] = [];
+  readonly events: WireEventFrame[] = [];
+  private reqCounter = 0;
+  private pending = new Map<
+    string,
+    { resolve: (res: WireResponseFrame) => void; reject: (err: Error) => void }
+  >();
+  private eventWaiters: Array<{
+    predicate: (evt: WireEventFrame) => boolean;
+    resolve: (evt: WireEventFrame) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.on('message', (data) => {
+      const text = typeof data === 'string' ? data : data.toString('utf8');
+      this.rawFrames.push(text);
+      const parsed = JSON.parse(text) as WireResponseFrame | WireEventFrame;
+      if (parsed.type === 'res') {
+        const waiter = this.pending.get(parsed.id);
+        if (waiter) {
+          this.pending.delete(parsed.id);
+          waiter.resolve(parsed);
+        }
+      } else if (parsed.type === 'evt') {
+        this.events.push(parsed);
+        for (let i = this.eventWaiters.length - 1; i >= 0; i--) {
+          const w = this.eventWaiters[i]!;
+          if (w.predicate(parsed)) {
+            clearTimeout(w.timer);
+            this.eventWaiters.splice(i, 1);
+            w.resolve(parsed);
+          }
+        }
+      }
+    });
+  }
+
+  static async connect(url: string): Promise<TestWsClient> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(url);
+      ws.once('open', () => resolve(new TestWsClient(ws)));
+      ws.once('error', (err) => reject(err));
+    });
+  }
+
+  async sendRaw(frame: Record<string, unknown>): Promise<WireResponseFrame> {
+    const id = (frame.id as string) ?? `req_${++this.reqCounter}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Timeout waiting for response to ${String(frame.action)}`));
+      }, 5000);
+
+      this.pending.set(id, {
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      this.ws.send(JSON.stringify({ ...frame, id }));
+    });
+  }
+
+  async rpc<T = unknown>(action: string, data: unknown = {}): Promise<T> {
+    const res = await this.sendRaw({ type: 'req', action, data });
+    if (!res.ok) {
+      const err = new Error(res.error?.message ?? 'RPC failed') as Error & { code?: string };
+      err.code = res.error?.code;
+      throw err;
+    }
+    return res.data as T;
+  }
+
+  async rpcExpectError(action: string, data: unknown = {}): Promise<{ code: string; message: string }> {
+    const res = await this.sendRaw({ type: 'req', action, data });
+    if (res.ok) {
+      throw new Error(`Expected action "${action}" to fail, but it succeeded`);
+    }
+    return {
+      code: res.error?.code ?? 'UNKNOWN',
+      message: res.error?.message ?? '',
+    };
+  }
+
+  waitForEvent(
+    eventName: string,
+    predicate?: (data: unknown) => boolean,
+    timeoutMs = 3000,
+  ): Promise<WireEventFrame> {
+    const existing = this.events.find(
+      (e) => e.event === eventName && (!predicate || predicate(e.data)),
+    );
+    if (existing) {
+      return Promise.resolve(existing);
+    }
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for event "${eventName}"`));
+      }, timeoutMs);
+
+      this.eventWaiters.push({
+        predicate: (e) => e.event === eventName && (!predicate || predicate(e.data)),
+        resolve,
+        timer,
+      });
+    });
+  }
+
+  async close(): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) return;
+    await new Promise<void>((resolve) => {
+      this.ws.once('close', () => resolve());
+      this.ws.close();
+    });
+  }
+}
+
+async function startHttpServer(): Promise<{ server: http.Server; port: number }> {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200);
+    res.end('ok');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  return { server, port };
+}
+
+async function closeHttpServer(server: http.Server): Promise<void> {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+const DOCTOR_PERMISSIONS: Permission[] = [...ALL_PERMISSIONS];
+const PATIENT_PERMISSIONS: Permission[] = [
+  'media:audio',
+  'media:video',
+  'chat:send',
+  'plugin:message',
+];
+
+function createTokenAuthorizer() {
+  return {
+    async authorizeJoin(ctx: AuthorizeJoinContext): Promise<AuthorizeJoinResult> {
+      if (ctx.token === 'tok_doctor') {
+        return {
+          participantId: 'user_doctor_1',
+          displayName: 'Dr. Rivera',
+          role: 'clinician',
+          permissions: DOCTOR_PERMISSIONS,
+          opaqueMetadata: { secretChartId: 'PHI-CHART-9991' },
+        };
+      }
+      if (ctx.token === 'tok_patient') {
+        return {
+          participantId: 'user_patient_1',
+          displayName: 'Alex Patient',
+          role: 'patient',
+          permissions: PATIENT_PERMISSIONS,
+          opaqueMetadata: { mrn: 'PHI-MRN-12345' },
+        };
+      }
+      if (ctx.token === 'tok_lobby') {
+        return {
+          lobby: true,
+          participant: {
+            participantId: 'user_guest_1',
+            displayName: 'Waiting Guest',
+            role: 'guest',
+            permissions: ['media:audio', 'chat:send'],
+          },
+        };
+      }
+      return { denied: true, reason: 'Invalid meeting token' };
+    },
+  };
+}
+
+const ICE_CONFIG = {
+  async getIceServers() {
+    return [
+      { urls: 'stun:stun.example.org:3478' },
+      {
+        urls: ['turn:turn.example.org:3478?transport=udp', 'turns:turn.example.org:5349'],
+        username: 'ephemeral-user',
+        credential: 'ephemeral-pass',
+      },
+    ];
+  },
+};
+
+// Track resources to clean up after each test
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop()!;
+    await fn().catch(() => {});
+  }
+});
+
+describe('MeetingServer (@scriptechn/meet-server)', () => {
+  test('1. Multi-pod stateless operation: cross-pod presence, encrypted chat/plugin, and pod failover via session.resume', async () => {
+    const eventBus = new MemoryEventBus();
+    const sharedStore = new MemoryRoomStateStore({ eventBus });
+    const media = new MockMediaDriver();
+    const auth = createTokenAuthorizer();
+
+    const pod1 = new MeetingServer({
+      podId: 'api-pod-1',
+      stateStore: sharedStore,
+      media,
+      auth,
+      ice: ICE_CONFIG,
+    });
+    const pod2 = new MeetingServer({
+      podId: 'api-pod-2',
+      stateStore: sharedStore,
+      media,
+      auth,
+      ice: ICE_CONFIG,
+    });
+
+    const http1 = await startHttpServer();
+    const http2 = await startHttpServer();
+    pod1.attach(http1.server, { path: '/meet-ws' });
+    pod2.attach(http2.server, { path: '/meet-ws' });
+
+    cleanups.push(async () => {
+      await pod1.close();
+      await pod2.close();
+      await closeHttpServer(http1.server);
+      await closeHttpServer(http2.server);
+    });
+
+    // Doctor connects to Pod #1 with ECDH keypair
+    const doctorKeys = await generateEcdhKeyPair();
+    const doctorWs = await TestWsClient.connect(`ws://127.0.0.1:${http1.port}/meet-ws`);
+    cleanups.push(() => doctorWs.close());
+
+    const doctorJoin = await doctorWs.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'visit-101',
+      token: 'tok_doctor',
+      clientPublicKey: doctorKeys.publicKeyRaw,
+    });
+
+    expect(doctorJoin.status).toBe('joined');
+    expect(doctorJoin.iceServers.length).toBe(2);
+    expect(doctorJoin.serverPublicKey).toBeDefined();
+    expect(doctorJoin.encryptionKeyId).toBeDefined();
+
+    const doctorAesKey = await deriveSessionAesKey({
+      privateKey: doctorKeys.privateKey,
+      peerPublicKeyRaw: doctorJoin.serverPublicKey!,
+      salt: `${doctorJoin.roomId}:${doctorJoin.sessionId}`,
+    });
+
+    // Patient connects to Pod #2 with ECDH keypair
+    const patientKeys = await generateEcdhKeyPair();
+    const patientWs = await TestWsClient.connect(`ws://127.0.0.1:${http2.port}/meet-ws`);
+    cleanups.push(() => patientWs.close());
+
+    const peerJoinedPromise = doctorWs.waitForEvent('peer.joined');
+
+    const patientJoin = await patientWs.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'visit-101',
+      token: 'tok_patient',
+      clientPublicKey: patientKeys.publicKeyRaw,
+    });
+
+    expect(patientJoin.status).toBe('joined');
+    expect(patientJoin.participants.length).toBe(2);
+    expect(patientJoin.iceServers.length).toBe(2);
+
+    const patientAesKey = await deriveSessionAesKey({
+      privateKey: patientKeys.privateKey,
+      peerPublicKeyRaw: patientJoin.serverPublicKey!,
+      salt: `${patientJoin.roomId}:${patientJoin.sessionId}`,
+    });
+
+    // Doctor on Pod #1 receives cross-pod peer.joined for Patient on Pod #2
+    const peerJoinedEvt = await peerJoinedPromise;
+    expect((peerJoinedEvt.data as { peer: { peerId: string } }).peer.peerId).toBe(
+      patientJoin.peerId,
+    );
+
+    // Doctor creates transport, tests restartIce, and produces mic on Pod #1
+    const sendTransport = await doctorWs.rpc<CreatedTransportInfo>('media.createTransport', {
+      direction: 'send',
+    });
+    const restarted = await doctorWs.rpc<{ iceParameters: Record<string, unknown> }>(
+      'media.restartIce',
+      { transportId: sendTransport.id },
+    );
+    expect(restarted.iceParameters.usernameFragment).toBe(`restarted_${sendTransport.id}`);
+
+    const newProdPromise = patientWs.waitForEvent('media.newProducer');
+    const { producerId: doctorMicId } = await doctorWs.rpc<{ producerId: string }>(
+      'media.produce',
+      {
+        transportId: sendTransport.id,
+        kind: 'audio',
+        source: 'mic',
+        rtpParameters: { codecs: [] },
+      },
+    );
+    const newProdEvt = await newProdPromise;
+    expect((newProdEvt.data as { producerId: string }).producerId).toBe(doctorMicId);
+
+    // Cross-pod encrypted chat: Doctor (Pod #1) -> Patient (Pod #2)
+    const secretChatText = 'Blood pressure looks great at 118/76';
+    const chatEnvelope = await encryptEnvelope({
+      key: doctorAesKey,
+      kid: doctorJoin.encryptionKeyId!,
+      payload: { text: secretChatText, clientMessageId: 'cmsg-1' },
+      aad: 'visit-101',
+    });
+
+    const patientChatPromise = patientWs.waitForEvent('chat.message');
+    await doctorWs.rpc('chat.send', { envelope: chatEnvelope });
+    const patientChatEvt = await patientChatPromise;
+
+    // Verify wire frames received by Patient NEVER contain plaintext secret
+    expect(patientWs.rawFrames.some((f) => f.includes(secretChatText))).toBe(false);
+
+    const encryptedChatData = patientChatEvt.data as {
+      messageId: string;
+      envelope: Parameters<typeof decryptEnvelope>[0]['envelope'];
+    };
+    const decryptedChat = await decryptEnvelope<ChatMessage>({
+      key: patientAesKey,
+      envelope: encryptedChatData.envelope,
+      expectedAad: 'visit-101',
+    });
+    expect(decryptedChat.text).toBe(secretChatText);
+    expect(decryptedChat.senderPeerId).toBe(doctorJoin.peerId);
+    expect(decryptedChat.clientMessageId).toBe('cmsg-1');
+
+    // Cross-pod encrypted plugin message: Doctor (Pod #1) -> Patient (Pod #2)
+    const pluginSecret = { rxCode: 'RX-AMOX-500', dosage: '500mg BID' };
+    const pluginEnvelope = await encryptEnvelope({
+      key: doctorAesKey,
+      kid: doctorJoin.encryptionKeyId!,
+      payload: pluginSecret,
+      aad: 'visit-101',
+    });
+
+    const patientPluginPromise = patientWs.waitForEvent('plugin.message');
+    await doctorWs.rpc('plugin.send', {
+      pluginId: 'ehr-prescription',
+      topic: 'draft-rx',
+      targetPeerId: patientJoin.peerId,
+      envelope: pluginEnvelope,
+    });
+
+    const patientPluginEvt = await patientPluginPromise;
+    expect(patientWs.rawFrames.some((f) => f.includes('RX-AMOX-500'))).toBe(false);
+    const pluginEvtData = patientPluginEvt.data as {
+      pluginId: string;
+      topic: string;
+      envelope: Parameters<typeof decryptEnvelope>[0]['envelope'];
+    };
+    expect(pluginEvtData.pluginId).toBe('ehr-prescription');
+    expect(pluginEvtData.topic).toBe('draft-rx');
+    const decryptedPlugin = await decryptEnvelope<typeof pluginSecret>({
+      key: patientAesKey,
+      envelope: pluginEvtData.envelope,
+      expectedAad: 'visit-101',
+    });
+    expect(decryptedPlugin).toEqual(pluginSecret);
+
+    // KILL Pod #1! Doctor seamlessly resumes on Pod #2 without losing room state or producers!
+    await pod1.close();
+    await closeHttpServer(http1.server);
+
+    const doctorResumeKeys = await generateEcdhKeyPair();
+    const doctorResumedWs = await TestWsClient.connect(`ws://127.0.0.1:${http2.port}/meet-ws`);
+    cleanups.push(() => doctorResumedWs.close());
+
+    const resumedSnapshot = await doctorResumedWs.rpc<RoomStateSnapshot>('session.resume', {
+      roomId: 'visit-101',
+      sessionId: doctorJoin.sessionId,
+      token: 'tok_doctor',
+      clientPublicKey: doctorResumeKeys.publicKeyRaw,
+    });
+
+    expect(resumedSnapshot.peerId).toBe(doctorJoin.peerId);
+    expect(resumedSnapshot.sessionId).toBe(doctorJoin.sessionId);
+    expect(resumedSnapshot.participants.length).toBe(2);
+    expect(resumedSnapshot.producers.some((p) => p.producerId === doctorMicId)).toBe(true);
+    expect(resumedSnapshot.iceServers.length).toBe(2);
+    expect(resumedSnapshot.serverPublicKey).toBeDefined();
+
+    // Doctor can still control their original producer from Pod #2!
+    const pauseRes = await doctorResumedWs.rpc<{ paused: boolean }>('media.pauseProducer', {
+      producerId: doctorMicId,
+    });
+    expect(pauseRes.paused).toBe(true);
+  });
+
+  test('2. Default-deny authorization, ownership checks, lobby isolation, and non-clobbering WS paths', async () => {
+    const media = new MockMediaDriver();
+    const storage = new MockStorageAdapter();
+    const recorder = new MockRecorderDriver();
+
+    const server = new MeetingServer({
+      media,
+      auth: createTokenAuthorizer(),
+      ice: ICE_CONFIG,
+      storage,
+      recorder,
+    });
+
+    const { server: httpServer, port } = await startHttpServer();
+
+    // Attach a SEPARATE host WS server at /ws to prove MeetingServer doesn't clobber host WS paths
+    const hostWss = new WebSocketServer({ noServer: true });
+    hostWss.on('connection', (ws) => {
+      ws.send('hello-from-host-ws');
+    });
+    httpServer.on('upgrade', (req, socket, head) => {
+      if (req.url === '/ws') {
+        hostWss.handleUpgrade(req, socket, head, (ws) => hostWss.emit('connection', ws, req));
+      }
+    });
+
+    server.attach(httpServer, { path: '/meet-ws' });
+    cleanups.push(async () => {
+      await server.close();
+      await new Promise<void>((resolve) => hostWss.close(() => resolve()));
+      await closeHttpServer(httpServer);
+    });
+
+    // Verify host /ws still works cleanly!
+    const hostMsg = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      ws.once('message', (d) => {
+        ws.close();
+        resolve(d.toString('utf8'));
+      });
+      ws.once('error', reject);
+    });
+    expect(hostMsg).toBe('hello-from-host-ws');
+
+    // Unauthenticated client checks
+    const unauthWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(() => unauthWs.close());
+
+    expect((await unauthWs.rpcExpectError('chat.send', { text: 'hi' })).code).toBe('UNAUTHORIZED');
+    expect((await unauthWs.rpcExpectError('unknown.hackAction', {})).code).toBe('UNKNOWN_ACTION');
+    expect(
+      (
+        await unauthWs.rpcExpectError('session.join', {
+          roomId: 'sec-room',
+          token: 'invalid_token',
+        })
+      ).code,
+    ).toBe('UNAUTHORIZED');
+
+    // Doctor joins and creates a producer
+    const doctorWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(() => doctorWs.close());
+    const doctor = await doctorWs.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'sec-room',
+      token: 'tok_doctor',
+    });
+    const docTransport = await doctorWs.rpc<CreatedTransportInfo>('media.createTransport', {
+      direction: 'send',
+    });
+    const { producerId: doctorProdId } = await doctorWs.rpc<{ producerId: string }>(
+      'media.produce',
+      {
+        transportId: docTransport.id,
+        kind: 'audio',
+        source: 'mic',
+        rtpParameters: {},
+      },
+    );
+
+    // Patient joins (lacks moderation, room:lock, room:close, recording:control, chat:file, media:screen)
+    const patientWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(() => patientWs.close());
+    const patient = await patientWs.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'sec-room',
+      token: 'tok_patient',
+    });
+
+    // Patient CANNOT perform privileged actions
+    expect(
+      (await patientWs.rpcExpectError('moderator.kickPeer', { peerId: doctor.peerId })).code,
+    ).toBe('FORBIDDEN');
+    expect((await patientWs.rpcExpectError('moderator.closeRoom', {})).code).toBe('FORBIDDEN');
+    expect((await patientWs.rpcExpectError('room.lock', {})).code).toBe('FORBIDDEN');
+    expect((await patientWs.rpcExpectError('recording.start', {})).code).toBe('FORBIDDEN');
+    expect(
+      (
+        await patientWs.rpcExpectError('chat.requestUpload', {
+          fileName: 'a.pdf',
+          mimeType: 'application/pdf',
+          size: 100,
+        })
+      ).code,
+    ).toBe('FORBIDDEN');
+
+    // Patient CANNOT produce screen without media:screen
+    const patTransport = await patientWs.rpc<CreatedTransportInfo>('media.createTransport', {
+      direction: 'send',
+    });
+    expect(
+      (
+        await patientWs.rpcExpectError('media.produce', {
+          transportId: patTransport.id,
+          kind: 'video',
+          source: 'screen',
+          rtpParameters: {},
+        })
+      ).code,
+    ).toBe('FORBIDDEN');
+
+    // Patient CANNOT close or pause Doctor's producer!
+    expect(
+      (await patientWs.rpcExpectError('media.closeProducer', { producerId: doctorProdId })).code,
+    ).toBe('FORBIDDEN');
+    expect(
+      (await patientWs.rpcExpectError('media.pauseProducer', { producerId: doctorProdId })).code,
+    ).toBe('FORBIDDEN');
+
+    // Forged attachment ID fails with FILE_NOT_VERIFIED
+    expect(
+      (
+        await patientWs.rpcExpectError('chat.send', {
+          text: 'forged file',
+          attachmentIds: ['forged-file-id-123'],
+        })
+      ).code,
+    ).toBe('FILE_NOT_VERIFIED');
+
+    // Lobby peer CANNOT produce, chat, or see participants
+    const lobbyWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(() => lobbyWs.close());
+    const waitingNotif = doctorWs.waitForEvent('lobby.peerWaiting');
+    const lobbySnap = await lobbyWs.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'sec-room',
+      token: 'tok_lobby',
+    });
+
+    expect(lobbySnap.status).toBe('lobby');
+    expect(lobbySnap.participants).toEqual([]);
+    expect(lobbySnap.producers).toEqual([]);
+    await waitingNotif;
+
+    expect(
+      (await lobbyWs.rpcExpectError('media.createTransport', { direction: 'send' })).code,
+    ).toBe('FORBIDDEN');
+    expect((await lobbyWs.rpcExpectError('chat.send', { text: 'sneak' })).code).toBe('FORBIDDEN');
+    expect((await lobbyWs.rpcExpectError('chat.getHistory', {})).code).toBe('FORBIDDEN');
+
+    // Doctor admits lobby peer -> lobby peer receives lobby.peerAdmitted + room.state and can chat!
+    const admittedPromise = lobbyWs.waitForEvent('lobby.peerAdmitted');
+    const statePromise = lobbyWs.waitForEvent('room.state');
+    await doctorWs.rpc('lobby.admit', { peerId: lobbySnap.peerId });
+    await admittedPromise;
+    const admittedState = (await statePromise).data as RoomStateSnapshot;
+    expect(admittedState.status).toBe('joined');
+    expect(admittedState.participants.length).toBe(3);
+
+    const sendAfterAdmit = await lobbyWs.rpc<{ messageId: string }>('chat.send', {
+      text: 'Hello after admission!',
+    });
+    expect(sendAfterAdmit.messageId).toBeDefined();
+
+    // Doctor locks room -> new patient join rejected with ROOM_LOCKED
+    await doctorWs.rpc('room.lock', {});
+    const lockedOutWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(() => lockedOutWs.close());
+    expect(
+      (
+        await lockedOutWs.rpcExpectError('session.join', {
+          roomId: 'sec-room',
+          token: 'tok_patient',
+        })
+      ).code,
+    ).toBe('ROOM_LOCKED');
+
+    // Patient still in room gets kicked by Doctor
+    const kickedPromise = patientWs.waitForEvent('moderator.kicked');
+    await doctorWs.rpc('moderator.kickPeer', { peerId: patient.peerId });
+    await kickedPromise;
+  });
+
+  test('3. S3 presigned upload, HEAD verification, Option B host chat persistence, and room-scoped download', async () => {
+    const media = new MockMediaDriver();
+    const storage = new MockStorageAdapter();
+    const hostPersistedMessages: ChatMessage[] = [];
+
+    const server = new MeetingServer({
+      media,
+      auth: createTokenAuthorizer(),
+      ice: ICE_CONFIG,
+      storage,
+      uploadPolicy: {
+        maxFileSizeBytes: 5 * 1024 * 1024,
+      },
+      chat: {
+        onMessage: async (_roomId, message) => {
+          hostPersistedMessages.push(message);
+        },
+        loadHistory: async (roomId, opts) => {
+          return hostPersistedMessages
+            .filter((m) => m.roomId === roomId)
+            .slice(-(opts.limit ?? 100));
+        },
+      },
+    });
+
+    const { server: httpServer, port } = await startHttpServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    cleanups.push(async () => {
+      await server.close();
+      await closeHttpServer(httpServer);
+    });
+
+    const doctorWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    const patientWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    const otherRoomWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(
+      () => doctorWs.close(),
+      () => patientWs.close(),
+      () => otherRoomWs.close(),
+    );
+
+    await doctorWs.rpc('session.join', { roomId: 'room-files', token: 'tok_doctor' });
+    await patientWs.rpc('session.join', { roomId: 'room-files', token: 'tok_patient' });
+    await otherRoomWs.rpc('session.join', { roomId: 'room-other', token: 'tok_doctor' });
+
+    // Policy violation checks
+    expect(
+      (
+        await doctorWs.rpcExpectError('chat.requestUpload', {
+          fileName: 'malware.exe',
+          mimeType: 'application/x-msdownload',
+          size: 512,
+        })
+      ).code,
+    ).toBe('FILE_POLICY_VIOLATION');
+
+    expect(
+      (
+        await doctorWs.rpcExpectError('chat.requestUpload', {
+          fileName: 'huge.pdf',
+          mimeType: 'application/pdf',
+          size: 10 * 1024 * 1024,
+        })
+      ).code,
+    ).toBe('FILE_POLICY_VIOLATION');
+
+    // Request presigned upload with path traversal characters -> sanitized!
+    const upload = await doctorWs.rpc<{
+      fileId: string;
+      storageKey: string;
+      uploadUrl: string;
+      method: 'PUT';
+      headers: Record<string, string>;
+      expiresAt: number;
+    }>('chat.requestUpload', {
+      fileName: '../../secret/lab-results.pdf',
+      mimeType: 'application/pdf',
+      size: 20,
+    });
+
+    expect(upload.method).toBe('PUT');
+    expect(upload.storageKey).toBe(`meet/room-files/files/${upload.fileId}/lab-results.pdf`);
+    expect(upload.storageKey.includes('..')).toBe(false);
+
+    // Sending before actual S3 upload fails HEAD verification!
+    expect(
+      (
+        await doctorWs.rpcExpectError('chat.send', {
+          text: 'Premature attach',
+          attachmentIds: [upload.fileId],
+        })
+      ).code,
+    ).toBe('FILE_NOT_VERIFIED');
+
+    // Simulate direct client PUT upload to S3
+    await storage.putObject({
+      key: upload.storageKey,
+      body: '%PDF-1.7 mock bytes!',
+      contentType: 'application/pdf',
+    });
+
+    // Now chat.send verifies HEAD, fires Option B onMessage callback, and broadcasts!
+    const patientEvtPromise = patientWs.waitForEvent('chat.message');
+    const sent = await doctorWs.rpc<{ message: ChatMessage }>('chat.send', {
+      text: 'Attached your lab results',
+      attachmentIds: [upload.fileId],
+    });
+    expect(sent.message.attachments.length).toBe(1);
+    expect(sent.message.attachments[0]!.fileName).toBe('lab-results.pdf');
+    expect(sent.message.attachments[0]!.size).toBe(20);
+
+    // Host Option B callback persisted the message
+    expect(hostPersistedMessages.length).toBe(1);
+    expect(hostPersistedMessages[0]!.attachments[0]!.fileId).toBe(upload.fileId);
+
+    const received = (await patientEvtPromise).data as ChatMessage;
+    expect(received.attachments[0]!.fileId).toBe(upload.fileId);
+
+    // Patient in the same room can request a short-lived presigned download URL
+    const download = await patientWs.rpc<{
+      fileId: string;
+      downloadUrl: string;
+      expiresAt: number;
+    }>('chat.requestDownload', { fileId: upload.fileId });
+    expect(download.fileId).toBe(upload.fileId);
+    expect(download.downloadUrl).toContain(encodeURIComponent(upload.storageKey));
+
+    // Peer in a DIFFERENT room CANNOT download files belonging to room-files!
+    expect(
+      (await otherRoomWs.rpcExpectError('chat.requestDownload', { fileId: upload.fileId })).code,
+    ).toBe('FILE_NOT_FOUND');
+
+    // chat.getHistory delegates to Option B loadHistory
+    const history = await patientWs.rpc<{ messages: ChatMessage[] }>('chat.getHistory', {
+      limit: 50,
+    });
+    expect(history.messages.length).toBe(1);
+    expect(history.messages[0]!.messageId).toBe(sent.message.messageId);
+  });
+
+  test('4. Required ECDH + AES-256-GCM envelope encryption, key exchange, tamper rejection, and zero sensitive logs', async () => {
+    const media = new MockMediaDriver();
+    const auditLogs: AuditEvent[] = [];
+    const serverLogs: string[] = [];
+
+    const server = new MeetingServer({
+      media,
+      auth: createTokenAuthorizer(),
+      ice: ICE_CONFIG,
+      encryption: { mode: 'required' },
+      events: {
+        onAuditEvent: (evt) => {
+          auditLogs.push(evt);
+        },
+      },
+      logger: {
+        debug: (msg, meta) => serverLogs.push(JSON.stringify({ msg, meta })),
+        info: (msg, meta) => serverLogs.push(JSON.stringify({ msg, meta })),
+        warn: (msg, meta) => serverLogs.push(JSON.stringify({ msg, meta })),
+        error: (msg, meta) => serverLogs.push(JSON.stringify({ msg, meta })),
+      },
+    });
+
+    const { server: httpServer, port } = await startHttpServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    cleanups.push(async () => {
+      await server.close();
+      await closeHttpServer(httpServer);
+    });
+
+    const doctorWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    const patientWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(
+      () => doctorWs.close(),
+      () => patientWs.close(),
+    );
+
+    // H14: Joining without clientPublicKey when mode === 'required' MUST be rejected
+    expect(
+      (await doctorWs.rpcExpectError('session.join', { roomId: 'enc-room', token: 'tok_doctor' }))
+        .code,
+    ).toBe('ENCRYPTION_REQUIRED');
+
+    const docInitKeys = await generateEcdhKeyPair();
+    const patInitKeys = await generateEcdhKeyPair();
+    const docJoin = await doctorWs.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'enc-room',
+      token: 'tok_doctor',
+      clientPublicKey: docInitKeys.publicKeyRaw,
+    });
+    const patJoin = await patientWs.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'enc-room',
+      token: 'tok_patient',
+      clientPublicKey: patInitKeys.publicKeyRaw,
+    });
+
+    // Plaintext chat.send / plugin.send still rejected when mode === 'required'
+    expect((await doctorWs.rpcExpectError('chat.send', { text: 'plaintext!' })).code).toBe(
+      'ENCRYPTION_REQUIRED',
+    );
+    expect(
+      (
+        await doctorWs.rpcExpectError('plugin.send', {
+          pluginId: 'notes',
+          topic: 'update',
+          payload: { a: 1 },
+        })
+      ).code,
+    ).toBe('ENCRYPTION_REQUIRED');
+
+    // Perform explicit chat.keyExchange key rotation on both clients
+    const docKeys = await generateEcdhKeyPair();
+    const docEx = await doctorWs.rpc<{ serverPublicKey: string; encryptionKeyId: string }>(
+      'chat.keyExchange',
+      { clientPublicKey: docKeys.publicKeyRaw },
+    );
+    const docAes = await deriveSessionAesKey({
+      privateKey: docKeys.privateKey,
+      peerPublicKeyRaw: docEx.serverPublicKey,
+      salt: `enc-room:${docJoin.sessionId}`,
+    });
+
+    const patKeys = await generateEcdhKeyPair();
+    const patEx = await patientWs.rpc<{ serverPublicKey: string; encryptionKeyId: string }>(
+      'chat.keyExchange',
+      { clientPublicKey: patKeys.publicKeyRaw },
+    );
+    const patAes = await deriveSessionAesKey({
+      privateKey: patKeys.privateKey,
+      peerPublicKeyRaw: patEx.serverPublicKey,
+      salt: `enc-room:${patJoin.sessionId}`,
+    });
+
+    // Wrong AAD rejected with DECRYPTION_FAILED
+    const badAadEnv = await encryptEnvelope({
+      key: docAes,
+      kid: docEx.encryptionKeyId,
+      payload: { text: 'wrong aad' },
+      aad: 'wrong-room',
+    });
+    expect((await doctorWs.rpcExpectError('chat.send', { envelope: badAadEnv })).code).toBe(
+      'DECRYPTION_FAILED',
+    );
+
+    // Valid encrypted message round-trip + encrypted chat.getHistory
+    const sensitiveText = 'SUPER-SENSITIVE-PHI-DIAGNOSIS-XYZ';
+    const goodEnv = await encryptEnvelope({
+      key: docAes,
+      kid: docEx.encryptionKeyId,
+      payload: { text: sensitiveText },
+      aad: 'enc-room',
+    });
+
+    const patChatPromise = patientWs.waitForEvent('chat.message');
+    await doctorWs.rpc('chat.send', { envelope: goodEnv });
+    const patChat = await patChatPromise;
+    const decrypted = await decryptEnvelope<ChatMessage>({
+      key: patAes,
+      envelope: (patChat.data as { envelope: Parameters<typeof decryptEnvelope>[0]['envelope'] })
+        .envelope,
+      expectedAad: 'enc-room',
+    });
+    expect(decrypted.text).toBe(sensitiveText);
+
+    const historyRes = await patientWs.rpc<{
+      envelope: Parameters<typeof decryptEnvelope>[0]['envelope'];
+    }>('chat.getHistory', { limit: 10 });
+    const decryptedHistory = await decryptEnvelope<{ messages: ChatMessage[] }>({
+      key: patAes,
+      envelope: historyRes.envelope,
+      expectedAad: 'enc-room',
+    });
+    expect(decryptedHistory.messages.length).toBe(1);
+    expect(decryptedHistory.messages[0]!.text).toBe(sensitiveText);
+
+    // Ensure ZERO sensitive PHI, tokens, or opaqueMetadata appeared in audit logs or server logs!
+    const allLogged = JSON.stringify({ auditLogs, serverLogs });
+    expect(allLogged).not.toContain(sensitiveText);
+    expect(allLogged).not.toContain('tok_doctor');
+    expect(allLogged).not.toContain('PHI-CHART-9991');
+    expect(allLogged).not.toContain('PHI-MRN-12345');
+  });
+
+  test('5. Server-enforced recording consent gate, auto-attach/detach producers, and media worker failover', async () => {
+    const media = new MockMediaDriver();
+    const recorder = new MockRecorderDriver();
+    const consentLog: Array<{ peerId: string; decision: string }> = [];
+
+    const server = new MeetingServer({
+      media,
+      auth: createTokenAuthorizer(),
+      ice: ICE_CONFIG,
+      recorder,
+      recording: { requireConsentByDefault: true },
+      events: {
+        onRecordingConsent: (info) => {
+          consentLog.push({ peerId: info.peerId, decision: info.decision });
+        },
+      },
+    });
+
+    const { server: httpServer, port } = await startHttpServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    cleanups.push(async () => {
+      await server.close();
+      await closeHttpServer(httpServer);
+    });
+
+    const doctorWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    const patientWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(
+      () => doctorWs.close(),
+      () => patientWs.close(),
+    );
+
+    await doctorWs.rpc('session.join', { roomId: 'rec-room', token: 'tok_doctor' });
+    await patientWs.rpc('session.join', { roomId: 'rec-room', token: 'tok_patient' });
+
+    // Doctor creates a mic producer before recording starts
+    const docTransport = await doctorWs.rpc<CreatedTransportInfo>('media.createTransport', {
+      direction: 'send',
+    });
+    const { producerId: docMicId } = await doctorWs.rpc<{ producerId: string }>('media.produce', {
+      transportId: docTransport.id,
+      kind: 'audio',
+      source: 'mic',
+      rtpParameters: {},
+    });
+
+    // Attempt #1: Doctor requests recording -> consent_pending, recorder NOT started yet!
+    const consentReq1Promise = patientWs.waitForEvent('recording.consentRequired');
+    const start1 = await doctorWs.rpc<{ recordingId: string; status: string }>('recording.start', {
+      title: 'Initial Consult',
+    });
+    expect(start1.status).toBe('consent_pending');
+    expect(recorder.startCalls.length).toBe(0);
+
+    const consentReq1 = await consentReq1Promise;
+    expect((consentReq1.data as { recordingId: string }).recordingId).toBe(start1.recordingId);
+
+    // Patient DECLINES -> aborts with RECORDING_CONSENT_DENIED, recorder still NEVER started!
+    const declinedStatusPromise = doctorWs.waitForEvent(
+      'recording.statusChanged',
+      (d) => (d as { status: string }).status === 'failed',
+    );
+    const declineRes = await patientWs.rpc<{
+      status: string;
+      stopReason: string;
+      errorCode: string;
+    }>('recording.respondConsent', {
+      recordingId: start1.recordingId,
+      decision: 'declined',
+    });
+    expect(declineRes.status).toBe('failed');
+    expect(declineRes.stopReason).toBe('consent_denied');
+    expect(declineRes.errorCode).toBe('RECORDING_CONSENT_DENIED');
+    expect(recorder.startCalls.length).toBe(0);
+    await declinedStatusPromise;
+
+    // Attempt #2: Doctor requests recording again, Patient ACCEPTS -> recorder starts with existing producers!
+    const start2 = await doctorWs.rpc<{ recordingId: string; status: string }>('recording.start', {
+      title: 'Consented Consult',
+    });
+    expect(start2.status).toBe('consent_pending');
+    expect(recorder.startCalls.length).toBe(0);
+
+    const recordingStartedPromise = doctorWs.waitForEvent(
+      'recording.statusChanged',
+      (d) =>
+        (d as { recordingId: string; status: string }).recordingId === start2.recordingId &&
+        (d as { status: string }).status === 'recording',
+    );
+    const acceptRes = await patientWs.rpc<{ status: string }>('recording.respondConsent', {
+      recordingId: start2.recordingId,
+      decision: 'accepted',
+    });
+    expect(acceptRes.status).toBe('recording');
+    await recordingStartedPromise;
+
+    expect(recorder.startCalls.length).toBe(1);
+    expect(recorder.startCalls[0]!.recordingId).toBe(start2.recordingId);
+    expect(recorder.startCalls[0]!.producers.some((p) => p.producerId === docMicId)).toBe(true);
+    expect(consentLog.length).toBe(2);
+
+    // New producer created during active recording is auto-attached!
+    const patTransport = await patientWs.rpc<CreatedTransportInfo>('media.createTransport', {
+      direction: 'send',
+    });
+    const { producerId: patCamId } = await patientWs.rpc<{ producerId: string }>('media.produce', {
+      transportId: patTransport.id,
+      kind: 'video',
+      source: 'webcam',
+      rtpParameters: {},
+    });
+    expect(
+      recorder.attachedProducers.some(
+        (a) => a.recordingId === start2.recordingId && a.producerId === patCamId,
+      ),
+    ).toBe(true);
+
+    // Closing producer auto-detaches from recording!
+    await patientWs.rpc('media.closeProducer', { producerId: patCamId });
+    expect(
+      recorder.detachedProducers.some(
+        (d) => d.recordingId === start2.recordingId && d.producerId === patCamId,
+      ),
+    ).toBe(true);
+
+    // Media worker failover: simulate media node loss -> fresh router + media.workerFailover event!
+    const failoverPromise = doctorWs.waitForEvent('media.workerFailover');
+    const deadNodeId = media.createdRouters[0]!.nodeId;
+    media.simulateNodeLost(deadNodeId);
+
+    const failoverEvt = await failoverPromise;
+    const failoverData = failoverEvt.data as {
+      oldNodeId: string;
+      newNodeId: string;
+      newRouterId: string;
+      routerRtpCapabilities: Record<string, unknown>;
+      producers: unknown[];
+    };
+    expect(failoverData.oldNodeId).toBe(deadNodeId);
+    expect(failoverData.newNodeId).not.toBe(deadNodeId);
+    expect(failoverData.newRouterId).toBeTruthy();
+    expect(failoverData.routerRtpCapabilities).toBeDefined();
+    expect(Array.isArray(failoverData.producers)).toBe(true);
+    expect(recorder.lostMediaNodes).toContain(deadNodeId);
+  });
+
+  test('8. Security audit regressions: C2 double-join blocked, C3 audio-only cannot publish video, H4 opaqueMetadata never leaked, H10 closeRoom tombstone', async () => {
+    const media = new MockMediaDriver();
+    const server = new MeetingServer({
+      media,
+      auth: {
+        async authorizeJoin({ token }) {
+          if (token === 'tok_doc') {
+            return {
+              participantId: 'doc-sec',
+              displayName: 'Dr. Sec',
+              role: 'doctor',
+              permissions: ['media:audio', 'media:video', 'chat:send', 'room:close', 'room:moderate'],
+              opaqueMetadata: { secretMrn: 'MRN-TOP-SECRET-999' },
+              publicMetadata: { department: 'Cardiology' },
+            };
+          }
+          return {
+            participantId: 'audio-only',
+            displayName: 'Audio Guest',
+            role: 'patient',
+            permissions: ['media:audio', 'chat:send'],
+          };
+        },
+      },
+      ice: ICE_CONFIG,
+    });
+
+    const { server: httpServer, port } = await startHttpServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    cleanups.push(async () => {
+      await server.close();
+      await closeHttpServer(httpServer);
+    });
+
+    const docWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    const guestWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(
+      () => docWs.close(),
+      () => guestWs.close(),
+    );
+
+    const docSnap = await docWs.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'sec-room',
+      token: 'tok_doc',
+    });
+    // H4: opaqueMetadata MUST NOT appear on ParticipantSnapshot; publicMetadata is safe
+    expect((docSnap.me as Record<string, unknown>).opaqueMetadata).toBeUndefined();
+    expect(docSnap.me.publicMetadata).toEqual({ department: 'Cardiology' });
+
+    // C2: Already-joined socket cannot call session.join again
+    expect(
+      (await docWs.rpcExpectError('session.join', { roomId: 'other-room', token: 'tok_doc' })).code,
+    ).toBe('FORBIDDEN');
+
+    const guestSnap = await guestWs.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'sec-room',
+      token: 'tok_guest',
+    });
+    // H4: Guest sees Doctor without secretMrn
+    const docInGuestList = guestSnap.participants.find((p) => p.participantId === 'doc-sec');
+    expect(docInGuestList).toBeDefined();
+    expect(JSON.stringify(docInGuestList)).not.toContain('MRN-TOP-SECRET-999');
+
+    // C3: Audio-only peer cannot sneak video through source='mic', kind='video'
+    const guestTr = await guestWs.rpc<{ id: string }>('media.createTransport', { direction: 'send' });
+    expect(
+      (
+        await guestWs.rpcExpectError('media.produce', {
+          transportId: guestTr.id,
+          source: 'mic',
+          kind: 'video',
+          rtpParameters: {},
+        })
+      ).code,
+    ).toBe('INVALID_PAYLOAD');
+
+    // Moderators cannot resume another peer's muted mic
+    const { producerId: guestMic } = await guestWs.rpc<{ producerId: string }>('media.produce', {
+      transportId: guestTr.id,
+      source: 'mic',
+      kind: 'audio',
+      rtpParameters: {},
+    });
+    await docWs.rpc('moderator.mutePeer', { peerId: guestSnap.peerId });
+    expect(
+      (await docWs.rpcExpectError('media.resumeProducer', { producerId: guestMic })).code,
+    ).toBe('FORBIDDEN');
+
+    // H10: moderator.closeRoom writes tombstone so immediate re-join gets ROOM_CLOSED
+    await docWs.rpc('moderator.closeRoom', {});
+    const lateWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(() => lateWs.close());
+    expect(
+      (await lateWs.rpcExpectError('session.join', { roomId: 'sec-room', token: 'tok_doc' })).code,
+    ).toBe('ROOM_CLOSED');
+  });
+
+  test('6. Rate limiting & moderator.closeRoom graceful shutdown', async () => {
+    const media = new MockMediaDriver();
+    const server = new MeetingServer({
+      media,
+      auth: createTokenAuthorizer(),
+      ice: ICE_CONFIG,
+      rateLimit: {
+        rpcCapacity: 20,
+        rpcRefillPerSecond: 1,
+        messageCapacity: 2,
+        messageRefillPerSecond: 0.01,
+      },
+    });
+
+    const { server: httpServer, port } = await startHttpServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    cleanups.push(async () => {
+      await server.close();
+      await closeHttpServer(httpServer);
+    });
+
+    const doctorWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    const patientWs = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    cleanups.push(
+      () => doctorWs.close(),
+      () => patientWs.close(),
+    );
+
+    await doctorWs.rpc('session.join', { roomId: 'rl-room', token: 'tok_doctor' });
+    await patientWs.rpc('session.join', { roomId: 'rl-room', token: 'tok_patient' });
+
+    // First 2 messages pass, 3rd triggers RATE_LIMITED
+    await patientWs.rpc('chat.send', { text: 'msg 1' });
+    await patientWs.rpc('chat.send', { text: 'msg 2' });
+    expect((await patientWs.rpcExpectError('chat.send', { text: 'msg 3' })).code).toBe(
+      'RATE_LIMITED',
+    );
+
+    // Moderator closes room -> both moderator RPC succeeds and patient receives room.closed!
+    const closedEvtPromise = patientWs.waitForEvent('room.closed');
+    const closeRes = await doctorWs.rpc<{ closed: boolean; roomId: string }>(
+      'moderator.closeRoom',
+      {},
+    );
+    expect(closeRes.closed).toBe(true);
+    expect(closeRes.roomId).toBe('rl-room');
+    await closedEvtPromise;
+  });
+
+  test('7. RedisRoomStateStore uses meet: prefix, TTLs, atomic locks, bounded chat list, and Pub/Sub channel', async () => {
+    const kv = new Map<string, string>();
+    const hashes = new Map<string, Map<string, string>>();
+    const sets = new Map<string, Set<string>>();
+    const lists = new Map<string, string[]>();
+    const ttls = new Map<string, number>();
+    const pubsubHandlers = new Map<string, Array<(ch: string, msg: string) => void>>();
+
+    const makeMockRedis = () => {
+      const client = {
+        async get(key: string) {
+          return kv.get(key) ?? null;
+        },
+        async set(key: string, val: string, ...args: unknown[]) {
+          if (args.includes('NX') && kv.has(key)) return null;
+          kv.set(key, val);
+          const exIdx = args.indexOf('EX');
+          if (exIdx >= 0) ttls.set(key, Number(args[exIdx + 1]));
+          const pxIdx = args.indexOf('PX');
+          if (pxIdx >= 0) ttls.set(key, Number(args[pxIdx + 1]));
+          return 'OK';
+        },
+        async del(...keys: string[]) {
+          for (const k of keys) {
+            kv.delete(k);
+            hashes.delete(k);
+            lists.delete(k);
+          }
+          return keys.length;
+        },
+        async eval(_script: string, _numKeys: number, key: string, expected: string) {
+          if (kv.get(key) === expected) {
+            kv.delete(key);
+            return 1;
+          }
+          return 0;
+        },
+        async hget(key: string, field: string) {
+          return hashes.get(key)?.get(field) ?? null;
+        },
+        async hvals(key: string) {
+          return [...(hashes.get(key)?.values() ?? [])];
+        },
+        async hdel(key: string, field: string) {
+          hashes.get(key)?.delete(field);
+          return 1;
+        },
+        async smembers(key: string) {
+          return [...(sets.get(key) ?? [])];
+        },
+        async srem(key: string, val: string) {
+          sets.get(key)?.delete(val);
+          return 1;
+        },
+        async lrange(key: string, start: number, stop: number) {
+          const arr = lists.get(key) ?? [];
+          return stop === -1 ? arr.slice(start) : arr.slice(start, stop + 1);
+        },
+        pipeline() {
+          const ops: Array<() => void> = [];
+          const pipe = {
+            set(key: string, val: string, mode?: string, ttl?: number) {
+              ops.push(() => {
+                kv.set(key, val);
+                if (mode === 'EX' && ttl !== undefined) ttls.set(key, ttl);
+              });
+              return pipe;
+            },
+            del(...keys: string[]) {
+              ops.push(() => {
+                for (const k of keys) {
+                  kv.delete(k);
+                  hashes.delete(k);
+                  lists.delete(k);
+                }
+              });
+              return pipe;
+            },
+            hset(key: string, field: string, val: string) {
+              ops.push(() => {
+                let h = hashes.get(key);
+                if (!h) {
+                  h = new Map();
+                  hashes.set(key, h);
+                }
+                h.set(field, val);
+              });
+              return pipe;
+            },
+            hdel(key: string, field: string) {
+              ops.push(() => hashes.get(key)?.delete(field));
+              return pipe;
+            },
+            sadd(key: string, val: string) {
+              ops.push(() => {
+                let s = sets.get(key);
+                if (!s) {
+                  s = new Set();
+                  sets.set(key, s);
+                }
+                s.add(val);
+              });
+              return pipe;
+            },
+            srem(key: string, val: string) {
+              ops.push(() => sets.get(key)?.delete(val));
+              return pipe;
+            },
+            rpush(key: string, val: string) {
+              ops.push(() => {
+                let l = lists.get(key);
+                if (!l) {
+                  l = [];
+                  lists.set(key, l);
+                }
+                l.push(val);
+              });
+              return pipe;
+            },
+            ltrim(key: string, start: number, _stop: number) {
+              ops.push(() => {
+                const l = lists.get(key);
+                if (l && start < 0 && l.length > -start) {
+                  l.splice(0, l.length + start);
+                }
+              });
+              return pipe;
+            },
+            expire(key: string, ttl: number) {
+              ops.push(() => ttls.set(key, ttl));
+              return pipe;
+            },
+            async exec() {
+              for (const op of ops) op();
+              return [];
+            },
+          };
+          return pipe;
+        },
+        on(event: string, fn: (ch: string, msg: string) => void) {
+          if (event === 'message') {
+            const list = pubsubHandlers.get('message') ?? [];
+            list.push(fn);
+            pubsubHandlers.set('message', list);
+          }
+          return client;
+        },
+        async subscribe() {
+          return 1;
+        },
+        async unsubscribe() {
+          return 0;
+        },
+        async publish(channel: string, message: string) {
+          for (const fn of pubsubHandlers.get('message') ?? []) {
+            fn(channel, message);
+          }
+          return 1;
+        },
+        duplicate() {
+          return makeMockRedis();
+        },
+        async quit() {
+          return 'OK';
+        },
+        disconnect() {},
+      };
+      return client;
+    };
+
+    const store = new RedisRoomStateStore({
+      redis: makeMockRedis() as unknown as Redis,
+    });
+
+    // Lock fencing
+    expect(await store.acquireLock('room:create:r1', 'pod-a', 5000)).toBe(true);
+    expect(await store.acquireLock('room:create:r1', 'pod-b', 5000)).toBe(false);
+    expect(kv.has('meet:lock:room:create:r1')).toBe(true);
+    expect(ttls.get('meet:lock:room:create:r1')).toBe(5000);
+    await store.releaseLock('room:create:r1', 'pod-b'); // wrong owner cannot release
+    expect(kv.has('meet:lock:room:create:r1')).toBe(true);
+    await store.releaseLock('room:create:r1', 'pod-a');
+    expect(kv.has('meet:lock:room:create:r1')).toBe(false);
+
+    // Room metadata + node index + TTL
+    await store.setRoom({
+      roomId: 'r1',
+      mediaNodeId: 'node-1',
+      routerId: 'router-1',
+      locked: false,
+      closed: false,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    expect(kv.has('meet:room:r1:meta')).toBe(true);
+    expect(ttls.get('meet:room:r1:meta')).toBeGreaterThan(0);
+    expect(await store.listRoomIdsByMediaNode('node-1')).toEqual(['r1']);
+
+    // Bounded chat list with TTL
+    for (let i = 1; i <= 5; i++) {
+      await store.appendChatMessage(
+        'r1',
+        {
+          messageId: `m${i}`,
+          roomId: 'r1',
+          senderPeerId: 'p1',
+          senderParticipantId: 'u1',
+          senderDisplayName: 'Doc',
+          text: `msg ${i}`,
+          attachments: [],
+          createdAt: i * 1000,
+        },
+        3,
+        600,
+      );
+    }
+    expect(ttls.get('meet:room:r1:chat')).toBe(600);
+    const msgs = await store.listChatMessages('r1');
+    expect(msgs.map((m) => m.messageId)).toEqual(['m3', 'm4', 'm5']);
+
+    // Pub/Sub fanout on meet:room:{roomId}:events
+    const received: unknown[] = [];
+    const unsub = await store.subscribeRoom('r1', (env) => received.push(env));
+    await store.publishRoomEvent('r1', {
+      roomId: 'r1',
+      event: 'room.lockChanged',
+      data: { locked: true },
+    });
+    expect(received.length).toBe(1);
+    await unsub();
+    await store.close();
+  });
+});

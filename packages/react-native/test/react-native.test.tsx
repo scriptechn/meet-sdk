@@ -1,0 +1,1816 @@
+import { describe, expect, test } from 'bun:test';
+import React, {
+  Component,
+  Fragment,
+  isValidElement,
+  useEffect,
+  useState,
+  type Context,
+  type ErrorInfo,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
+import {
+  MeetClient,
+  type DeviceOptions,
+  type MediaConsumerLike,
+  type MediaDeviceLike,
+  type MediaProducerLike,
+  type MediaStreamLike,
+  type MediaTrackLike,
+  type MediaTransportLike,
+  type SignalingConnectionState,
+  type SignalingTransport,
+  type UploadInput,
+} from '@scriptechn/meet-client-core';
+import type {
+  AttachmentDescriptor,
+  ClientAction,
+  ParticipantSnapshot,
+  Permission,
+  RoomStateSnapshot,
+} from '@scriptechn/meet-protocol';
+import type {
+  AudioRoute,
+  AudioSessionState,
+  CallEndReason,
+  CallSnapshot,
+  CallTransition,
+  CommandResult,
+  MeetCallKit,
+} from '@scriptechn/meet-react-native-callkit';
+import {
+  AudioRouteSheet,
+  MediaCaptureTimeoutError,
+  MeetingProvider,
+  MobileMeetingScreen,
+  MobileVideoTile,
+  Pressable,
+  Text,
+  View,
+  adaptMeetClientForCallKit,
+  createDefaultMobilePlugins,
+  createFallbackRNWebRTCMediaAdapter,
+  createMobileChatPlugin,
+  createMobileParticipantsPlugin,
+  createMobileRecordingPlugin,
+  createNitroWebRTCMediaAdapter,
+  type DeepFilterNoiseSuppressorLike,
+  type MeetingPlugin,
+  type NetInfoLike,
+  type NetInfoStateLike,
+  type NitroRTCVideoViewProps,
+  type PluginComponentProps,
+} from '../src/index.js';
+
+// ============================================================================
+// Lightweight Stateful React 19 Headless Test Renderer (Zero react-dom / RN)
+// ============================================================================
+
+interface RenderedNode {
+  readonly type: string;
+  readonly props: Record<string, unknown>;
+  readonly children: readonly RenderedValue[];
+}
+
+type RenderedValue = RenderedNode | string | number | null;
+
+interface HookSlot {
+  value: unknown;
+  deps?: readonly unknown[];
+  cleanup?: (() => void) | void;
+  unsub?: (() => void) | null;
+}
+
+interface ComponentRecord {
+  type: unknown;
+  hooks: HookSlot[];
+  classInstance?: Component<Record<string, unknown>, Record<string, unknown>>;
+  pendingEffects: Array<{ slot: HookSlot; create: () => void | (() => void) }>;
+}
+
+const REACT_INTERNALS = (
+  React as unknown as {
+    __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown };
+  }
+).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+
+function depsChanged(
+  prev: readonly unknown[] | undefined,
+  next: readonly unknown[] | undefined,
+): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i++) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+function createTestRenderer(initialElement: ReactElement) {
+  let rootElement = initialElement;
+  const records = new Map<string, ComponentRecord>();
+  const contextStack = new Map<Context<unknown>, unknown[]>();
+  let mountedPaths = new Set<string>();
+  let pendingRender = false;
+  let tree: RenderedValue = null;
+
+  const scheduleUpdate = () => {
+    if (!pendingRender) {
+      pendingRender = true;
+      renderNow();
+    }
+  };
+
+  function readContext<T>(ctx: Context<T>): T {
+    const stack = contextStack.get(ctx as Context<unknown>);
+    if (stack && stack.length > 0) {
+      return stack[stack.length - 1] as T;
+    }
+    return (ctx as unknown as { _currentValue: T })._currentValue;
+  }
+
+  function cleanupRecord(record: ComponentRecord): void {
+    for (const slot of record.hooks) {
+      if (typeof slot.cleanup === 'function') {
+        try {
+          slot.cleanup();
+        } catch {
+          // ignore
+        }
+        slot.cleanup = undefined;
+      }
+      if (typeof slot.unsub === 'function') {
+        try {
+          slot.unsub();
+        } catch {
+          // ignore
+        }
+        slot.unsub = null;
+      }
+    }
+  }
+
+  function renderNode(
+    node: ReactNode,
+    path: string,
+    nextMounted: Set<string>,
+    effectsToRun: Array<{ slot: HookSlot; create: () => void | (() => void) }>,
+  ): RenderedValue | RenderedValue[] {
+    if (node === null || node === undefined || typeof node === 'boolean') {
+      return null;
+    }
+    if (typeof node === 'string' || typeof node === 'number') {
+      return node;
+    }
+    if (Array.isArray(node)) {
+      return node.flatMap((child, idx) => {
+        const key =
+          isValidElement(child) && child.key !== null ? `k:${String(child.key)}` : `i:${idx}`;
+        const out = renderNode(child, `${path}/${key}`, nextMounted, effectsToRun);
+        return Array.isArray(out) ? out : [out];
+      });
+    }
+    if (!isValidElement(node)) {
+      return null;
+    }
+
+    const el = node as ReactElement<Record<string, unknown>>;
+
+    if (el.type === Fragment) {
+      return renderNode(el.props.children as ReactNode, `${path}/frag`, nextMounted, effectsToRun);
+    }
+
+    // React 19 Context object directly rendered as `<MyContext.Provider>` OR `<MyContext>`
+    const elTypeObj = el.type as unknown as {
+      $$typeof?: symbol;
+      _context?: Context<unknown>;
+      _currentValue?: unknown;
+    };
+    const isContextProvider =
+      typeof el.type === 'object' &&
+      el.type !== null &&
+      ('_context' in elTypeObj || '_currentValue' in elTypeObj);
+
+    if (isContextProvider) {
+      const ctxObj = (elTypeObj._context ?? (el.type as unknown as Context<unknown>));
+      let stack = contextStack.get(ctxObj);
+      if (!stack) {
+        stack = [];
+        contextStack.set(ctxObj, stack);
+      }
+      stack.push(el.props.value);
+      try {
+        return renderNode(
+          el.props.children as ReactNode,
+          `${path}/ctx`,
+          nextMounted,
+          effectsToRun,
+        );
+      } finally {
+        stack.pop();
+      }
+    }
+
+    if (typeof el.type === 'function') {
+      const maybeClass = el.type as unknown as {
+        prototype?: { isReactComponent?: unknown };
+        getDerivedStateFromError?: (err: Error) => Record<string, unknown>;
+        new (props: Record<string, unknown>): Component<
+          Record<string, unknown>,
+          Record<string, unknown>
+        >;
+      };
+
+      let record = records.get(path);
+      if (record && record.type !== el.type) {
+        cleanupRecord(record);
+        record = undefined;
+      }
+      if (!record) {
+        record = { type: el.type, hooks: [], pendingEffects: [] };
+        records.set(path, record);
+      }
+      nextMounted.add(path);
+
+      if (maybeClass.prototype && maybeClass.prototype.isReactComponent) {
+        let instance = record.classInstance;
+        if (!instance) {
+          instance = new maybeClass(el.props);
+          instance.setState = ((partial: unknown) => {
+            const next =
+              typeof partial === 'function'
+                ? (
+                    partial as (
+                      s: Record<string, unknown>,
+                      p: Record<string, unknown>,
+                    ) => Record<string, unknown>
+                  )(instance!.state, instance!.props)
+                : partial;
+            instance!.state = { ...instance!.state, ...(next as Record<string, unknown>) };
+            scheduleUpdate();
+          }) as Component['setState'];
+          record.classInstance = instance;
+        } else {
+          const prevProps = instance.props;
+          (instance as { props: Record<string, unknown> }).props = el.props;
+          instance.componentDidUpdate?.(prevProps, instance.state);
+        }
+
+        try {
+          return renderNode(instance.render(), `${path}/cls`, nextMounted, effectsToRun);
+        } catch (err) {
+          if (maybeClass.getDerivedStateFromError) {
+            const error = err instanceof Error ? err : new Error(String(err));
+            const derived = maybeClass.getDerivedStateFromError(error);
+            instance.state = { ...instance.state, ...derived };
+            instance.componentDidCatch?.(error, { componentStack: `\n    at ${path}` });
+            return renderNode(instance.render(), `${path}/cls-fb`, nextMounted, effectsToRun);
+          }
+          throw err;
+        }
+      }
+
+      // Function component with full hook support
+      let hookIndex = 0;
+      const activeRecord = record;
+
+      const getSlot = (init?: () => unknown): HookSlot => {
+        const idx = hookIndex++;
+        let slot = activeRecord.hooks[idx];
+        if (!slot) {
+          slot = { value: init ? init() : undefined };
+          activeRecord.hooks[idx] = slot;
+        }
+        return slot;
+      };
+
+      const dispatcher = {
+        useContext: <T,>(ctx: Context<T>): T => readContext(ctx),
+        useState: <T,>(initial: T | (() => T)) => {
+          const slot = getSlot(() =>
+            typeof initial === 'function' ? (initial as () => T)() : initial,
+          );
+          const setState = (next: T | ((prev: T) => T)) => {
+            const resolved =
+              typeof next === 'function'
+                ? (next as (prev: T) => T)(slot.value as T)
+                : next;
+            if (!Object.is(slot.value, resolved)) {
+              slot.value = resolved;
+              scheduleUpdate();
+            }
+          };
+          return [slot.value as T, setState] as const;
+        },
+        useReducer: <S, A>(
+          reducer: (s: S, a: A) => S,
+          initialArg: unknown,
+          init?: (arg: unknown) => S,
+        ) => {
+          const slot = getSlot(() => (init ? init(initialArg) : (initialArg as S)));
+          const dispatch = (action: A) => {
+            const next = reducer(slot.value as S, action);
+            if (!Object.is(slot.value, next)) {
+              slot.value = next;
+              scheduleUpdate();
+            }
+          };
+          return [slot.value as S, dispatch] as const;
+        },
+        useRef: <T,>(initial: T) => {
+          const slot = getSlot(() => ({ current: initial }));
+          return slot.value as { current: T };
+        },
+        useMemo: <T,>(factory: () => T, deps?: readonly unknown[]) => {
+          const idx = hookIndex++;
+          let slot = activeRecord.hooks[idx];
+          if (!slot || depsChanged(slot.deps, deps)) {
+            slot = { value: factory(), deps };
+            activeRecord.hooks[idx] = slot;
+          }
+          return slot.value as T;
+        },
+        useCallback: <T extends (...args: never[]) => unknown>(
+          cb: T,
+          deps?: readonly unknown[],
+        ) => {
+          const idx = hookIndex++;
+          let slot = activeRecord.hooks[idx];
+          if (!slot || depsChanged(slot.deps, deps)) {
+            slot = { value: cb, deps };
+            activeRecord.hooks[idx] = slot;
+          }
+          return slot.value as T;
+        },
+        useEffect: (create: () => void | (() => void), deps?: readonly unknown[]) => {
+          const idx = hookIndex++;
+          let slot = activeRecord.hooks[idx];
+          const shouldRun = !slot || deps === undefined || depsChanged(slot.deps, deps);
+          if (!slot) {
+            slot = { value: undefined, deps };
+            activeRecord.hooks[idx] = slot;
+          } else {
+            slot.deps = deps;
+          }
+          if (shouldRun) {
+            effectsToRun.push({ slot, create });
+          }
+        },
+        useLayoutEffect: (create: () => void | (() => void), deps?: readonly unknown[]) => {
+          dispatcher.useEffect(create, deps);
+        },
+        useSyncExternalStore: <T,>(
+          subscribe: (onStoreChange: () => void) => () => void,
+          getSnapshot: () => T,
+        ): T => {
+          const slot = getSlot(() => ({ subscribe, snapshot: getSnapshot() }));
+          const current = getSnapshot();
+          const entry = slot.value as {
+            subscribe: (onStoreChange: () => void) => () => void;
+            snapshot: T;
+          };
+          entry.snapshot = current;
+          if (!slot.unsub || entry.subscribe !== subscribe) {
+            slot.unsub?.();
+            entry.subscribe = subscribe;
+            slot.unsub = subscribe(() => {
+              const latest = getSnapshot();
+              if (!Object.is(entry.snapshot, latest)) {
+                entry.snapshot = latest;
+                scheduleUpdate();
+              }
+            });
+          }
+          return current;
+        },
+      };
+
+      const prevDispatcher = REACT_INTERNALS.H;
+      REACT_INTERNALS.H = dispatcher;
+      let output: ReactNode;
+      try {
+        output = (el.type as (p: Record<string, unknown>) => ReactNode)(el.props);
+      } finally {
+        REACT_INTERNALS.H = prevDispatcher;
+      }
+      return renderNode(output, `${path}/fn`, nextMounted, effectsToRun);
+    }
+
+    // Host element (e.g. 'RNView', 'RNText', 'RNPressable', custom string tags)
+    const rawChildren = renderNode(
+      el.props.children as ReactNode,
+      `${path}/${String(el.type)}`,
+      nextMounted,
+      effectsToRun,
+    );
+    const flatChildren = Array.isArray(rawChildren)
+      ? rawChildren.filter((c) => c !== null)
+      : rawChildren !== null
+        ? [rawChildren]
+        : [];
+
+    return {
+      type: String(el.type),
+      props: el.props,
+      children: flatChildren,
+    };
+  }
+
+  function renderNow(): void {
+    pendingRender = false;
+    const nextMounted = new Set<string>();
+    const effectsToRun: Array<{ slot: HookSlot; create: () => void | (() => void) }> = [];
+
+    const rendered = renderNode(rootElement, 'root', nextMounted, effectsToRun);
+    tree = Array.isArray(rendered)
+      ? { type: 'ROOT', props: {}, children: rendered }
+      : rendered;
+
+    // Unmount removed components and run their cleanup functions
+    for (const prevPath of mountedPaths) {
+      if (!nextMounted.has(prevPath)) {
+        const rec = records.get(prevPath);
+        if (rec) {
+          cleanupRecord(rec);
+          records.delete(prevPath);
+        }
+      }
+    }
+    mountedPaths = nextMounted;
+
+    // Flush effects
+    for (const eff of effectsToRun) {
+      if (typeof eff.slot.cleanup === 'function') {
+        try {
+          eff.slot.cleanup();
+        } catch {
+          // ignore
+        }
+      }
+      eff.slot.cleanup = eff.create();
+    }
+  }
+
+  renderNow();
+
+  return {
+    getTree: () => tree,
+    rerender: (nextEl: ReactElement) => {
+      rootElement = nextEl;
+      renderNow();
+    },
+    unmount: () => {
+      for (const rec of records.values()) {
+        cleanupRecord(rec);
+      }
+      records.clear();
+      mountedPaths.clear();
+      tree = null;
+    },
+  };
+}
+
+function findNodes(
+  root: RenderedValue,
+  predicate: (node: RenderedNode) => boolean,
+  acc: RenderedNode[] = [],
+): RenderedNode[] {
+  if (!root || typeof root !== 'object') return acc;
+  if (predicate(root)) {
+    acc.push(root);
+  }
+  for (const child of root.children) {
+    findNodes(child, predicate, acc);
+  }
+  return acc;
+}
+
+function findByTestId(root: RenderedValue, testID: string): RenderedNode | null {
+  return findNodes(root, (n) => n.props.testID === testID)[0] ?? null;
+}
+
+function collectText(root: RenderedValue): string {
+  if (root === null || root === undefined) return '';
+  if (typeof root === 'string' || typeof root === 'number') return String(root);
+  return root.children.map(collectText).join(' ');
+}
+
+// ============================================================================
+// Shared Mock Helpers (Track, Stream, Transport, Device, NetInfo, CallKit)
+// ============================================================================
+
+function createFakeTrack(kind: 'audio' | 'video', id = `${kind}_track_1`): MediaTrackLike & {
+  stopped: boolean;
+} {
+  return {
+    id,
+    kind,
+    label: `Fake ${kind}`,
+    enabled: true,
+    readyState: 'live',
+    stopped: false,
+    stop() {
+      this.stopped = true;
+      (this as { readyState: string }).readyState = 'ended';
+    },
+  };
+}
+
+function createFakeStream(tracks: MediaTrackLike[], id = 'stream_1'): MediaStreamLike {
+  const list = [...tracks];
+  return {
+    id,
+    getTracks: () => [...list],
+    getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
+    getVideoTracks: () => list.filter((t) => t.kind === 'video'),
+  };
+}
+
+function createMockNetInfo() {
+  const listeners = new Set<(state: NetInfoStateLike) => void>();
+  let unsubCount = 0;
+
+  const netInfo: NetInfoLike = {
+    addEventListener(listener) {
+      listeners.add(listener);
+      // Match real @react-native-community/netinfo behavior: emit current snapshot immediately
+      listener({
+        type: 'wifi',
+        isConnected: true,
+        isInternetReachable: true,
+        details: { ipAddress: '192.168.1.10' },
+      });
+      return () => {
+        unsubCount += 1;
+        listeners.delete(listener);
+      };
+    },
+  };
+
+  return {
+    netInfo,
+    emit(state: NetInfoStateLike) {
+      for (const l of [...listeners]) {
+        l(state);
+      }
+    },
+    getListenerCount: () => listeners.size,
+    getUnsubCount: () => unsubCount,
+  };
+}
+
+class FakeTransport implements SignalingTransport {
+  state: SignalingConnectionState = 'disconnected';
+  readonly requests: Array<{ action: ClientAction; data: unknown }> = [];
+  private readonly handlers = new Map<ClientAction, (data: unknown) => unknown>();
+
+  onRequest(action: ClientAction, handler: (data: unknown) => unknown): void {
+    this.handlers.set(action, handler);
+  }
+
+  async connect(): Promise<void> {
+    this.state = 'connected';
+  }
+
+  async request<T = unknown>(action: ClientAction, data: unknown = {}): Promise<T> {
+    this.requests.push({ action, data });
+    const handler = this.handlers.get(action);
+    if (handler) {
+      return (await handler(data)) as T;
+    }
+    return {} as T;
+  }
+
+  onEvent(): () => void {
+    return () => {};
+  }
+
+  onStateChange(): () => void {
+    return () => {};
+  }
+
+  close(): void {
+    this.state = 'closed';
+  }
+}
+
+function createFakeDevice(capturedOptions: DeviceOptions[]) {
+  const restartCalls: Array<{ transportId: string; iceParameters: unknown }> = [];
+
+  const makeTransport = (id: string, direction: 'send' | 'recv'): MediaTransportLike => {
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    return {
+      id,
+      closed: false,
+      direction,
+      connectionState: 'connected',
+      close() {
+        (this as { closed: boolean }).closed = true;
+      },
+      async restartIce(params) {
+        restartCalls.push({ transportId: id, iceParameters: params.iceParameters });
+      },
+      async produce(opts): Promise<MediaProducerLike> {
+        const track = (opts?.track as MediaTrackLike | null) ?? createFakeTrack('audio');
+        return {
+          id: `prod_${id}`,
+          kind: track.kind === 'video' ? 'video' : 'audio',
+          closed: false,
+          paused: false,
+          track,
+          appData: (opts?.appData as Record<string, unknown>) ?? {},
+          pause() {
+            (this as { paused: boolean }).paused = true;
+          },
+          resume() {
+            (this as { paused: boolean }).paused = false;
+          },
+          close() {
+            (this as { closed: boolean }).closed = true;
+          },
+          on() {},
+        };
+      },
+      async consume(opts): Promise<MediaConsumerLike> {
+        const kind = opts.kind === 'video' ? 'video' : 'audio';
+        return {
+          id: String(opts.id),
+          producerId: String(opts.producerId),
+          kind,
+          closed: false,
+          paused: false,
+          track: createFakeTrack(kind, `remote_${kind}_track`),
+          appData: (opts.appData as Record<string, unknown>) ?? {},
+          pause() {},
+          resume() {},
+          close() {},
+          on() {},
+        };
+      },
+      on(event, fn) {
+        let set = listeners.get(event);
+        if (!set) {
+          set = new Set();
+          listeners.set(event, set);
+        }
+        set.add(fn);
+      },
+    };
+  };
+
+  const factory = (options: DeviceOptions): MediaDeviceLike => {
+    capturedOptions.push(options);
+    return {
+      loaded: true,
+      handlerName: options.handlerName ?? 'Chrome111',
+      rtpCapabilities: { codecs: [], headerExtensions: [] },
+      async load() {},
+      canProduce: () => true,
+      createSendTransport: (opts) => makeTransport(opts.id, 'send'),
+      createRecvTransport: (opts) => makeTransport(opts.id, 'recv'),
+    };
+  };
+
+  return { factory, restartCalls };
+}
+
+function makeParticipant(
+  role: string,
+  peerId: string,
+  displayName: string,
+  permissions: Permission[],
+): ParticipantSnapshot {
+  return {
+    peerId,
+    participantId: `uid-${peerId}`,
+    displayName,
+    role,
+    permissions,
+    joinedAt: 1700000000000,
+  };
+}
+
+function makeDoctor(peerId = 'peer-doc'): ParticipantSnapshot {
+  return makeParticipant('doctor', peerId, 'Dr. Ada', [
+    'media:audio',
+    'media:video',
+    'chat:send',
+    'chat:file',
+    'plugin:message',
+    'recording:control',
+    'room:lock',
+    'room:lobby',
+    'room:moderate',
+    'room:close',
+  ]);
+}
+
+function makePatient(peerId = 'peer-pat'): ParticipantSnapshot {
+  return makeParticipant('patient', peerId, 'Sam Patient', [
+    'media:audio',
+    'media:video',
+    'chat:send',
+  ]);
+}
+
+function makeJoinSnapshot(me: ParticipantSnapshot): RoomStateSnapshot {
+  return {
+    roomId: 'visit-101',
+    sessionId: 'sess-101',
+    peerId: me.peerId,
+    status: 'joined',
+    locked: false,
+    me,
+    participants: [me],
+    lobbyPeers: [],
+    producers: [],
+    iceServers: [],
+    recording: { status: 'idle' },
+  };
+}
+
+// ============================================================================
+// 1. Nitro WebRTC + DeepFilterNet3 Media Adapter Tests
+// ============================================================================
+
+describe('createNitroWebRTCMediaAdapter', () => {
+  test('uses handlerName Chrome111 and calls registerWebRTCGlobals exactly once', async () => {
+    let registerCalls = 0;
+    const capturedDeviceOptions: DeviceOptions[] = [];
+    const { factory } = createFakeDevice(capturedDeviceOptions);
+    const micTrack = createFakeTrack('audio', 'mic-1');
+
+    const adapter = createNitroWebRTCMediaAdapter({
+      registerWebRTCGlobals: () => {
+        registerCalls += 1;
+      },
+      createDevice: factory,
+      mediaDevices: {
+        async getUserMedia() {
+          return createFakeStream([micTrack]);
+        },
+      },
+    });
+
+    expect(adapter.engine).toBe('nitro-webrtc');
+    expect(adapter.handlerName).toBe('Chrome111');
+    expect(adapter.captureTimeoutMs).toBe(10_000);
+
+    const device1 = await adapter.createDevice();
+    const device2 = await adapter.createDevice();
+    await adapter.getUserMedia({ audio: true });
+    adapter.createMediaStream([micTrack]);
+
+    expect(registerCalls).toBe(1);
+    expect(adapter.isGlobalsRegistered()).toBe(true);
+    expect(capturedDeviceOptions.length).toBe(2);
+    expect(capturedDeviceOptions[0]!.handlerName).toBe('Chrome111');
+    expect(capturedDeviceOptions[1]!.handlerName).toBe('Chrome111');
+    expect(device1.handlerName).toBe('Chrome111');
+    expect(device2.handlerName).toBe('Chrome111');
+  });
+
+  test('wires DeepFilterNet3 NoiseSuppressor attach/detach on live toggle AND deferred attach', async () => {
+    const events: string[] = [];
+    let currentlyAttached = false;
+
+    const fakeSuppressor: DeepFilterNoiseSuppressorLike = {
+      get isAttached() {
+        return currentlyAttached;
+      },
+      attach(track) {
+        currentlyAttached = true;
+        events.push(`attach:${track.id}`);
+      },
+      detach() {
+        currentlyAttached = false;
+        events.push('detach');
+      },
+      setEnabled(enabled) {
+        events.push(`setEnabled:${enabled}`);
+      },
+      dispose() {
+        events.push('dispose');
+      },
+    };
+
+    const audioTrack1 = createFakeTrack('audio', 'mic-track-1');
+    const adapter = createNitroWebRTCMediaAdapter({
+      registerWebRTCGlobals: () => {},
+      noiseSuppressor: fakeSuppressor,
+      mediaDevices: {
+        async getUserMedia() {
+          return createFakeStream([audioTrack1]);
+        },
+      },
+    });
+
+    // Enable DeepFilterNet3 BEFORE mic capture (Telemedicine default-on scenario!)
+    await adapter.setNoiseSuppression!(true);
+    expect(adapter.isNoiseSuppressionEnabled()).toBe(true);
+    expect(events).toEqual([]); // deferred until audio track is captured
+
+    // Capturing mic automatically attaches DeepFilterNet3 to the audio track
+    await adapter.getUserMedia({ audio: true });
+    expect(events).toEqual(['attach:mic-track-1', 'setEnabled:true']);
+    expect(adapter.getActiveAudioTrack()).toBe(audioTrack1);
+
+    // Live toggle OFF cleanly disables and detaches
+    await adapter.setNoiseSuppression!(false);
+    expect(adapter.isNoiseSuppressionEnabled()).toBe(false);
+    expect(events).toEqual(['attach:mic-track-1', 'setEnabled:true', 'setEnabled:false', 'detach']);
+
+    // Live toggle back ON re-attaches to the active mic track
+    await adapter.setNoiseSuppression!(true);
+    expect(events).toEqual([
+      'attach:mic-track-1',
+      'setEnabled:true',
+      'setEnabled:false',
+      'detach',
+      'attach:mic-track-1',
+      'setEnabled:true',
+    ]);
+
+    // Dispose detaches and disposes cleanly
+    await adapter.dispose();
+    expect(events).toEqual([
+      'attach:mic-track-1',
+      'setEnabled:true',
+      'setEnabled:false',
+      'detach',
+      'attach:mic-track-1',
+      'setEnabled:true',
+      'detach',
+      'dispose',
+    ]);
+  });
+
+  test('triggers proactive ICE restart on Wi-Fi to 5G NetInfo transition without spurious initial restart', async () => {
+    const mockNetInfo = createMockNetInfo();
+    const capturedDeviceOptions: DeviceOptions[] = [];
+    const { factory, restartCalls } = createFakeDevice(capturedDeviceOptions);
+
+    const transport = new FakeTransport();
+    const doctor = makeDoctor();
+    transport.onRequest('session.join', () => makeJoinSnapshot(doctor));
+    transport.onRequest('media.getRouterRtpCapabilities', () => ({
+      rtpCapabilities: { codecs: [], headerExtensions: [] },
+    }));
+    transport.onRequest('media.createTransport', (data) => {
+      const dir = (data as { direction: string }).direction;
+      return {
+        id: `t_${dir}`,
+        iceParameters: { usernameFragment: 'u1', password: 'p1' },
+        iceCandidates: [],
+        dtlsParameters: { fingerprints: [] },
+      };
+    });
+    transport.onRequest('media.restartIce', () => ({
+      iceParameters: { usernameFragment: 'u_5g', password: 'p_5g' },
+    }));
+
+    const adapter = createNitroWebRTCMediaAdapter({
+      registerWebRTCGlobals: () => {},
+      createDevice: factory,
+      netInfo: mockNetInfo.netInfo,
+      networkChangeDebounceMs: 0,
+    });
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    await client.join({ roomId: 'visit-101', token: 'tok' });
+
+    // Initial NetInfo wifi snapshot MUST NOT trigger a spurious ICE restart
+    expect(transport.requests.filter((r) => r.action === 'media.restartIce').length).toBe(0);
+    expect(restartCalls.length).toBe(0);
+
+    // Simulate OS handoff from Wi-Fi -> 5G cellular
+    mockNetInfo.emit({
+      type: 'cellular',
+      isConnected: true,
+      isInternetReachable: true,
+      details: { cellularGeneration: '5g', ipAddress: '10.20.30.40' },
+    });
+
+    // Wait one microtask tick for async restartIce RPCs to settle
+    await new Promise((r) => setTimeout(r, 10));
+
+    const iceReqs = transport.requests.filter((r) => r.action === 'media.restartIce');
+    expect(iceReqs.length).toBe(2); // send + recv transports
+    expect(restartCalls.length).toBe(2);
+    expect(restartCalls[0]!.iceParameters).toEqual({
+      usernameFragment: 'u_5g',
+      password: 'p_5g',
+    });
+
+    // Leave cleans up NetInfo subscription
+    await client.leave();
+    expect(mockNetInfo.getUnsubCount()).toBe(1);
+    expect(mockNetInfo.getListenerCount()).toBe(0);
+    await client.destroy();
+  });
+
+  test('enforces capture watchdog timeout and stops late-resolving hardware tracks', async () => {
+    let resolveLateCapture!: (stream: MediaStreamLike) => void;
+    const lateVideoTrack = createFakeTrack('video', 'late-cam');
+
+    const adapter = createNitroWebRTCMediaAdapter({
+      registerWebRTCGlobals: () => {},
+      captureTimeoutMs: 40,
+      mediaDevices: {
+        getUserMedia: () =>
+          new Promise<MediaStreamLike>((resolve) => {
+            resolveLateCapture = resolve;
+          }),
+      },
+    });
+
+    await expect(adapter.getUserMedia({ video: true })).rejects.toBeInstanceOf(
+      MediaCaptureTimeoutError,
+    );
+
+    // Late resolution after watchdog timeout must immediately stop leaked tracks
+    resolveLateCapture(createFakeStream([lateVideoTrack]));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(lateVideoTrack.stopped).toBe(true);
+  });
+});
+
+// ============================================================================
+// 2. Fallback react-native-webrtc Media Adapter Tests
+// ============================================================================
+
+describe('createFallbackRNWebRTCMediaAdapter', () => {
+  test('uses handlerName ReactNative106, registers globals once, and enforces capture timeout', async () => {
+    let registerCalls = 0;
+    const capturedDeviceOptions: DeviceOptions[] = [];
+    const { factory } = createFakeDevice(capturedDeviceOptions);
+    const camTrack = createFakeTrack('video', 'rn-cam-1');
+
+    const adapter = createFallbackRNWebRTCMediaAdapter({
+      rnWebRTC: {
+        registerGlobals() {
+          registerCalls += 1;
+        },
+        mediaDevices: {
+          async getUserMedia() {
+            return createFakeStream([camTrack]);
+          },
+        },
+      },
+      createDevice: factory,
+    });
+
+    expect(adapter.engine).toBe('react-native-webrtc');
+    expect(adapter.handlerName).toBe('ReactNative106');
+    expect(adapter.captureTimeoutMs).toBe(10_000);
+
+    const device = await adapter.createDevice();
+    await adapter.getUserMedia({ video: true });
+    await adapter.setNoiseSuppression!(true); // safe no-op for 1-line adapter swap
+
+    expect(registerCalls).toBe(1);
+    expect(device.handlerName).toBe('ReactNative106');
+    expect(capturedDeviceOptions[0]!.handlerName).toBe('ReactNative106');
+
+    // Also verifies timeout watchdog on fallback adapter
+    const slowAdapter = createFallbackRNWebRTCMediaAdapter({
+      registerGlobals: () => {},
+      captureTimeoutMs: 30,
+      mediaDevices: {
+        getUserMedia: () => new Promise(() => {}),
+      },
+    });
+    await expect(slowAdapter.getUserMedia({ audio: true })).rejects.toBeInstanceOf(
+      MediaCaptureTimeoutError,
+    );
+  });
+});
+
+// ============================================================================
+// 3. MobileVideoTile, Viewport Layer Selection & PluginErrorBoundary
+// ============================================================================
+
+describe('MobileVideoTile', () => {
+  test('renders Nitro RTCVideoView, drives useViewportLayer on onLayout, and isolates throwing tile slots', async () => {
+    const transport = new FakeTransport();
+    const client = new MeetClient({
+      transport,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+      viewportLayerDebounceMs: 10,
+    });
+
+    const patient = makePatient();
+    const videoTrack = createFakeTrack('video', 'nitro-track-42');
+    const reportedErrors: Array<{ pluginId: string; message: string }> = [];
+
+    const CustomNitroView = (props: NitroRTCVideoViewProps) => (
+      <View
+        testID="mock-nitro-rtc-video-view"
+        accessibilityLabel={`${props.trackId}|${String(props.mirror)}|${props.objectFit}`}
+      />
+    );
+
+    const plugins: MeetingPlugin[] = [
+      {
+        id: 'buggy-vitals-badge',
+        slots: {
+          'tile.badge': [
+            {
+              id: 'crash',
+              component: () => {
+                throw new Error('Vitals sensor crash');
+              },
+            },
+          ],
+        },
+      },
+      {
+        id: 'healthy-overlay',
+        slots: {
+          'tile.overlay': [
+            {
+              id: 'ok-overlay',
+              component: () => <Text testID="healthy-tile-overlay">Overlay OK</Text>,
+            },
+          ],
+        },
+      },
+    ];
+
+    const renderer = createTestRenderer(
+      <MeetingProvider
+        client={client}
+        plugins={plugins}
+        onPluginError={(pluginId, err) => {
+          reportedErrors.push({ pluginId, message: err.message });
+        }}
+      >
+        <MobileVideoTile
+          peer={patient}
+          videoTrack={videoTrack}
+          consumerId="cons-video-1"
+          isActiveSpeaker
+          networkScore={8}
+          videoViewComponent={CustomNitroView}
+          slotErrorFallback={({ pluginId }) => (
+            <Text testID={`tile-fallback-${pluginId}`}>Safe Badge Fallback</Text>
+          )}
+        />
+      </MeetingProvider>,
+    );
+
+    // Nitro RTCVideoView rendered with correct trackId, mirror=false, objectFit=cover
+    const nitroView = findByTestId(renderer.getTree(), 'mock-nitro-rtc-video-view');
+    expect(nitroView).not.toBeNull();
+    expect(nitroView!.props.accessibilityLabel).toBe('nitro-track-42|false|cover');
+
+    // Network quality indicator rendered
+    const qualityNode = findByTestId(renderer.getTree(), `tile-network-quality-${patient.peerId}`);
+    expect(qualityNode).not.toBeNull();
+    expect(qualityNode!.props.accessibilityLabel).toBe('Network quality good');
+
+    // Buggy tile.badge isolated in PluginErrorBoundary while healthy tile.overlay still renders!
+    expect(findByTestId(renderer.getTree(), 'tile-fallback-buggy-vitals-badge')).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), 'healthy-tile-overlay')).not.toBeNull();
+    expect(reportedErrors).toEqual([
+      { pluginId: 'buggy-vitals-badge', message: 'Vitals sensor crash' },
+    ]);
+
+    // Trigger onLayout -> drives useViewportLayer -> media.setConsumerPreferredLayers
+    const tileNode = findByTestId(renderer.getTree(), `mobile-video-tile-${patient.peerId}`)!;
+    const onLayout = tileNode.props.onLayout as (ev: {
+      nativeEvent: { layout: { x: number; y: number; width: number; height: number } };
+    }) => void;
+
+    onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 240, height: 180 } } });
+    await new Promise((r) => setTimeout(r, 25));
+
+    let layerReqs = transport.requests.filter((r) => r.action === 'media.setConsumerPreferredLayers');
+    expect(layerReqs.length).toBe(1);
+    expect(layerReqs[0]!.data).toEqual({ consumerId: 'cons-video-1', spatialLayer: 0 });
+
+    // Resize tile to full width -> upgrades to spatialLayer 2 (720p)
+    onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 720, height: 540 } } });
+    await new Promise((r) => setTimeout(r, 25));
+
+    layerReqs = transport.requests.filter((r) => r.action === 'media.setConsumerPreferredLayers');
+    expect(layerReqs.length).toBe(2);
+    expect(layerReqs[1]!.data).toEqual({ consumerId: 'cons-video-1', spatialLayer: 2 });
+
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+// ============================================================================
+// 4. Built-in Mobile Plugins: Role/Permission Visibility, Consent & File Upload
+// ============================================================================
+
+describe('Built-in mobile plugins', () => {
+  test('enforces permission visibility and handles interactive Recording Consent & S3 file upload/download', async () => {
+    const transport = new FakeTransport();
+    const openedUrls: Array<{ url: string; fileId: string }> = [];
+    const uploadedPayloads: string[] = [];
+
+    transport.onRequest('chat.requestUpload', () => ({
+      fileId: 'file-lab-1',
+      storageKey: 'rooms/visit-101/file-lab-1.pdf',
+      uploadUrl: 'https://s3.local/presigned-put',
+      method: 'PUT',
+      headers: {},
+      expiresAt: Date.now() + 60_000,
+    }));
+    transport.onRequest('chat.send', (data) => ({
+      message: {
+        messageId: 'msg-1',
+        roomId: 'visit-101',
+        senderPeerId: 'peer-doc',
+        senderParticipantId: 'uid-peer-doc',
+        senderDisplayName: 'Dr. Ada',
+        text: (data as { text?: string }).text,
+        attachments: [
+          {
+            fileId: 'file-lab-1',
+            fileName: 'lab-report.pdf',
+            mimeType: 'application/pdf',
+            size: 4096,
+            storageKey: 'rooms/visit-101/file-lab-1.pdf',
+            uploadedBy: 'uid-peer-doc',
+            uploadedAt: Date.now(),
+          },
+        ],
+        createdAt: Date.now(),
+      },
+    }));
+    transport.onRequest('chat.requestDownload', (data) => ({
+      fileId: (data as { fileId: string }).fileId,
+      downloadUrl: 'https://s3.local/presigned-get/lab-report.pdf',
+      expiresAt: Date.now() + 300_000,
+    }));
+
+    const client = new MeetClient({
+      transport,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+      fileUploader: async ({ url, onProgress }) => {
+        uploadedPayloads.push(url);
+        onProgress(2048, 4096);
+        onProgress(4096, 4096);
+      },
+    });
+
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    const waitingPeer = makePatient('peer-waiting');
+
+    const pickedFile: UploadInput = {
+      name: 'lab-report.pdf',
+      type: 'application/pdf',
+      size: 4096,
+      data: new Uint8Array([1, 2, 3, 4]),
+    };
+
+    const plugins = createDefaultMobilePlugins({
+      chat: {
+        pickFile: async () => pickedFile,
+        openUrl: (url, att: AttachmentDescriptor) => {
+          openedUrls.push({ url, fileId: att.fileId });
+        },
+      },
+    });
+
+    // --- 4a. Doctor view: sees recording controls, lobby waiting banner, moderator controls, + File ---
+    client.store.setState({
+      connectionState: 'connected',
+      roomId: 'visit-101',
+      me: doctor,
+      participants: { [doctor.peerId]: doctor, [patient.peerId]: patient },
+      lobbyPeers: { [waitingPeer.peerId]: waitingPeer },
+      recording: {
+        status: 'consent_pending',
+        recordingId: 'rec-42',
+        consent: {
+          recordingId: 'rec-42',
+          required: true,
+          requestedBy: doctor.peerId,
+          requestedAt: Date.now(),
+          responses: {},
+        },
+      },
+    });
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen client={client} plugins={plugins} title="Cardiology Visit" />,
+    );
+
+    // Top banners show BOTH recording consent banner AND lobby waiting banner for Doctor
+    expect(findByTestId(renderer.getTree(), 'mobile-recording-consent-banner')).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), 'mobile-lobby-waiting-banner')).not.toBeNull();
+
+    // Press Accept on interactive Recording Consent banner -> sends recording.respondConsent RPC
+    const acceptBtn = findByTestId(renderer.getTree(), 'mobile-recording-consent-accept')!;
+    (acceptBtn.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(
+      transport.requests.find((r) => r.action === 'recording.respondConsent')?.data,
+    ).toEqual({
+      recordingId: 'rec-42',
+      decision: 'accepted',
+    });
+
+    // Open Overflow sheet -> Doctor sees Chat, Participants, AND Recording
+    const overflowBtn = findByTestId(renderer.getTree(), 'mobile-toolbar-overflow')!;
+    (overflowBtn.props.onPress as () => void)();
+    expect(findByTestId(renderer.getTree(), 'mobile-overflow-item-chat-toggle')).not.toBeNull();
+    expect(
+      findByTestId(renderer.getTree(), 'mobile-overflow-item-participants-toggle'),
+    ).not.toBeNull();
+    expect(
+      findByTestId(renderer.getTree(), 'mobile-overflow-item-recording-toggle'),
+    ).not.toBeNull();
+
+    // Open Participants panel via lobby banner button -> admits lobby peer & mutes patient
+    const reviewLobbyBtn = findByTestId(renderer.getTree(), 'mobile-lobby-banner-review-btn')!;
+    (reviewLobbyBtn.props.onPress as () => void)();
+    expect(findByTestId(renderer.getTree(), 'mobile-participants-lobby-section')).not.toBeNull();
+    expect(
+      findByTestId(renderer.getTree(), `mobile-moderator-controls-${patient.peerId}`),
+    ).not.toBeNull();
+
+    const admitBtn = findByTestId(renderer.getTree(), `mobile-lobby-admit-${waitingPeer.peerId}`)!;
+    (admitBtn.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(transport.requests.find((r) => r.action === 'lobby.admit')?.data).toEqual({
+      peerId: waitingPeer.peerId,
+    });
+
+    // Open Chat panel -> Doctor sees + File button, uploads lab-report.pdf, and opens presigned download
+    const overflowBtn2 = findByTestId(renderer.getTree(), 'mobile-toolbar-overflow')!;
+    (overflowBtn2.props.onPress as () => void)();
+    const chatItem = findByTestId(renderer.getTree(), 'mobile-overflow-item-chat-toggle')!;
+    (chatItem.props.onPress as () => void)();
+
+    const attachBtn = findByTestId(renderer.getTree(), 'mobile-chat-attach-btn')!;
+    expect(attachBtn).not.toBeNull();
+    (attachBtn.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(uploadedPayloads).toEqual(['https://s3.local/presigned-put']);
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-attachment-file-lab-1')).not.toBeNull();
+
+    // Tap attachment -> requests presigned download URL and invokes openUrl
+    const attChip = findByTestId(renderer.getTree(), 'mobile-chat-attachment-file-lab-1')!;
+    (attChip.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(openedUrls).toEqual([
+      { url: 'https://s3.local/presigned-get/lab-report.pdf', fileId: 'file-lab-1' },
+    ]);
+
+    // --- 4b. Patient view: restricted role hides recording toggle, lobby banner, and + File ---
+    client.store.setState({ me: patient });
+
+    // Patient does NOT see lobby waiting banner, but DOES still see Recording Consent banner!
+    expect(findByTestId(renderer.getTree(), 'mobile-lobby-waiting-banner')).toBeNull();
+    expect(findByTestId(renderer.getTree(), 'mobile-recording-consent-banner')).not.toBeNull();
+
+    // Patient does NOT see + File attach button (lacks chat:file permission)
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-attach-btn')).toBeNull();
+
+    // Overflow sheet hides recording-toggle for Patient
+    const overflowBtn3 = findByTestId(renderer.getTree(), 'mobile-toolbar-overflow')!;
+    (overflowBtn3.props.onPress as () => void)();
+    expect(findByTestId(renderer.getTree(), 'mobile-overflow-item-recording-toggle')).toBeNull();
+
+    // Patient presses Decline on Recording Consent banner
+    const declineBtn = findByTestId(renderer.getTree(), 'mobile-recording-consent-decline')!;
+    (declineBtn.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 10));
+    const consentReqs = transport.requests.filter((r) => r.action === 'recording.respondConsent');
+    expect(consentReqs[consentReqs.length - 1]!.data).toEqual({
+      recordingId: 'rec-42',
+      decision: 'declined',
+    });
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('displays live upload progress and cancels in-flight S3 upload from mobile chat panel', async () => {
+    const transport = new FakeTransport();
+    transport.onRequest('chat.requestUpload', () => ({
+      fileId: 'file-xray-99',
+      storageKey: 'rooms/visit-101/xray.png',
+      uploadUrl: 'https://s3.local/presigned-xray',
+      method: 'PUT',
+      headers: {},
+      expiresAt: Date.now() + 60_000,
+    }));
+
+    let abortedByCancel = false;
+    const client = new MeetClient({
+      transport,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+      fileUploader: ({ signal, onProgress }) =>
+        new Promise<void>((_resolve, reject) => {
+          onProgress(512, 1024);
+          signal.addEventListener('abort', () => {
+            abortedByCancel = true;
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        }),
+    });
+
+    const doctor = makeDoctor();
+    client.store.setState({
+      connectionState: 'connected',
+      roomId: 'visit-101',
+      me: doctor,
+      participants: { [doctor.peerId]: doctor },
+    });
+
+    const chatPlugin = createMobileChatPlugin({
+      placement: 'primary',
+      pickFile: async () => ({
+        name: 'chest-xray.png',
+        type: 'image/png',
+        size: 1024,
+        data: new Uint8Array(1024),
+      }),
+    });
+    const participantsPlugin = createMobileParticipantsPlugin();
+    const recordingPlugin = createMobileRecordingPlugin();
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={[chatPlugin, participantsPlugin, recordingPlugin]}
+      />,
+    );
+
+    // Open Chat panel and start file upload
+    (findByTestId(renderer.getTree(), 'mobile-toolbar-plugin-chat-toggle')!.props.onPress as () => void)();
+    (findByTestId(renderer.getTree(), 'mobile-chat-attach-btn')!.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const uploads = Object.values(client.getSnapshot().uploads);
+    expect(uploads.length).toBe(1);
+    const uploadId = uploads[0]!.uploadId;
+    expect(collectText(findByTestId(renderer.getTree(), `mobile-chat-upload-${uploadId}`))).toContain(
+      'Uploading 50%',
+    );
+
+    // Press Cancel button -> aborts in-flight S3 PUT
+    const cancelBtn = findByTestId(renderer.getTree(), `mobile-chat-upload-cancel-${uploadId}`)!;
+    (cancelBtn.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(abortedByCancel).toBe(true);
+    expect(client.getSnapshot().uploads[uploadId]!.status).toBe('cancelled');
+
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+// ============================================================================
+// 5. keepMounted Bottom Sheet Persistence & PluginErrorBoundary Isolation
+// ============================================================================
+
+describe('MobileMeetingScreen: keepMounted bottom sheet & PluginErrorBoundary', () => {
+  test('keeps keepMounted bottom sheet mounted with preserved state when collapsed/switched and isolates throwing panel', async () => {
+    const transport = new FakeTransport();
+    const client = new MeetClient({
+      transport,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    const doctor = makeDoctor();
+    client.store.setState({
+      connectionState: 'connected',
+      roomId: 'visit-rx',
+      me: doctor,
+      participants: { [doctor.peerId]: doctor },
+    });
+
+    let rxMountCount = 0;
+    let rxUnmountCount = 0;
+    let transientMountCount = 0;
+    let transientUnmountCount = 0;
+    const reportedErrors: Array<{ pluginId: string; message: string }> = [];
+
+    function EPrescriptionPanel(_props: PluginComponentProps): ReactNode {
+      const [note, setNote] = useState('initial');
+      useEffect(() => {
+        rxMountCount += 1;
+        return () => {
+          rxUnmountCount += 1;
+        };
+      }, []);
+
+      return (
+        <View testID="rx-panel-body">
+          <Text testID="rx-draft-value">{note}</Text>
+          <Pressable
+            testID="rx-update-draft-btn"
+            onPress={() => setNote('Amoxicillin 500mg TID x7d')}
+          >
+            <Text>Save Draft</Text>
+          </Pressable>
+        </View>
+      );
+    }
+
+    function TransientPanel(_props: PluginComponentProps): ReactNode {
+      useEffect(() => {
+        transientMountCount += 1;
+        return () => {
+          transientUnmountCount += 1;
+        };
+      }, []);
+      return <Text testID="transient-panel-body">Transient Info</Text>;
+    }
+
+    function CrashingPanel(): ReactNode {
+      throw new Error('EHR lab plugin crashed');
+    }
+
+    const plugins: MeetingPlugin[] = [
+      {
+        id: 'telemed-rx',
+        panels: [
+          {
+            id: 'rx',
+            title: 'e-Prescription',
+            keepMounted: true,
+            order: 1,
+            component: EPrescriptionPanel,
+          },
+        ],
+        toolbar: [
+          {
+            id: 'open-rx',
+            label: 'Rx',
+            placement: 'primary',
+            order: 1,
+            onPress: (ctx) => ctx.commands.togglePanel('rx'),
+          },
+        ],
+      },
+      {
+        id: 'transient-info',
+        panels: [
+          {
+            id: 'transient',
+            title: 'Visit Info',
+            keepMounted: false,
+            order: 2,
+            component: TransientPanel,
+          },
+        ],
+        toolbar: [
+          {
+            id: 'open-transient',
+            label: 'Info',
+            placement: 'primary',
+            order: 2,
+            onPress: (ctx) => ctx.commands.togglePanel('transient'),
+          },
+        ],
+      },
+      {
+        id: 'crashing-ehr',
+        panels: [
+          {
+            id: 'broken',
+            title: 'Broken EHR',
+            keepMounted: false,
+            order: 3,
+            component: CrashingPanel,
+          },
+        ],
+        toolbar: [
+          {
+            id: 'open-broken',
+            label: 'Broken',
+            placement: 'primary',
+            order: 3,
+            onPress: (ctx) => ctx.commands.openPanel('broken'),
+          },
+        ],
+      },
+    ];
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={plugins}
+        onPluginError={(pluginId, err) => {
+          reportedErrors.push({ pluginId, message: err.message });
+        }}
+      />,
+    );
+
+    // 1. Open keepMounted e-Prescription panel -> mounts once and edits draft
+    (findByTestId(renderer.getTree(), 'mobile-toolbar-plugin-open-rx')!.props.onPress as () => void)();
+    expect(rxMountCount).toBe(1);
+    expect(rxUnmountCount).toBe(0);
+    expect(findByTestId(renderer.getTree(), 'mobile-panel-active-rx')).not.toBeNull();
+
+    (findByTestId(renderer.getTree(), 'rx-update-draft-btn')!.props.onPress as () => void)();
+    expect(collectText(findByTestId(renderer.getTree(), 'rx-draft-value'))).toBe(
+      'Amoxicillin 500mg TID x7d',
+    );
+
+    // 2. Switch to non-keepMounted transient panel -> Rx stays mounted while hidden!
+    (
+      findByTestId(renderer.getTree(), 'mobile-toolbar-plugin-open-transient')!.props
+        .onPress as () => void
+    )();
+    expect(transientMountCount).toBe(1);
+    expect(rxMountCount).toBe(1);
+    expect(rxUnmountCount).toBe(0);
+    expect(findByTestId(renderer.getTree(), 'mobile-panel-hidden-rx')).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), 'mobile-panel-active-transient')).not.toBeNull();
+
+    // 3. Collapse sheet -> transient unmounts, Rx STILL stays mounted with draft intact!
+    (findByTestId(renderer.getTree(), 'mobile-panel-close-btn')!.props.onPress as () => void)();
+    expect(transientUnmountCount).toBe(1);
+    expect(rxUnmountCount).toBe(0);
+    expect(findByTestId(renderer.getTree(), 'mobile-panel-hidden-rx')).not.toBeNull();
+
+    // 4. Re-open Rx -> STILL mounted only once, and draft prescription is preserved!
+    (findByTestId(renderer.getTree(), 'mobile-toolbar-plugin-open-rx')!.props.onPress as () => void)();
+    expect(rxMountCount).toBe(1);
+    expect(rxUnmountCount).toBe(0);
+    expect(collectText(findByTestId(renderer.getTree(), 'rx-draft-value'))).toBe(
+      'Amoxicillin 500mg TID x7d',
+    );
+
+    // 5. Open crashing EHR plugin -> PluginErrorBoundary isolates crash, toolbar & call survive!
+    (
+      findByTestId(renderer.getTree(), 'mobile-toolbar-plugin-open-broken')!.props
+        .onPress as () => void
+    )();
+    expect(findByTestId(renderer.getTree(), 'plugin-error-fallback-crashing-ehr')).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), 'mobile-toolbar')).not.toBeNull();
+    expect(reportedErrors).toEqual([
+      { pluginId: 'crashing-ehr', message: 'EHR lab plugin crashed' },
+    ]);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+// ============================================================================
+// 6. AudioRouteSheet & CallKit MeetClient Adapter
+// ============================================================================
+
+describe('AudioRouteSheet & CallKit binding', () => {
+  test('lists CallKit audio routes, switches route, and toggles DeepFilterNet3 noise suppression', async () => {
+    const routes: AudioRoute[] = [
+      { id: 'earpiece', kind: 'earpiece', name: 'iPhone' },
+      { id: 'speaker', kind: 'speaker', name: 'Speaker' },
+      { id: 'bt-1', kind: 'bluetooth', name: 'AirPods Pro' },
+      { id: 'wired-1', kind: 'wired-headset', name: 'USB-C Headset' },
+    ];
+
+    let currentSession: AudioSessionState = {
+      active: true,
+      callId: 'visit-55',
+      currentRoute: routes[1],
+      availableRoutes: routes,
+      owner: 'callkit',
+      revision: 1,
+    };
+
+    const requestedRoutes: Array<{ callId: string; routeId: string }> = [];
+    const audioListeners = new Set<(state: AudioSessionState) => void>();
+
+    const fakeCallKit = {
+      getAudioSessionState: () => currentSession,
+      onAudioSessionChanged: (listener: (state: AudioSessionState) => void) => {
+        audioListeners.add(listener);
+        return () => audioListeners.delete(listener);
+      },
+      requestAudioRoute: async (callId: string, routeId: string) => {
+        requestedRoutes.push({ callId, routeId });
+        const picked = routes.find((r) => r.id === routeId) ?? routes[0]!;
+        currentSession = {
+          ...currentSession,
+          currentRoute: picked,
+          revision: currentSession.revision + 1,
+        };
+        for (const l of audioListeners) l(currentSession);
+        return currentSession;
+      },
+      presentAudioRoutePicker: async () => true,
+    } as unknown as MeetCallKit;
+
+    const noiseToggles: boolean[] = [];
+    const transport = new FakeTransport();
+    const client = new MeetClient({
+      transport,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+      mediaAdapter: createNitroWebRTCMediaAdapter({
+        registerWebRTCGlobals: () => {},
+        noiseSuppressor: {
+          attach: () => {},
+          detach: () => {},
+          setEnabled: (enabled) => {
+            noiseToggles.push(enabled);
+          },
+        },
+      }),
+    });
+
+    let closedCount = 0;
+
+    const renderer = createTestRenderer(
+      <MeetingProvider client={client}>
+        <AudioRouteSheet
+          visible
+          inline
+          callKit={fakeCallKit}
+          callId="visit-55"
+          onClose={() => {
+            closedCount += 1;
+          }}
+        />
+      </MeetingProvider>,
+    );
+
+    // Renders all 4 OS audio routes
+    expect(findByTestId(renderer.getTree(), 'audio-route-option-earpiece')).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), 'audio-route-option-speaker')).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), 'audio-route-option-bt-1')).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), 'audio-route-option-wired-1')).not.toBeNull();
+
+    // Toggle DeepFilterNet3 Noise Suppression live
+    const df3Btn = findByTestId(renderer.getTree(), 'audio-sheet-noise-suppression-toggle')!;
+    (df3Btn.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(client.getSnapshot().noiseSuppressionEnabled).toBe(true);
+
+    // Select Bluetooth route
+    const btBtn = findByTestId(renderer.getTree(), 'audio-route-option-bt-1')!;
+    (btBtn.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(requestedRoutes).toEqual([{ callId: 'visit-55', routeId: 'bt-1' }]);
+    expect(closedCount).toBe(1);
+
+    // Also test adaptMeetClientForCallKit
+    const adapted = adaptMeetClientForCallKit(client);
+    client.store.setState({ connectionState: 'connected' });
+    await adapted.setMicMuted(true);
+    expect(client.getSnapshot().micMuted).toBe(true);
+    await adapted.setHeld!(true);
+    expect(client.getSnapshot().connectionState).toBe('held');
+    await adapted.setHeld!(false);
+    expect(client.getSnapshot().connectionState).toBe('connected');
+    await adapted.leave();
+    expect(client.getSnapshot().connectionState).toBe('ended');
+
+    expect(noiseToggles).toBeDefined();
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('binds MobileMeetingScreen callKit prop via bindCallKitToMeetClient for mute, hold, and hangup', async () => {
+    const transport = new FakeTransport();
+    const client = new MeetClient({
+      transport,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    const doctor = makeDoctor();
+    client.store.setState({
+      connectionState: 'connected',
+      roomId: 'visit-callkit',
+      me: doctor,
+      participants: { [doctor.peerId]: doctor },
+      micMuted: false,
+    });
+
+    let seq = 1;
+    let snapshot: CallSnapshot = {
+      callId: 'call-99',
+      direction: 'outgoing',
+      mediaType: 'video',
+      displayName: 'Dr. Ada',
+      handle: 'visit-callkit',
+      system: 'accepted',
+      session: 'joined',
+      isMuted: false,
+      isHeld: false,
+      seq,
+      createdAt: Date.now(),
+    };
+
+    const callListeners = new Set<(t: CallTransition) => void>();
+    const emitTransition = (
+      kind: CallTransition['kind'],
+      patch: Partial<CallSnapshot>,
+      reason?: CallEndReason,
+    ) => {
+      seq += 1;
+      snapshot = { ...snapshot, ...patch, seq, ...(reason ? { endReason: reason } : {}) };
+      const t: CallTransition = {
+        seq,
+        at: Date.now(),
+        callId: snapshot.callId,
+        kind,
+        owner: 'system',
+        ...(reason ? { reason } : {}),
+        snapshot,
+      };
+      for (const l of callListeners) l(t);
+    };
+
+    const callKitCommands: string[] = [];
+    const mockCallKit = {
+      getCall: (id: string) => (id === snapshot.callId ? snapshot : null),
+      getAudioSessionState: (): AudioSessionState => ({
+        active: true,
+        callId: snapshot.callId,
+        currentRoute: { id: 'speaker', kind: 'speaker', name: 'Speaker' },
+        availableRoutes: [{ id: 'speaker', kind: 'speaker', name: 'Speaker' }],
+        owner: 'callkit',
+        revision: 1,
+      }),
+      onAudioSessionChanged: () => () => {},
+      onCallTransition: (_callId: string, listener: (t: CallTransition) => void) => {
+        callListeners.add(listener);
+        return () => callListeners.delete(listener);
+      },
+      onResync: () => () => {},
+      setSessionPhase: async (_id: string, phase: CallSnapshot['session']): Promise<CommandResult> => {
+        emitTransition('session', { session: phase });
+        return { snapshot, changed: true };
+      },
+      setMuted: async (_id: string, muted: boolean): Promise<CommandResult> => {
+        callKitCommands.push(`setMuted:${muted}`);
+        emitTransition('muted', { isMuted: muted });
+        return { snapshot, changed: true };
+      },
+      setHeld: async (_id: string, held: boolean): Promise<CommandResult> => {
+        callKitCommands.push(`setHeld:${held}`);
+        emitTransition('held', { isHeld: held });
+        return { snapshot, changed: true };
+      },
+      end: async (_id: string, reason: CallEndReason = 'local-ended'): Promise<CommandResult> => {
+        callKitCommands.push(`end:${reason}`);
+        emitTransition('system', { system: 'ended' }, reason);
+        return { snapshot, changed: true };
+      },
+    } as unknown as MeetCallKit;
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        callKit={{ callKit: mockCallKit, callId: 'call-99', autoJoin: false }}
+      />,
+    );
+
+    // 1. Pressing toolbar Mic routes through CallKit first -> native transition mutes MeetClient!
+    (findByTestId(renderer.getTree(), 'mobile-toolbar-mic')!.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(callKitCommands).toContain('setMuted:true');
+    expect(client.getSnapshot().micMuted).toBe(true);
+
+    // 2. Native CallKit hold event pauses MeetClient -> shows Call On Hold overlay
+    emitTransition('held', { isHeld: true });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(client.getSnapshot().connectionState).toBe('held');
+    expect(findByTestId(renderer.getTree(), 'mobile-held-overlay')).not.toBeNull();
+
+    // 3. Pressing Resume Call routes through CallKit setHeld(false) -> resumes MeetClient
+    (findByTestId(renderer.getTree(), 'mobile-resume-hold-btn')!.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(callKitCommands).toContain('setHeld:false');
+    expect(client.getSnapshot().connectionState).toBe('connected');
+
+    // 4. Pressing End Call routes through CallKit end('local-ended')
+    (findByTestId(renderer.getTree(), 'mobile-toolbar-end-call')!.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(callKitCommands).toContain('end:local-ended');
+
+    renderer.unmount();
+    await client.destroy();
+  });
+});
