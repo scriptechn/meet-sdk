@@ -115,7 +115,7 @@ services:
       - /bin/sh
       - -ec
       - |
-        if echo "s3.bucket.list" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 | grep -qx "$$S3_BUCKET"; then
+        if echo "s3.bucket.list" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 | grep -qw "$$S3_BUCKET"; then
           echo "SeaweedFS S3 bucket '$$S3_BUCKET' already exists."
         else
           echo "s3.bucket.create -name $$S3_BUCKET" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888
