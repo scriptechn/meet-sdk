@@ -11,6 +11,7 @@ export interface S3PresignOptions {
   expiresIn?: number;
   unhoistableHeaders?: Set<string>;
   signableHeaders?: Set<string>;
+  unsignableHeaders?: Set<string>;
 }
 
 export type S3Presigner = (

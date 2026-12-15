@@ -184,6 +184,8 @@ export const defaultFileUploader: FileUploader = async ({
 
       xhr.open(method, url, true);
       for (const [k, v] of Object.entries(headers)) {
+        // Browsers forbid setting Content-Length on XMLHttpRequest; skip to avoid console errors
+        if (k.toLowerCase() === 'content-length') continue;
         xhr.setRequestHeader(k, v);
       }
 

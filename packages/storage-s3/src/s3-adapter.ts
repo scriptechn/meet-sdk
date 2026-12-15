@@ -79,6 +79,10 @@ export function createS3StorageAdapter(config: S3StorageConfig): StorageAdapter 
     config.client ??
     new S3Client({
       region: config.region ?? 'us-east-1',
+      // Disable AWS SDK v3.729+ automatic CRC32 query checksums on presigned PUTs so
+      // browsers, mobile clients, SeaweedFS, R2, Garage, and MinIO verify cleanly.
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
       ...(config.endpoint ? { endpoint: config.endpoint } : {}),
       ...(config.forcePathStyle !== undefined ? { forcePathStyle: config.forcePathStyle } : {}),
       ...(config.credentials
@@ -121,6 +125,9 @@ export function createS3StorageAdapter(config: S3StorageConfig): StorageAdapter 
       const command = new PutObjectCommand(input);
       const uploadUrl = await presigner(client, command, {
         expiresIn: params.expiresInSeconds,
+        // Never sign `content-length` in presigned browser/mobile PUTs (browsers forbid
+        // setting Content-Length manually on XHR/fetch; MeetingServer verifies exact size via HEAD).
+        unsignableHeaders: new Set(['content-length']),
       });
 
       const headers: Record<string, string> = {
