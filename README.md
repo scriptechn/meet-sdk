@@ -155,7 +155,7 @@ export default {
     plugins: [
       ['@scriptechn/meet-react-native', {
         mediaEngine: 'nitro',
-        noiseSuppression: true,
+        noiseSuppression: {},
         callKit: {
           enableVoipPush: false, // true only for doctor-rings-patient VoIP push flow
           channelName: 'Telehealth Visits',

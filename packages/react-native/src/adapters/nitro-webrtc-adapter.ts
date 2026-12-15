@@ -28,23 +28,51 @@ export interface NitroWebCompatModuleLike {
 }
 
 /**
+ * Structural contract for `AudioSession` from `@scriptechn/react-native-nitro-webrtc`.
+ */
+export interface NitroAudioSessionLike {
+  configure?(config: {
+    mode?: string;
+    defaultToSpeaker?: boolean;
+    allowBluetooth?: boolean;
+    manualAudioSession?: boolean;
+  }): void | Promise<void>;
+  setActive?(active: boolean): void | Promise<void>;
+  isNativeAudioProcessingSupported?(): boolean;
+  setNativeAudioBridge?(handle: bigint): void;
+}
+
+/**
  * Structural contract for `@scriptechn/react-native-nitro-webrtc`.
  */
 export interface NitroWebRTCModuleLike {
   readonly mediaDevices?: MediaDevicesLike;
+  readonly MediaDevices?: {
+    requestPermissions?(audio: boolean, video: boolean): Promise<unknown>;
+  };
+  readonly AudioSession?: NitroAudioSessionLike;
   readonly MediaStream?: new (tracks?: MediaTrackLike[]) => MediaStreamLike;
 }
 
 /**
  * Structural contract for DeepFilterNet3 `NoiseSuppressor` from
  * `@scriptechn/react-native-nitro-webrtc-noise-suppression`.
+ * Supports both the native NWA1 `AudioSession` bridge (`attachNoiseSuppressor` + `.enabled`)
+ * and track-level mock adapters used in unit tests (`attach(track)` + `setEnabled()`).
  */
 export interface DeepFilterNoiseSuppressorLike {
-  attach(track: MediaTrackLike): void | Promise<void>;
-  detach(): void | Promise<void>;
+  attach?(track: MediaTrackLike): void | Promise<void>;
+  detach?(): void | Promise<void>;
   setEnabled?(enabled: boolean): void | Promise<void>;
   dispose?(): void | Promise<void>;
   readonly isAttached?: boolean;
+  readonly isReady?: boolean;
+  enabled?: boolean;
+  getNativeAudioBridgeHandle?(): bigint;
+}
+
+export interface NitroNoiseSuppressionAttachmentLike {
+  detach(): void;
 }
 
 export interface NitroNoiseSuppressionModuleLike {
@@ -54,6 +82,11 @@ export interface NitroNoiseSuppressionModuleLike {
   createNoiseSuppressor?: (
     config?: Record<string, unknown>,
   ) => DeepFilterNoiseSuppressorLike;
+  attachNoiseSuppressor?: (
+    host: NitroAudioSessionLike,
+    suppressor: DeepFilterNoiseSuppressorLike,
+  ) => NitroNoiseSuppressionAttachmentLike;
+  isNativeNoiseSuppressionSupported?: (host: NitroAudioSessionLike) => boolean;
 }
 
 export interface NitroWebRTCAdapterOptions {
@@ -136,8 +169,10 @@ export function createNitroWebRTCMediaAdapter(
   const networkChangeDebounceMs = options.networkChangeDebounceMs ?? 150;
 
   let adapterGlobalsRegistered = false;
+  let audioSessionConfigured = false;
   let noiseSuppressionEnabled = Boolean(options.initialNoiseSuppression);
   let suppressor: DeepFilterNoiseSuppressorLike | null = options.noiseSuppressor ?? null;
+  let audioBridgeAttachment: NitroNoiseSuppressionAttachmentLike | null = null;
   let attachedAudioTrack: MediaTrackLike | null = null;
   let activeAudioTrack: MediaTrackLike | null = null;
 
@@ -221,6 +256,39 @@ export function createNitroWebRTCMediaAdapter(
     return peerNitro?.MediaStream;
   };
 
+  const resolveNitroModule = (): NitroWebRTCModuleLike | null => {
+    if (options.nitroWebRTC) {
+      return options.nitroWebRTC;
+    }
+    return loadOptionalModule<NitroWebRTCModuleLike>('@scriptechn/react-native-nitro-webrtc');
+  };
+
+  const resolveNoiseModule = (): NitroNoiseSuppressionModuleLike | null => {
+    if (options.noiseSuppressionModule) {
+      return options.noiseSuppressionModule;
+    }
+    return loadOptionalModule<NitroNoiseSuppressionModuleLike>(
+      '@scriptechn/react-native-nitro-webrtc-noise-suppression',
+    );
+  };
+
+  const ensureAudioSessionReady = async (): Promise<void> => {
+    if (audioSessionConfigured) return;
+    const audioSession = resolveNitroModule()?.AudioSession;
+    if (!audioSession) return;
+    audioSessionConfigured = true;
+    try {
+      await audioSession.configure?.({
+        mode: 'video-chat',
+        defaultToSpeaker: true,
+        allowBluetooth: true,
+      });
+      await audioSession.setActive?.(true);
+    } catch {
+      // Ignore audio session configuration errors (e.g. CallKit manualAudioSession mode)
+    }
+  };
+
   const resolveNoiseSuppressor = (): DeepFilterNoiseSuppressorLike | null => {
     if (suppressor) {
       return suppressor;
@@ -230,11 +298,7 @@ export function createNitroWebRTCMediaAdapter(
       return suppressor;
     }
 
-    const mod =
-      options.noiseSuppressionModule ??
-      loadOptionalModule<NitroNoiseSuppressionModuleLike>(
-        '@scriptechn/react-native-nitro-webrtc-noise-suppression',
-      );
+    const mod = resolveNoiseModule();
     if (!mod) {
       return null;
     }
@@ -253,6 +317,9 @@ export function createNitroWebRTCMediaAdapter(
     targetEnabled: boolean,
     track: MediaTrackLike | null,
   ): Promise<void> => {
+    const audioSession = resolveNitroModule()?.AudioSession;
+    const noiseMod = resolveNoiseModule();
+
     if (targetEnabled) {
       if (!track) {
         return;
@@ -261,26 +328,85 @@ export function createNitroWebRTCMediaAdapter(
       if (!instance) {
         return;
       }
-      if (attachedAudioTrack && attachedAudioTrack !== track) {
-        await instance.detach();
-        attachedAudioTrack = null;
+
+      // Path 1: Real native NWA1 AudioSession bridge (`attachNoiseSuppressor(AudioSession, suppressor)`)
+      if (
+        audioSession &&
+        typeof audioSession.isNativeAudioProcessingSupported === 'function' &&
+        typeof audioSession.setNativeAudioBridge === 'function' &&
+        typeof instance.getNativeAudioBridgeHandle === 'function'
+      ) {
+        try {
+          const supported = noiseMod?.isNativeNoiseSuppressionSupported
+            ? noiseMod.isNativeNoiseSuppressionSupported(audioSession)
+            : audioSession.isNativeAudioProcessingSupported();
+          if (supported && instance.isReady !== false) {
+            if (!audioBridgeAttachment) {
+              if (noiseMod?.attachNoiseSuppressor) {
+                audioBridgeAttachment = noiseMod.attachNoiseSuppressor(audioSession, instance);
+              } else {
+                const handle = instance.getNativeAudioBridgeHandle();
+                if (handle !== 0n) {
+                  audioSession.setNativeAudioBridge(handle);
+                  audioBridgeAttachment = {
+                    detach() {
+                      audioSession.setNativeAudioBridge?.(0n);
+                    },
+                  };
+                }
+              }
+            }
+            if ('enabled' in instance) {
+              instance.enabled = true;
+            }
+            attachedAudioTrack = track;
+          }
+        } catch {
+          // Do not break audio capture if native DeepFilterNet3 is unavailable
+        }
+        return;
       }
-      if (attachedAudioTrack !== track) {
-        await instance.attach(track);
-        attachedAudioTrack = track;
+
+      // Path 2: Track-level adapter interface (tests / custom suppressors)
+      if (typeof instance.attach === 'function') {
+        if (attachedAudioTrack && attachedAudioTrack !== track && typeof instance.detach === 'function') {
+          await instance.detach();
+          attachedAudioTrack = null;
+        }
+        if (attachedAudioTrack !== track) {
+          await instance.attach(track);
+          attachedAudioTrack = track;
+        }
       }
       if (instance.setEnabled) {
         await instance.setEnabled(true);
+      } else if ('enabled' in instance) {
+        instance.enabled = true;
       }
       return;
     }
 
     // Disabling noise suppression
+    if (audioBridgeAttachment) {
+      try {
+        if (suppressor && 'enabled' in suppressor) {
+          suppressor.enabled = false;
+        }
+        audioBridgeAttachment.detach();
+      } finally {
+        audioBridgeAttachment = null;
+        attachedAudioTrack = null;
+      }
+      return;
+    }
+
     if (suppressor) {
       if (suppressor.setEnabled) {
         await suppressor.setEnabled(false);
+      } else if ('enabled' in suppressor) {
+        suppressor.enabled = false;
       }
-      if (attachedAudioTrack !== null || suppressor.isAttached) {
+      if ((attachedAudioTrack !== null || suppressor.isAttached) && typeof suppressor.detach === 'function') {
         await suppressor.detach();
         attachedAudioTrack = null;
       }
@@ -342,6 +468,19 @@ export function createNitroWebRTCMediaAdapter(
 
     async getUserMedia(constraints: MediaStreamConstraints): Promise<MediaStreamLike> {
       const mediaDevices = resolveMediaDevices();
+      const nitroNativeDevices = resolveNitroModule()?.MediaDevices;
+      const needAudio = Boolean(constraints.audio);
+      const needVideo = Boolean(constraints.video);
+      if (nitroNativeDevices?.requestPermissions && (needAudio || needVideo)) {
+        try {
+          await nitroNativeDevices.requestPermissions(needAudio, needVideo);
+        } catch {
+          // Proceed and let getUserMedia surface any permission error cleanly
+        }
+      }
+      if (needAudio) {
+        await ensureAudioSessionReady();
+      }
       const stream = await withCaptureWatchdog(
         'getUserMedia',
         mediaDevices.getUserMedia(constraints),
@@ -397,9 +536,16 @@ export function createNitroWebRTCMediaAdapter(
 
     async dispose(): Promise<void> {
       noiseSuppressionEnabled = false;
+      if (audioBridgeAttachment) {
+        try {
+          audioBridgeAttachment.detach();
+        } finally {
+          audioBridgeAttachment = null;
+        }
+      }
       if (suppressor) {
         try {
-          if (attachedAudioTrack !== null || suppressor.isAttached) {
+          if ((attachedAudioTrack !== null || suppressor.isAttached) && typeof suppressor.detach === 'function') {
             await suppressor.detach();
           }
           if (suppressor.dispose) {

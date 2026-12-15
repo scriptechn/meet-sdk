@@ -24,14 +24,14 @@ export interface ScheduledVisitAppointment {
 }
 
 export const DEMO_APPOINTMENT: ScheduledVisitAppointment = {
-  visitId: 'visit-2026-0419',
-  roomId: 'room-telemed-0419',
+  visitId: 'visit-101',
+  roomId: 'visit-101',
   token: 'demo-signed-visit-jwt',
-  clinicianName: 'Dr. Nadia Mansour',
-  patientName: 'Layla Hassan',
-  specialty: 'Cardiology follow-up',
-  reason: 'Blood pressure review after starting a new medication',
-  scheduledTimeLabel: 'Today, 14:30',
+  clinicianName: 'Dr. Sarah Chen',
+  patientName: 'Alex Rivera',
+  specialty: 'Cardiology Follow-up',
+  reason: 'Blood pressure follow-up and occasional morning headaches',
+  scheduledTimeLabel: 'Today, 09:00',
   patientVitals: {
     heartRateBpm: 72,
     bloodPressure: '118/76',

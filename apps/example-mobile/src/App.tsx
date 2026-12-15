@@ -16,6 +16,7 @@ import {
   createDefaultMobilePlugins,
   createNitroWebRTCMediaAdapter,
   loadOptionalModule,
+  type MobileSafeAreaInsets,
   type NitroWebRTCAdapterOptions,
   type MeetingPlugin,
   type NitroRTCVideoViewProps,
@@ -108,7 +109,9 @@ export function createExpoDocumentPickerHandler(
 // ============================================================================
 
 export interface TelemedAppProps {
-  /** Signaling WebSocket endpoint (e.g. `wss://meet.yourclinic.com/ws`). */
+  /** Optional live NestJS API base URL (e.g. `https://meet.example.clinic`). When set, mints real visit tokens via `/api/visits/:visitId/token`. */
+  readonly apiBaseUrl?: string;
+  /** Signaling WebSocket endpoint (e.g. `wss://meet.yourclinic.com/meet-ws`). Derived from `apiBaseUrl` when omitted. */
   readonly signalingUrl?: string;
   /** Scheduled visit details fetched from the host telemedicine backend. */
   readonly appointment?: ScheduledVisitAppointment;
@@ -120,6 +123,41 @@ export interface TelemedAppProps {
   readonly mediaAdapterOptions?: NitroWebRTCAdapterOptions;
   /** `RTCVideoView` from `@scriptechn/react-native-nitro-webrtc-view`. */
   readonly videoViewComponent?: ComponentType<NitroRTCVideoViewProps>;
+  /** Safe-area insets (e.g. from `react-native-safe-area-context` on Android 15+ edge-to-edge). */
+  readonly safeAreaInsets?: MobileSafeAreaInsets;
+}
+
+interface MintedVisitSession {
+  readonly token: string;
+  readonly visitId: string;
+  readonly wsPath?: string;
+}
+
+function normalizeBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+function deriveWsUrl(apiBaseUrl: string, wsPath = '/meet-ws'): string {
+  const clean = normalizeBaseUrl(apiBaseUrl);
+  return `${clean.replace(/^http/i, 'ws')}${wsPath}`;
+}
+
+async function mintVisitTokenFromApi(
+  apiBaseUrl: string,
+  visitId: string,
+  params: { role: VisitRole; displayName: string },
+): Promise<MintedVisitSession> {
+  const base = normalizeBaseUrl(apiBaseUrl);
+  const res = await fetch(`${base}/api/visits/${encodeURIComponent(visitId)}/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(text || `Failed to obtain visit token (HTTP ${res.status})`);
+  }
+  return (await res.json()) as MintedVisitSession;
 }
 
 interface ActiveVisit {
@@ -165,21 +203,30 @@ const uniqueId = () => Date.now().toString(36);
  * - The meeting UI is branded entirely through `theme`, `brand`, `labels` and `plugins`.
  */
 export function TelemedMobileApp({
-  signalingUrl = 'wss://meet.example.clinic/meet-ws',
+  apiBaseUrl: initialApiBaseUrl,
+  signalingUrl,
   appointment = DEMO_APPOINTMENT,
   callKit: injectedCallKit,
   documentPicker,
   mediaAdapterOptions,
   videoViewComponent,
+  safeAreaInsets,
 }: TelemedAppProps): ReactNode {
   const [themeMode, setThemeMode] = useState<ThemeMode>('light');
   const [role, setRole] = useState<VisitRole>('patient');
+  const [serverUrl, setServerUrl] = useState<string>(initialApiBaseUrl ?? '');
+  const [visitIdInput, setVisitIdInput] = useState<string>(appointment.visitId);
+  const [homeError, setHomeError] = useState<string | null>(null);
   const [visit, setVisit] = useState<ActiveVisit | null>(null);
   const [ringing, setRinging] = useState<RingingCall | null>(null);
   const [opening, setOpening] = useState(false);
 
   const theme = pulseCareThemes[themeMode];
-  const token = appointment.tokens?.[role] ?? appointment.token;
+  const activeRoomId = visitIdInput.trim() || appointment.roomId;
+  const fallbackToken = appointment.tokens?.[role] ?? appointment.token;
+  const effectiveSignalingUrl =
+    signalingUrl ??
+    (serverUrl.trim() ? deriveWsUrl(serverUrl) : 'wss://meet.example.clinic/meet-ws');
 
   // Null in builds without the native module (previews, tests, Expo Go)
   const callKit = useMemo<MeetCallKit | null>(() => {
@@ -187,23 +234,25 @@ export function TelemedMobileApp({
     return isMeetCallKitAvailable() ? getMeetCallKit() : null;
   }, [injectedCallKit]);
 
-  // Nitro WebRTC + DeepFilterNet3. If Nitro is not an option yet, swap in
-  // `createFallbackRNWebRTCMediaAdapter()`: nothing else changes.
-  const [{ mediaAdapter, client }] = useState(() => {
+  // Nitro WebRTC + DeepFilterNet3. Recreated if the host edits the live server URL.
+  const mediaAdapterOptionsRef = useRef(mediaAdapterOptions);
+  mediaAdapterOptionsRef.current = mediaAdapterOptions;
+
+  const { mediaAdapter, client } = useMemo(() => {
     const adapter = createNitroWebRTCMediaAdapter({
       handlerName: 'Chrome111',
       initialNoiseSuppression: true,
       captureTimeoutMs: 10_000,
-      ...mediaAdapterOptions,
+      ...mediaAdapterOptionsRef.current,
     });
     const meetClient = new MeetClient({
-      url: signalingUrl,
+      url: effectiveSignalingUrl,
       mediaAdapter: adapter,
       enableSimulcast: true,
       enableEncryption: true,
     });
     return { mediaAdapter: adapter, client: meetClient };
-  });
+  }, [effectiveSignalingUrl]);
 
   // Noise suppression is on by default. Tear down on a real unmount only, because StrictMode
   // runs effects twice.
@@ -309,11 +358,26 @@ export function TelemedMobileApp({
     return callKit.onTransition((transition) => handleSnapshot(transition.snapshot));
   }, [callKit, answerVisit, client]);
 
+  const resolveLiveCredentials = useCallback(async (): Promise<{
+    readonly roomId: string;
+    readonly token: string;
+  }> => {
+    const cleanServer = serverUrl.trim();
+    if (!cleanServer) {
+      return { roomId: activeRoomId, token: fallbackToken };
+    }
+    const displayName = role === 'doctor' ? appointment.clinicianName : appointment.patientName;
+    const minted = await mintVisitTokenFromApi(cleanServer, activeRoomId, { role, displayName });
+    return { roomId: minted.visitId, token: minted.token };
+  }, [activeRoomId, appointment.clinicianName, appointment.patientName, fallbackToken, role, serverUrl]);
+
   // Flow A: the scheduled visit
   const scheduledCalls = useRef(0);
   const joinScheduledVisit = useCallback(async () => {
     setOpening(true);
+    setHomeError(null);
     try {
+      const creds = await resolveLiveCredentials();
       let callId: string | null = null;
       if (callKit) {
         // The first attempt uses the visit id, so it converges with a doctor ringing the same
@@ -321,15 +385,15 @@ export function TelemedMobileApp({
         scheduledCalls.current += 1;
         const id =
           scheduledCalls.current === 1
-            ? appointment.visitId
-            : `${appointment.visitId}-${uniqueId()}`;
+            ? creds.roomId
+            : `${creds.roomId}-${uniqueId()}`;
         try {
           await callKit.startScheduledCall({
             callId: id,
             displayName: role === 'doctor' ? appointment.patientName : appointment.clinicianName,
-            handle: appointment.roomId,
+            handle: creds.roomId,
             mediaType: 'video',
-            opaqueContext: JSON.stringify({ roomId: appointment.roomId, token }),
+            opaqueContext: JSON.stringify({ roomId: creds.roomId, token: creds.token }),
           });
           callId = id;
         } catch {
@@ -337,14 +401,16 @@ export function TelemedMobileApp({
         }
       }
       await openVisit({
-        joinOptions: { roomId: appointment.roomId, token, audio: true, video: true },
+        joinOptions: { roomId: creds.roomId, token: creds.token, audio: true, video: true },
         callId,
         autoJoin: false,
       });
+    } catch (err) {
+      setHomeError(err instanceof Error ? err.message : 'Unable to reach meeting server');
     } finally {
       setOpening(false);
     }
-  }, [appointment, callKit, openVisit, role, token]);
+  }, [appointment.clinicianName, appointment.patientName, callKit, openVisit, resolveLiveCredentials, role]);
 
   const startScheduledVisit = () => {
     prescriptions.clear();
@@ -352,12 +418,22 @@ export function TelemedMobileApp({
   };
 
   const simulateIncomingCall = async () => {
+    setHomeError(null);
+    let creds = { roomId: activeRoomId, token: fallbackToken };
+    if (serverUrl.trim()) {
+      try {
+        creds = await resolveLiveCredentials();
+      } catch (err) {
+        setHomeError(err instanceof Error ? err.message : 'Unable to reach meeting server');
+        return;
+      }
+    }
     const descriptor = {
-      callId: `${appointment.visitId}-ring-${uniqueId()}`,
+      callId: `${creds.roomId}-ring-${uniqueId()}`,
       displayName: appointment.clinicianName,
-      handle: appointment.roomId,
+      handle: creds.roomId,
       mediaType: 'video' as const,
-      opaqueContext: JSON.stringify({ roomId: appointment.roomId, token }),
+      opaqueContext: JSON.stringify({ roomId: creds.roomId, token: creds.token }),
     };
     if (callKit) {
       try {
@@ -435,6 +511,7 @@ export function TelemedMobileApp({
         // An answered call joins at once, so leave the camera free for it
         previewMediaAdapter={visit.autoJoin ? undefined : mediaAdapter}
         videoViewComponent={videoViewComponent}
+        safeAreaInsets={safeAreaInsets}
         onCancelJoin={closeVisit}
         onRejoin={joinScheduledVisit}
         onPostCallDone={closeVisit}
@@ -461,6 +538,11 @@ export function TelemedMobileApp({
           onToggleTheme={() => setThemeMode((mode) => (mode === 'light' ? 'dark' : 'light'))}
           systemCallsAvailable={callKit !== null}
           joining={opening}
+          apiBaseUrl={serverUrl}
+          onApiBaseUrlChange={initialApiBaseUrl !== undefined ? setServerUrl : undefined}
+          visitId={visitIdInput}
+          onVisitIdChange={initialApiBaseUrl !== undefined ? setVisitIdInput : undefined}
+          error={homeError}
           onJoin={startScheduledVisit}
           onSimulateIncomingCall={() => void simulateIncomingCall()}
         />

@@ -5,6 +5,7 @@ import {
   SafeAreaView,
   ScrollView,
   Text,
+  TextInput,
   View,
   createThemedStyles,
   useMobileMeetBrand,
@@ -28,6 +29,11 @@ export interface HomeScreenProps {
   readonly onToggleTheme: () => void;
   readonly systemCallsAvailable: boolean;
   readonly joining: boolean;
+  readonly apiBaseUrl?: string;
+  readonly onApiBaseUrlChange?: (next: string) => void;
+  readonly visitId?: string;
+  readonly onVisitIdChange?: (next: string) => void;
+  readonly error?: string | null;
   readonly onJoin: () => void;
   readonly onSimulateIncomingCall: () => void;
 }
@@ -40,6 +46,11 @@ export function HomeScreen({
   onToggleTheme,
   systemCallsAvailable,
   joining,
+  apiBaseUrl,
+  onApiBaseUrlChange,
+  visitId,
+  onVisitIdChange,
+  error,
   onJoin,
   onSimulateIncomingCall,
 }: HomeScreenProps): ReactNode {
@@ -119,6 +130,12 @@ export function HomeScreen({
             <VitalsRow vitals={appointment.patientVitals} />
           </View>
 
+          {error ? (
+            <View style={styles.errorBox} testID="telemed-home-error">
+              <Text style={styles.errorText}>{error}</Text>
+            </View>
+          ) : null}
+
           <Button
             label={joining ? 'Opening visit…' : 'Join visit'}
             disabled={joining}
@@ -126,6 +143,38 @@ export function HomeScreen({
             testID="telemed-join-visit-btn"
           />
         </View>
+
+        {onApiBaseUrlChange && onVisitIdChange ? (
+          <View style={styles.connectionCard} testID="telemed-connection-card">
+            <Text style={styles.sectionLabel}>Meeting server</Text>
+            <View style={styles.inputRow}>
+              <Text style={styles.inputLabel}>Visit ID</Text>
+              <TextInput
+                value={visitId ?? appointment.visitId}
+                onChangeText={onVisitIdChange}
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="visit-101"
+                placeholderTextColor={tokens.colors.textMuted}
+                style={styles.input}
+                testID="telemed-visit-id-input"
+              />
+            </View>
+            <View style={styles.inputRow}>
+              <Text style={styles.inputLabel}>Server URL</Text>
+              <TextInput
+                value={apiBaseUrl ?? ''}
+                onChangeText={onApiBaseUrlChange}
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="https://meet.example.com"
+                placeholderTextColor={tokens.colors.textMuted}
+                style={styles.input}
+                testID="telemed-server-url-input"
+              />
+            </View>
+          </View>
+        ) : null}
 
         {!isDoctor && (
           <View style={styles.ring}>
@@ -219,4 +268,33 @@ const useStyles = createThemedStyles(({ colors, radii, typography }) => ({
 
   ring: { gap: 10, paddingHorizontal: 4, paddingTop: 6 },
   ringText: { ...typography.body, color: colors.textMuted },
+
+  errorBox: {
+    padding: 12,
+    borderRadius: radii.small,
+    backgroundColor: colors.dangerSoft,
+  },
+  errorText: { ...typography.footnote, color: colors.dangerText },
+
+  connectionCard: {
+    padding: 16,
+    gap: 12,
+    borderRadius: radii.large,
+    borderWidth: 1,
+    borderColor: colors.hairline,
+    backgroundColor: colors.surface,
+  },
+  inputRow: { gap: 6 },
+  inputLabel: { ...typography.caption, color: colors.textMuted },
+  input: {
+    minHeight: 42,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radii.small,
+    borderWidth: 1,
+    borderColor: colors.hairline,
+    backgroundColor: colors.canvas,
+    color: colors.text,
+    ...typography.body,
+  },
 }));
