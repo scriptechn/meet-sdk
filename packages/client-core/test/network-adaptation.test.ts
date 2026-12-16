@@ -428,7 +428,6 @@ describe('Weak-network media defaults & sender tuning', () => {
         maxFramerate: 15,
         scaleResolutionDownBy: 4,
         scalabilityMode: 'L1T3',
-        networkPriority: 'low',
       },
       {
         rid: 'r1',
@@ -436,7 +435,6 @@ describe('Weak-network media defaults & sender tuning', () => {
         maxFramerate: 24,
         scaleResolutionDownBy: 2,
         scalabilityMode: 'L1T3',
-        networkPriority: 'medium',
       },
       {
         rid: 'r2',
@@ -444,9 +442,13 @@ describe('Weak-network media defaults & sender tuning', () => {
         maxFramerate: 30,
         scaleResolutionDownBy: 1,
         scalabilityMode: 'L1T3',
-        networkPriority: 'high',
       },
     ]);
+    // Regression: libwebrtc addTransceiver rejects heterogeneous priority/networkPriority across simulcast layers
+    for (const enc of DEFAULT_SIMULCAST_ENCODINGS) {
+      expect(enc.networkPriority).toBeUndefined();
+      expect(enc.priority).toBeUndefined();
+    }
     expect(DEFAULT_VIDEO_CODEC_OPTIONS).toEqual({ videoGoogleStartBitrate: 600 });
     expect(DEFAULT_AUDIO_CODEC_OPTIONS).toEqual({
       opusStereo: false,

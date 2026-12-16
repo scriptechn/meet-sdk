@@ -67,6 +67,11 @@ import {
   type WebSocketSignalingTransportOptions,
 } from './transport.js';
 
+// NOTE: Never set differing `priority` / `networkPriority` per simulcast encoding:
+// Chromium/libwebrtc throws `OperationError: Attempted to set an unimplemented parameter
+// of RtpParameters` in `RTCPeerConnection.addTransceiver()` when multi-layer video
+// encodings specify heterogeneous priorities. Voice prioritization is handled via
+// `DEFAULT_AUDIO_ENCODINGS` (`networkPriority: 'high'`) and SFU `consumer.setPriority(255)`.
 export const DEFAULT_SIMULCAST_ENCODINGS: readonly RtpEncodingParameters[] = [
   {
     rid: 'r0',
@@ -74,7 +79,6 @@ export const DEFAULT_SIMULCAST_ENCODINGS: readonly RtpEncodingParameters[] = [
     maxFramerate: 15,
     scaleResolutionDownBy: 4,
     scalabilityMode: 'L1T3',
-    networkPriority: 'low',
   },
   {
     rid: 'r1',
@@ -82,7 +86,6 @@ export const DEFAULT_SIMULCAST_ENCODINGS: readonly RtpEncodingParameters[] = [
     maxFramerate: 24,
     scaleResolutionDownBy: 2,
     scalabilityMode: 'L1T3',
-    networkPriority: 'medium',
   },
   {
     rid: 'r2',
@@ -90,7 +93,6 @@ export const DEFAULT_SIMULCAST_ENCODINGS: readonly RtpEncodingParameters[] = [
     maxFramerate: 30,
     scaleResolutionDownBy: 1,
     scalabilityMode: 'L1T3',
-    networkPriority: 'high',
   },
 ];
 
