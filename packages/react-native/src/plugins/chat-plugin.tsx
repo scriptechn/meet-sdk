@@ -1,9 +1,14 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { FileUploadEntry, UploadInput } from '@scriptechn/meet-client-core';
-import type { AttachmentDescriptor, ChatMessage } from '@scriptechn/meet-protocol';
+import type {
+  AttachmentDescriptor,
+  ChatMessage,
+  ChatReplyPreview,
+} from '@scriptechn/meet-protocol';
 import {
   useChat,
   useParticipants,
+  type ChatTypingPeer,
   type MeetingPlugin,
   type MeetingPluginContext,
   type PanelDef,
@@ -15,21 +20,36 @@ import type { LocalizedByLabel } from '../components/MobilePanelSheet.js';
 import { MeetIcon } from '../icons.js';
 import { ProgressBar } from '../motion.js';
 import {
+  ActivityIndicator,
+  Image,
+  Modal,
   Pressable,
   ScrollView,
   Text,
   TextInput,
   View,
   openExternalUrl,
+  useRNPrimitives,
   type RNScrollViewHandle,
 } from '../rn-primitives.js';
 import {
   DEFAULT_MOBILE_MEET_LABELS,
   createThemedStyles,
+  directionStyle,
   useMobileMeetTheme,
   type MobileMeetLabels,
 } from '../theme.js';
-import { ActionButton, Avatar, ControlButton, Notice } from '../ui.js';
+import { ActionButton, Avatar, ControlButton, FILL, Notice } from '../ui.js';
+
+/**
+ * Portable upload descriptor accepted by mobile pickers (`expo-document-picker`,
+ * `expo-image-picker`). Optional `previewUri` / `uri` lets the attachment staging strip
+ * show an instant local thumbnail for safe raster images before upload.
+ */
+export type MobileUploadInput = UploadInput & {
+  readonly previewUri?: string;
+  readonly uri?: string;
+};
 
 export interface MobileChatPluginOptions {
   readonly id?: string;
@@ -44,12 +64,134 @@ export interface MobileChatPluginOptions {
    * Injectable mobile file picker callback (e.g. `expo-document-picker` or
    * `expo-image-picker`). Returning `null` or `undefined` cancels attachment selection.
    */
-  readonly pickFile?: () => Promise<UploadInput | readonly UploadInput[] | null | undefined>;
+  readonly pickFile?: () => Promise<
+    MobileUploadInput | readonly MobileUploadInput[] | null | undefined
+  >;
   /**
    * Injectable handler invoked with a short-lived presigned S3 download URL when a user
    * taps a chat attachment. Defaults to React Native `Linking.openURL(url)`.
    */
   readonly openUrl?: (url: string, attachment: AttachmentDescriptor) => void | Promise<void>;
+}
+
+/**
+ * Strictly allowlisted raster image MIME types eligible for inline `<Image>` previews.
+ * `image/svg+xml` is intentionally excluded and ALWAYS rendered as a downloadable file card.
+ */
+const INLINE_RASTER_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/avif',
+]);
+
+export function isSafeInlineImageMimeType(mimeType: string | undefined): boolean {
+  if (!mimeType) return false;
+  const normalized = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  return INLINE_RASTER_IMAGE_MIME_TYPES.has(normalized);
+}
+
+const LOCAL_PREVIEW_PROTOCOLS: ReadonlySet<string> = new Set([
+  'file:',
+  'content:',
+  'ph:',
+  'assets-library:',
+]);
+
+function isSafeLocalPreviewUri(raw: string | undefined): raw is string {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (LOCAL_PREVIEW_PROTOCOLS.has(parsed.protocol)) return true;
+    if (parsed.protocol === 'https:') return true;
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export type RichTextSegment =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'link'; readonly text: string; readonly href: string };
+
+const HTTP_URL_REGEX = /\bhttps?:\/\/[^\s<>"']+/gi;
+const TRAILING_PUNCTUATION = new Set(['.', ',', ';', ':', '!', '?']);
+
+function trimBalancedTrailingPunctuation(raw: string): {
+  readonly url: string;
+  readonly trailing: string;
+} {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1]!;
+    if (TRAILING_PUNCTUATION.has(ch)) {
+      end -= 1;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      const opener = ch === ')' ? '(' : ch === ']' ? '[' : '{';
+      const slice = raw.slice(0, end);
+      const opens = slice.split(opener).length - 1;
+      const closes = slice.split(ch).length - 1;
+      if (closes > opens) {
+        end -= 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return { url: raw.slice(0, end), trailing: raw.slice(end) };
+}
+
+/**
+ * Splits message text into plain runs and strictly validated `https://` / `http://` links.
+ * Dangerous schemes (`javascript:`, `data:`, `vbscript:`, etc.) always remain plain text.
+ */
+export function parseSafeTextLinks(text: string): readonly RichTextSegment[] {
+  if (!text) return [];
+  const segments: RichTextSegment[] = [];
+  let lastIndex = 0;
+  HTTP_URL_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = HTTP_URL_REGEX.exec(text)) !== null) {
+    const start = match.index;
+    const rawMatch = match[0];
+    const { url, trailing } = trimBalancedTrailingPunctuation(rawMatch);
+
+    let validatedHref: string | null = null;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        validatedHref = parsed.toString();
+      }
+    } catch {
+      validatedHref = null;
+    }
+
+    if (!validatedHref) continue;
+
+    if (start > lastIndex) {
+      segments.push({ kind: 'text', text: text.slice(lastIndex, start) });
+    }
+    segments.push({ kind: 'link', text: url, href: validatedHref });
+    lastIndex = start + rawMatch.length - trailing.length;
+  }
+
+  if (lastIndex < text.length) {
+    segments.push({ kind: 'text', text: text.slice(lastIndex) });
+  }
+  return segments;
 }
 
 function formatBytes(bytes: number): string {
@@ -65,7 +207,42 @@ function formatTime(ts: number): string {
   return `${hh}:${mm}`;
 }
 
+function formatTypingLine(peers: readonly ChatTypingPeer[], labels: MobileMeetLabels): string | null {
+  if (peers.length === 0) return null;
+  if (peers.length === 1) return labels.chatTypingOne(peers[0]!.displayName);
+  if (peers.length === 2) {
+    return labels.chatTypingTwo(peers[0]!.displayName, peers[1]!.displayName);
+  }
+  return labels.chatTypingMany(peers.length);
+}
+
+function buildReplyPreview(message: ChatMessage): ChatReplyPreview {
+  const trimmed = message.text?.trim();
+  const textPreview = trimmed
+    ? trimmed.length > 240
+      ? `${trimmed.slice(0, 237)}…`
+      : trimmed
+    : undefined;
+  return {
+    messageId: message.messageId.slice(0, 128),
+    senderDisplayName: message.senderDisplayName.slice(0, 128),
+    ...(textPreview ? { textPreview } : {}),
+    ...(message.attachments.length > 0 ? { attachmentCount: message.attachments.length } : {}),
+  };
+}
+
+function describeReplySnippet(reply: ChatReplyPreview, labels: MobileMeetLabels): string {
+  if (reply.textPreview?.trim()) return reply.textPreview.trim();
+  if (reply.attachmentCount && reply.attachmentCount > 0) {
+    return labels.chatAttachmentCount(reply.attachmentCount);
+  }
+  return '';
+}
+
 const GROUP_WINDOW_MS = 5 * 60_000;
+const TYPING_IDLE_MS = 3_000;
+const IMAGE_URL_EXPIRY_BUFFER_MS = 15_000;
+const DEFAULT_IMAGE_URL_CACHE_MS = 5 * 60_000;
 
 /** Throws unless the presigned URL is HTTPS, or plain HTTP to this machine during development. */
 function assertSafeDownloadUrl(raw: string, labels: MobileMeetLabels): void {
@@ -81,25 +258,134 @@ function assertSafeDownloadUrl(raw: string, labels: MobileMeetLabels): void {
   }
 }
 
+interface CachedImageUrl {
+  readonly url: string;
+  readonly expiresAt: number;
+}
+
+interface StagedAttachment {
+  readonly id: string;
+  readonly file: MobileUploadInput;
+  readonly name: string;
+  readonly type: string;
+  readonly size: number;
+  readonly previewUri?: string;
+}
+
+interface LightboxState {
+  readonly attachment: AttachmentDescriptor;
+  readonly url: string;
+}
+
+function RichMessageText({
+  messageId,
+  text,
+  isMine,
+  onOpenLink,
+}: {
+  readonly messageId: string;
+  readonly text: string;
+  readonly isMine: boolean;
+  readonly onOpenLink: (href: string) => void;
+}): ReactNode {
+  const styles = useStyles();
+  const segments = useMemo(() => parseSafeTextLinks(text), [text]);
+  const hasLinks = segments.some((seg) => seg.kind === 'link');
+
+  if (!hasLinks) {
+    return <Text style={[styles.messageText, isMine && styles.messageTextMine]}>{text}</Text>;
+  }
+
+  return (
+    <Text style={[styles.messageText, isMine && styles.messageTextMine]}>
+      {segments.map((seg, idx) =>
+        seg.kind === 'link' ? (
+          <Text
+            key={`${idx}:${seg.href}`}
+            style={[styles.linkText, isMine && styles.linkTextMine]}
+            accessibilityRole="link"
+            onPress={() => onOpenLink(seg.href)}
+            testID={`mobile-chat-link-${messageId}-${idx}`}
+          >
+            {seg.text}
+          </Text>
+        ) : (
+          seg.text
+        ),
+      )}
+    </Text>
+  );
+}
+
+function QuotedReplyBlock({
+  reply,
+  isMine,
+  messageId,
+}: {
+  readonly reply: ChatReplyPreview;
+  readonly isMine: boolean;
+  readonly messageId: string;
+}): ReactNode {
+  const styles = useStyles();
+  const { labels } = useMobileMeetTheme();
+  const snippet = describeReplySnippet(reply, labels);
+
+  return (
+    <View
+      style={[styles.quoteBox, isMine && styles.quoteBoxMine]}
+      testID={`mobile-chat-quote-${messageId}`}
+    >
+      <Text
+        style={[styles.quoteSender, isMine && styles.quoteSenderMine]}
+        numberOfLines={1}
+      >
+        {reply.senderDisplayName}
+      </Text>
+      {snippet !== '' && (
+        <Text
+          style={[styles.quoteText, isMine && styles.quoteTextMine]}
+          numberOfLines={2}
+        >
+          {snippet}
+        </Text>
+      )}
+    </View>
+  );
+}
+
 function MessageRow({
   message,
   isMine,
   startsGroup,
   endsGroup,
+  canReply,
   openingFileId,
+  imageUrls,
+  imageErrors,
   onOpenAttachment,
+  onOpenLightbox,
+  onReply,
+  onOpenLink,
 }: {
   readonly message: ChatMessage;
   readonly isMine: boolean;
   readonly startsGroup: boolean;
   readonly endsGroup: boolean;
+  readonly canReply: boolean;
   readonly openingFileId: string | null;
+  readonly imageUrls: Readonly<Record<string, CachedImageUrl>>;
+  readonly imageErrors: Readonly<Record<string, string>>;
   readonly onOpenAttachment: (attachment: AttachmentDescriptor) => void;
+  readonly onOpenLightbox: (attachment: AttachmentDescriptor, url: string) => void;
+  readonly onReply: (message: ChatMessage) => void;
+  readonly onOpenLink: (href: string) => void;
 }): ReactNode {
   const styles = useStyles();
   const { tokens, labels } = useMobileMeetTheme();
   const { colors } = tokens;
   const fileColor = isMine ? colors.bubbleMineText : colors.accentText;
+  const hasBubbleContent = Boolean(message.text || message.replyTo);
+
   return (
     <View
       testID={`mobile-chat-msg-${message.messageId}`}
@@ -111,12 +397,27 @@ function MessageRow({
         </View>
       )}
       <View style={[styles.stack, isMine && styles.stackMine]}>
-        {startsGroup && (
-          <Text style={styles.meta}>
-            {isMine ? labels.you : message.senderDisplayName} · {formatTime(message.createdAt)}
-          </Text>
-        )}
-        {message.text ? (
+        <View style={[styles.metaRow, isMine && styles.metaRowMine]}>
+          {startsGroup && (
+            <Text style={styles.meta}>
+              {isMine ? labels.you : message.senderDisplayName} · {formatTime(message.createdAt)}
+            </Text>
+          )}
+          {canReply && (
+            <Pressable
+              onPress={() => onReply(message)}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={`${labels.chatReply}, ${message.senderDisplayName}`}
+              testID={`mobile-chat-reply-btn-${message.messageId}`}
+              style={({ pressed }) => [styles.replyAction, pressed && styles.pressed]}
+            >
+              <MeetIcon name="reply" size={13} color={colors.textMuted} />
+            </Pressable>
+          )}
+        </View>
+
+        {hasBubbleContent ? (
           <View
             style={[
               styles.bubble,
@@ -126,14 +427,85 @@ function MessageRow({
                 (isMine ? styles.bubbleMineTail : styles.bubbleTail),
             ]}
           >
-            <Text style={[styles.messageText, isMine && styles.messageTextMine]}>
-              {message.text}
-            </Text>
+            {message.replyTo && (
+              <QuotedReplyBlock
+                reply={message.replyTo}
+                isMine={isMine}
+                messageId={message.messageId}
+              />
+            )}
+            {message.text ? (
+              <RichMessageText
+                messageId={message.messageId}
+                text={message.text}
+                isMine={isMine}
+                onOpenLink={onOpenLink}
+              />
+            ) : null}
           </View>
         ) : null}
+
         {message.attachments.map((attachment) => {
           const opening = openingFileId === attachment.fileId;
           const detail = opening ? labels.attachmentOpening : formatBytes(attachment.size);
+          const isRasterImage = isSafeInlineImageMimeType(attachment.mimeType);
+          const cachedImage = isRasterImage ? imageUrls[attachment.fileId] : undefined;
+          const imageError = isRasterImage ? imageErrors[attachment.fileId] : undefined;
+
+          if (isRasterImage && !imageError) {
+            return (
+              <Pressable
+                key={attachment.fileId}
+                onPress={() => {
+                  if (cachedImage) {
+                    onOpenLightbox(attachment, cachedImage.url);
+                  } else {
+                    onOpenAttachment(attachment);
+                  }
+                }}
+                disabled={opening}
+                testID={`mobile-chat-attachment-${attachment.fileId}`}
+                accessibilityRole="button"
+                accessibilityLabel={labels.chatImagePreview(attachment.fileName)}
+                accessibilityState={{ busy: !cachedImage || opening }}
+                style={({ pressed }) => [
+                  styles.imageCard,
+                  isMine && styles.imageCardMine,
+                  pressed && styles.pressed,
+                ]}
+              >
+                {cachedImage ? (
+                  <Image
+                    source={{ uri: cachedImage.url }}
+                    resizeMode="cover"
+                    style={styles.inlineImage}
+                    accessibilityLabel={attachment.fileName}
+                    testID={`mobile-chat-image-${attachment.fileId}`}
+                  />
+                ) : (
+                  <View
+                    style={styles.inlineImagePlaceholder}
+                    testID={`mobile-chat-image-loading-${attachment.fileId}`}
+                  >
+                    <ActivityIndicator size="small" color={fileColor} />
+                    <Text style={[styles.fileMeta, isMine && styles.fileMetaMine]}>
+                      {labels.chatImageLoading}
+                    </Text>
+                  </View>
+                )}
+                <View style={styles.imageFooter}>
+                  <Text
+                    style={[styles.fileName, isMine && styles.messageTextMine]}
+                    numberOfLines={1}
+                  >
+                    {attachment.fileName}
+                  </Text>
+                  <Text style={[styles.fileMeta, isMine && styles.fileMetaMine]}>{detail}</Text>
+                </View>
+              </Pressable>
+            );
+          }
+
           return (
             <Pressable
               key={attachment.fileId}
@@ -163,6 +535,79 @@ function MessageRow({
         })}
       </View>
     </View>
+  );
+}
+
+function ImageLightboxModal({
+  lightbox,
+  opening,
+  onOpenExternal,
+  onClose,
+}: {
+  readonly lightbox: LightboxState | null;
+  readonly opening: boolean;
+  readonly onOpenExternal: (attachment: AttachmentDescriptor) => void;
+  readonly onClose: () => void;
+}): ReactNode {
+  const styles = useStyles();
+  const { tokens, labels, rtl } = useMobileMeetTheme();
+
+  if (!lightbox) return null;
+
+  return (
+    <Modal
+      visible
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      navigationBarTranslucent
+      onRequestClose={onClose}
+      testID="mobile-chat-lightbox-modal"
+    >
+      <View style={[styles.lightboxBackdrop, directionStyle(rtl)]} testID="mobile-chat-lightbox">
+        <View style={styles.lightboxHeader}>
+          <View style={styles.lightboxMeta}>
+            <Text style={styles.lightboxTitle} numberOfLines={1}>
+              {lightbox.attachment.fileName}
+            </Text>
+            <Text style={styles.lightboxSubtitle}>{formatBytes(lightbox.attachment.size)}</Text>
+          </View>
+          <View style={styles.lightboxActions}>
+            <Pressable
+              onPress={() => onOpenExternal(lightbox.attachment)}
+              disabled={opening}
+              accessibilityRole="button"
+              accessibilityLabel={labels.chatLightboxOpen}
+              testID="mobile-chat-lightbox-open"
+              style={({ pressed }) => [styles.lightboxBtn, pressed && styles.pressed]}
+            >
+              <Text style={styles.lightboxBtnText}>
+                {opening ? labels.attachmentOpening : labels.chatLightboxOpen}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={onClose}
+              accessibilityRole="button"
+              accessibilityLabel={labels.chatLightboxClose}
+              testID="mobile-chat-lightbox-close"
+              hitSlop={8}
+              style={({ pressed }) => [styles.lightboxCloseBtn, pressed && styles.pressed]}
+            >
+              <MeetIcon name="close" size={16} color={tokens.colors.mediaText} />
+            </Pressable>
+          </View>
+        </View>
+        <View style={styles.lightboxStage}>
+          <Image
+            source={{ uri: lightbox.url }}
+            resizeMode="contain"
+            style={styles.lightboxImage}
+            accessibilityLabel={lightbox.attachment.fileName}
+            testID="mobile-chat-lightbox-image"
+          />
+        </View>
+      </View>
+    </Modal>
   );
 }
 
@@ -223,11 +668,13 @@ function UploadCard({ upload }: { readonly upload: FileUploadEntry }): ReactNode
 }
 
 /**
- * Built-in mobile encrypted chat + S3 file attachment plugin.
+ * Built-in mobile encrypted rich chat + S3 file & inline image attachment plugin.
  *
  * - Bubbles grouped by sender, with an encryption badge synced to the live encryption state
- * - File attachments via injectable `pickFile` (e.g. `expo-document-picker`), with live
- *   progress and a Cancel button per file
+ * - Inline raster image thumbnails (strictly JPEG/PNG/WebP/GIF/HEIC/AVIF; SVG stays a file card)
+ *   with lazy presigned URL caching and a full-screen lightbox viewer
+ * - Removable attachment staging strip above the composer so users can add a caption before sending
+ * - Quoted replies (`replyTo`), live typing indicators (`typingPeers`), and safe `http(s)` links
  * - Presigned attachment downloads via `commands.getAttachmentDownloadUrl` + `openUrl`,
  *   restricted to `https:` (or localhost during development)
  * - Unread count on the toolbar badge
@@ -256,14 +703,40 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
   function MobileChatPanel({ ctx }: PluginComponentProps): ReactNode {
     const styles = useStyles();
     const { tokens, labels } = useMobileMeetTheme();
+    const primitives = useRNPrimitives();
     const [draft, setDraft] = useState('');
     const [sending, setSending] = useState(false);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
     const [downloadingId, setDownloadingId] = useState<string | null>(null);
+    const [stagedAttachments, setStagedAttachments] = useState<readonly StagedAttachment[]>([]);
+    const [replyTo, setReplyTo] = useState<ChatReplyPreview | null>(null);
+    const [imageUrls, setImageUrls] = useState<Readonly<Record<string, CachedImageUrl>>>({});
+    const [imageErrors, setImageErrors] = useState<Readonly<Record<string, string>>>({});
+    const [lightbox, setLightbox] = useState<LightboxState | null>(null);
     const listRef = useRef<RNScrollViewHandle | null>(null);
+    const stagedSeqRef = useRef(0);
+    const inFlightImagesRef = useRef<Set<string>>(new Set());
+    const imageUrlsRef = useRef(imageUrls);
+    imageUrlsRef.current = imageUrls;
+    const imageErrorsRef = useRef(imageErrors);
+    imageErrorsRef.current = imageErrors;
+    const mountedRef = useRef(true);
+    const isTypingRef = useRef(false);
+    const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const labelsRef = useRef(labels);
+    labelsRef.current = labels;
 
     // `ctx.state` is a live getter that never triggers a render, so subscribe through hooks.
-    const { messages, uploads: allUploads, encryptionActive } = useChat();
+    const {
+      messages,
+      uploads: allUploads,
+      typingPeers,
+      encryptionActive,
+      sendTyping,
+      getDownloadUrl,
+    } = useChat();
+    const getDownloadUrlRef = useRef(getDownloadUrl);
+    getDownloadUrlRef.current = getDownloadUrl;
     const { me } = useParticipants();
     const permissions = me?.permissions ?? [];
     const canSend = permissions.includes('chat:send');
@@ -272,23 +745,106 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
     const uploads = allUploads.filter((upload) => upload.status !== 'uploaded');
     const isOpen = ctx.commands.activePanelId === panelId;
 
+    const visibleTypingPeers = useMemo(
+      () => typingPeers.filter((peer) => peer.peerId !== me?.peerId),
+      [typingPeers, me?.peerId],
+    );
+    const typingText = formatTypingLine(visibleTypingPeers, labels);
+
+    const stopTyping = useCallback(() => {
+      if (typingTimerRef.current !== null) {
+        clearTimeout(typingTimerRef.current);
+        typingTimerRef.current = null;
+      }
+      if (isTypingRef.current) {
+        isTypingRef.current = false;
+        void sendTyping(false).catch(() => undefined);
+      }
+    }, [sendTyping]);
+
+    useEffect(() => {
+      if (!isOpen) {
+        stopTyping();
+        return;
+      }
+      for (const message of messages) lastReadAt = Math.max(lastReadAt, message.createdAt);
+    }, [isOpen, messages, stopTyping]);
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        stopTyping();
+      };
+    }, [stopTyping]);
+
+    // Lazily fetch & cache short-lived presigned download URLs for safe inline raster images.
     useEffect(() => {
       if (!isOpen) return;
-      for (const message of messages) lastReadAt = Math.max(lastReadAt, message.createdAt);
+      const now = Date.now();
+
+      for (const message of messages) {
+        for (const attachment of message.attachments) {
+          if (!isSafeInlineImageMimeType(attachment.mimeType)) continue;
+          const fileId = attachment.fileId;
+          const cached = imageUrlsRef.current[fileId];
+          const isValidCached = cached && cached.expiresAt > now + IMAGE_URL_EXPIRY_BUFFER_MS;
+          if (
+            isValidCached ||
+            imageErrorsRef.current[fileId] ||
+            inFlightImagesRef.current.has(fileId)
+          ) {
+            continue;
+          }
+
+          inFlightImagesRef.current.add(fileId);
+          void getDownloadUrlRef
+            .current(fileId)
+            .then((res) => {
+              assertSafeDownloadUrl(res.downloadUrl, labelsRef.current);
+              if (!mountedRef.current) return;
+              const expiresAt =
+                typeof res.expiresAt === 'number' && res.expiresAt > Date.now()
+                  ? res.expiresAt
+                  : Date.now() + DEFAULT_IMAGE_URL_CACHE_MS;
+              setImageUrls((prev) => ({
+                ...prev,
+                [fileId]: { url: res.downloadUrl, expiresAt },
+              }));
+            })
+            .catch((err) => {
+              if (!mountedRef.current) return;
+              const reason =
+                err instanceof Error && err.message
+                  ? err.message
+                  : labelsRef.current.attachmentOpenFailed;
+              setImageErrors((prev) => ({ ...prev, [fileId]: reason }));
+            })
+            .finally(() => {
+              inFlightImagesRef.current.delete(fileId);
+            });
+        }
+      }
     }, [isOpen, messages]);
 
-    const handleSend = async () => {
-      const text = draft.trim();
-      if (!text || sending || !canSend) return;
-      setSending(true);
-      setErrorMessage(null);
-      try {
-        await ctx.commands.sendChatMessage({ text });
-        setDraft('');
-      } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : labels.chatSendFailed);
-      } finally {
-        setSending(false);
+    const handleChangeDraft = (nextText: string) => {
+      setDraft(nextText);
+      if (!canSend) return;
+      if (nextText.trim().length > 0) {
+        isTypingRef.current = true;
+        // MeetClient throttles repeated `sendTyping(true)` calls internally so continuous typing
+        // refreshes remote typing indicators without flooding signaling.
+        void sendTyping(true).catch(() => undefined);
+        if (typingTimerRef.current !== null) clearTimeout(typingTimerRef.current);
+        typingTimerRef.current = setTimeout(() => {
+          typingTimerRef.current = null;
+          if (isTypingRef.current) {
+            isTypingRef.current = false;
+            void sendTyping(false).catch(() => undefined);
+          }
+        }, TYPING_IDLE_MS);
+      } else {
+        stopTyping();
       }
     };
 
@@ -298,29 +854,80 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
       try {
         const picked = await options.pickFile();
         if (!picked) return;
-        const files = Array.isArray(picked) ? [...picked] : [picked as UploadInput];
+        const files = Array.isArray(picked) ? [...picked] : [picked as MobileUploadInput];
         if (files.length === 0) return;
 
+        const nextStaged: StagedAttachment[] = files.map((file) => {
+          stagedSeqRef.current += 1;
+          const rawPreview = file.previewUri ?? file.uri;
+          const previewUri =
+            isSafeInlineImageMimeType(file.type) && isSafeLocalPreviewUri(rawPreview)
+              ? rawPreview
+              : undefined;
+          return {
+            id: `staged-${stagedSeqRef.current}`,
+            file,
+            name: file.name || 'attachment',
+            type: file.type || 'application/octet-stream',
+            size: file.size ?? 0,
+            ...(previewUri ? { previewUri } : {}),
+          };
+        });
+        setStagedAttachments((prev) => [...prev, ...nextStaged]);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : labels.uploadFailed);
+      }
+    };
+
+    const handleRemoveStaged = (id: string) => {
+      setStagedAttachments((prev) => prev.filter((item) => item.id !== id));
+    };
+
+    const handleSend = async () => {
+      const text = draft.trim();
+      const pendingFiles = stagedAttachments;
+      const pendingReply = replyTo;
+      if ((!text && pendingFiles.length === 0) || sending || !canSend) return;
+
+      setSending(true);
+      setErrorMessage(null);
+      stopTyping();
+
+      if (pendingFiles.length > 0) {
+        setStagedAttachments([]);
+      }
+
+      try {
         const uploadedIds: string[] = [];
-        for (const file of files) {
-          const handle = ctx.commands.uploadFile(file);
+        for (const item of pendingFiles) {
+          const handle = ctx.commands.uploadFile(item.file);
           const result = await handle.promise;
           uploadedIds.push(result.fileId);
         }
 
-        const caption = draft.trim();
         await ctx.commands.sendChatMessage({
-          ...(caption ? { text: caption } : {}),
-          attachmentIds: uploadedIds,
+          ...(text ? { text } : {}),
+          ...(uploadedIds.length > 0 ? { attachmentIds: uploadedIds } : {}),
+          ...(pendingReply ? { replyTo: pendingReply } : {}),
         });
-        if (caption) {
-          setDraft('');
-        }
+        setDraft('');
+        setReplyTo(null);
       } catch (err) {
         if (err instanceof Error && err.name === 'UploadCancelledError') {
           return;
         }
-        setErrorMessage(err instanceof Error ? err.message : labels.uploadFailed);
+        if (pendingFiles.length > 0) {
+          setStagedAttachments((prev) => [...pendingFiles, ...prev]);
+        }
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : pendingFiles.length > 0
+              ? labels.uploadFailed
+              : labels.chatSendFailed,
+        );
+      } finally {
+        setSending(false);
       }
     };
 
@@ -333,7 +940,7 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
         if (options.openUrl) {
           await options.openUrl(res.downloadUrl, attachment);
         } else {
-          await openExternalUrl(res.downloadUrl);
+          await openExternalUrl(res.downloadUrl, primitives.Linking);
         }
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : labels.attachmentOpenFailed);
@@ -342,7 +949,26 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
       }
     };
 
-    const canSubmit = draft.trim().length > 0 && !sending;
+    const handleOpenLightbox = (attachment: AttachmentDescriptor, url: string) => {
+      try {
+        assertSafeDownloadUrl(url, labels);
+        setLightbox({ attachment, url });
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : labels.attachmentOpenFailed);
+      }
+    };
+
+    const handleOpenLink = (href: string) => {
+      try {
+        const parsed = new URL(href);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return;
+        void openExternalUrl(parsed.toString(), primitives.Linking);
+      } catch {
+        // Ignore malformed links
+      }
+    };
+
+    const canSubmit = (draft.trim().length > 0 || stagedAttachments.length > 0) && !sending;
 
     return (
       <View style={styles.container} testID="mobile-chat-panel">
@@ -394,10 +1020,16 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
                   isMine={message.senderPeerId === me?.peerId}
                   startsGroup={!joins(previous, message)}
                   endsGroup={!joins(message, next)}
+                  canReply={canSend}
                   openingFileId={downloadingId}
+                  imageUrls={imageUrls}
+                  imageErrors={imageErrors}
                   onOpenAttachment={(attachment) => {
                     void handleOpenAttachment(attachment);
                   }}
+                  onOpenLightbox={handleOpenLightbox}
+                  onReply={(target) => setReplyTo(buildReplyPreview(target))}
+                  onOpenLink={handleOpenLink}
                 />
               );
             })
@@ -410,11 +1042,100 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
           </Notice>
         )}
 
+        {typingText && (
+          <View
+            style={styles.typingRow}
+            accessibilityLiveRegion="polite"
+            testID="mobile-chat-typing-indicator"
+          >
+            <Text style={styles.typingText} numberOfLines={1}>
+              {typingText}
+            </Text>
+          </View>
+        )}
+
         {uploads.length > 0 && (
           <View style={styles.uploadTray} testID="mobile-chat-upload-tray">
             {uploads.map((upload) => (
               <UploadCard key={upload.uploadId} upload={upload} />
             ))}
+          </View>
+        )}
+
+        {stagedAttachments.length > 0 && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.stagedScroll}
+            contentContainerStyle={styles.stagedStrip}
+            testID="mobile-chat-staged-strip"
+          >
+            {stagedAttachments.map((item) => (
+              <View
+                key={item.id}
+                style={styles.stagedChip}
+                testID={`mobile-chat-staged-${item.id}`}
+              >
+                {item.previewUri ? (
+                  <Image
+                    source={{ uri: item.previewUri }}
+                    resizeMode="cover"
+                    style={styles.stagedThumb}
+                    accessibilityLabel={item.name}
+                    testID={`mobile-chat-staged-thumb-${item.id}`}
+                  />
+                ) : (
+                  <View style={styles.stagedIcon}>
+                    <MeetIcon
+                      name={isSafeInlineImageMimeType(item.type) ? 'image' : 'file'}
+                      size={18}
+                      color={tokens.colors.accentText}
+                    />
+                  </View>
+                )}
+                <View style={styles.stagedMeta}>
+                  <Text style={styles.stagedName} numberOfLines={1}>
+                    {item.name}
+                  </Text>
+                  <Text style={styles.stagedSize}>{formatBytes(item.size)}</Text>
+                </View>
+                <Pressable
+                  onPress={() => handleRemoveStaged(item.id)}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel={labels.chatRemoveAttachment(item.name)}
+                  testID={`mobile-chat-staged-remove-${item.id}`}
+                  style={({ pressed }) => [styles.stagedRemove, pressed && styles.pressed]}
+                >
+                  <MeetIcon name="close" size={12} color={tokens.colors.textMuted} />
+                </Pressable>
+              </View>
+            ))}
+          </ScrollView>
+        )}
+
+        {replyTo && canSend && (
+          <View style={styles.replyBar} testID="mobile-chat-reply-bar">
+            <View style={styles.replyBarBody}>
+              <Text style={styles.replyBarTitle} numberOfLines={1}>
+                {labels.chatReplyingTo(replyTo.senderDisplayName)}
+              </Text>
+              {describeReplySnippet(replyTo, labels) !== '' && (
+                <Text style={styles.replyBarSnippet} numberOfLines={1}>
+                  {describeReplySnippet(replyTo, labels)}
+                </Text>
+              )}
+            </View>
+            <Pressable
+              onPress={() => setReplyTo(null)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={labels.chatCancelReply}
+              testID="mobile-chat-reply-cancel"
+              style={({ pressed }) => [styles.replyBarClose, pressed && styles.pressed]}
+            >
+              <MeetIcon name="close" size={13} color={tokens.colors.textMuted} />
+            </Pressable>
           </View>
         )}
 
@@ -433,10 +1154,18 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
             )}
             <TextInput
               value={draft}
-              onChangeText={setDraft}
-              placeholder={labels.chatPlaceholder}
+              onChangeText={handleChangeDraft}
+              placeholder={
+                stagedAttachments.length > 0
+                  ? labels.chatCaptionPlaceholder
+                  : labels.chatPlaceholder
+              }
               placeholderTextColor={tokens.colors.textMuted}
-              accessibilityLabel={labels.chatPlaceholder}
+              accessibilityLabel={
+                stagedAttachments.length > 0
+                  ? labels.chatCaptionPlaceholder
+                  : labels.chatPlaceholder
+              }
               style={styles.input}
               returnKeyType="send"
               onSubmitEditing={() => {
@@ -460,6 +1189,15 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
         ) : (
           <Text style={styles.readOnly}>{labels.chatReadOnly}</Text>
         )}
+
+        <ImageLightboxModal
+          lightbox={lightbox}
+          opening={lightbox !== null && downloadingId === lightbox.attachment.fileId}
+          onOpenExternal={(attachment) => {
+            void handleOpenAttachment(attachment);
+          }}
+          onClose={() => setLightbox(null)}
+        />
       </View>
     );
   }
@@ -521,18 +1259,76 @@ const useStyles = createThemedStyles(({ colors, radii, typography }) => ({
   avatarColumn: { width: 28 },
   stack: { flexShrink: 1, alignItems: 'flex-start', gap: 3 },
   stackMine: { alignItems: 'flex-end' },
-  meta: { ...typography.caption, color: colors.textMuted, paddingHorizontal: 4, marginBottom: 1 },
+  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 4 },
+  metaRowMine: { justifyContent: 'flex-end' },
+  meta: { ...typography.caption, color: colors.textMuted, marginBottom: 1 },
+  replyAction: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
   bubble: {
     backgroundColor: colors.bubbleOther,
     borderRadius: radii.large,
     paddingHorizontal: 14,
     paddingVertical: 9,
+    gap: 6,
   },
   bubbleMine: { backgroundColor: colors.bubbleMine },
   bubbleTail: { borderBottomStartRadius: 6 },
   bubbleMineTail: { borderBottomEndRadius: 6 },
   messageText: { ...typography.body, color: colors.bubbleOtherText },
   messageTextMine: { color: colors.bubbleMineText },
+  linkText: { color: colors.accentText, textDecorationLine: 'underline' },
+  linkTextMine: { color: colors.bubbleMineText, textDecorationLine: 'underline' },
+
+  quoteBox: {
+    borderStartWidth: 3,
+    borderStartColor: colors.accent,
+    paddingStart: 8,
+    paddingVertical: 4,
+    paddingEnd: 6,
+    borderRadius: radii.small,
+    backgroundColor: colors.surfacePressed,
+    gap: 1,
+  },
+  quoteBoxMine: {
+    borderStartColor: colors.bubbleMineText,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  quoteSender: { ...typography.caption, fontWeight: '700', color: colors.accentText },
+  quoteSenderMine: { color: colors.bubbleMineText },
+  quoteText: { ...typography.caption, color: colors.textMuted },
+  quoteTextMine: { color: colors.bubbleMineText, opacity: 0.88 },
+
+  imageCard: {
+    width: 230,
+    borderRadius: radii.medium,
+    overflow: 'hidden',
+    backgroundColor: colors.bubbleOther,
+  },
+  imageCardMine: { backgroundColor: colors.bubbleMine },
+  inlineImage: {
+    width: 230,
+    height: 164,
+    backgroundColor: colors.stage,
+  },
+  inlineImagePlaceholder: {
+    width: 230,
+    height: 132,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: colors.surfaceMuted,
+  },
+  imageFooter: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    gap: 1,
+  },
 
   fileCard: {
     flexDirection: 'row',
@@ -559,6 +1355,9 @@ const useStyles = createThemedStyles(({ colors, radii, typography }) => ({
   fileMeta: { ...typography.caption, color: colors.textMuted },
   fileMetaMine: { color: colors.bubbleMineText, opacity: 0.85 },
 
+  typingRow: { paddingHorizontal: 8 },
+  typingText: { ...typography.caption, color: colors.textMuted, fontStyle: 'italic' },
+
   uploadTray: { gap: 8 },
   uploadCard: {
     flexDirection: 'row',
@@ -579,6 +1378,70 @@ const useStyles = createThemedStyles(({ colors, radii, typography }) => ({
   },
   progressFill: { height: 5, borderRadius: radii.pill, backgroundColor: colors.accent },
 
+  stagedScroll: { flexGrow: 0 },
+  stagedStrip: { flexDirection: 'row', gap: 8, paddingVertical: 2 },
+  stagedChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    maxWidth: 210,
+    padding: 6,
+    paddingEnd: 8,
+    borderRadius: radii.medium,
+    borderWidth: 1,
+    borderColor: colors.hairline,
+    backgroundColor: colors.surfaceMuted,
+  },
+  stagedThumb: {
+    width: 40,
+    height: 40,
+    borderRadius: radii.small,
+    backgroundColor: colors.stage,
+  },
+  stagedIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: radii.small,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.accentSoft,
+  },
+  stagedMeta: { flexShrink: 1, gap: 1 },
+  stagedName: { ...typography.caption, fontWeight: '600', color: colors.text },
+  stagedSize: { ...typography.caption, fontSize: 11, color: colors.textMuted },
+  stagedRemove: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surfacePressed,
+  },
+
+  replyBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 8,
+    paddingStart: 10,
+    paddingEnd: 8,
+    borderStartWidth: 3,
+    borderStartColor: colors.accent,
+    borderRadius: radii.small,
+    backgroundColor: colors.surfaceMuted,
+  },
+  replyBarBody: { flex: 1, gap: 1 },
+  replyBarTitle: { ...typography.caption, fontWeight: '700', color: colors.accentText },
+  replyBarSnippet: { ...typography.caption, color: colors.textMuted },
+  replyBarClose: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surfacePressed,
+  },
+
   composer: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   input: {
     ...typography.body,
@@ -595,5 +1458,48 @@ const useStyles = createThemedStyles(({ colors, radii, typography }) => ({
     color: colors.textMuted,
     textAlign: 'center',
     paddingVertical: 10,
+  },
+
+  lightboxBackdrop: {
+    ...FILL,
+    backgroundColor: 'rgba(6, 9, 15, 0.94)',
+    paddingTop: 48,
+    paddingBottom: 28,
+    paddingHorizontal: 16,
+    gap: 14,
+  },
+  lightboxHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  lightboxMeta: { flex: 1, gap: 2 },
+  lightboxTitle: { ...typography.headline, color: colors.mediaText },
+  lightboxSubtitle: { ...typography.caption, color: colors.mediaText, opacity: 0.78 },
+  lightboxActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  lightboxBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: radii.pill,
+    backgroundColor: colors.mediaGlass,
+  },
+  lightboxBtnText: { ...typography.label, color: colors.mediaText },
+  lightboxCloseBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.mediaGlass,
+  },
+  lightboxStage: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lightboxImage: {
+    width: '100%',
+    height: '100%',
   },
 }));

@@ -45,6 +45,13 @@ import {
   type RtpEncodingParameters,
 } from './media-adapter.js';
 import {
+  DEFAULT_NETWORK_POLL_INTERVAL_MS,
+  NetworkAdaptationController,
+  getDownlinkLayerCap,
+  type NetworkQualityLevel,
+  type NetworkQualitySnapshot,
+} from './network-adaptation.js';
+import {
   MeetStateStore,
   createInitialMeetState,
   syncPeerRemoteStreams,
@@ -61,24 +68,63 @@ import {
 } from './transport.js';
 
 export const DEFAULT_SIMULCAST_ENCODINGS: readonly RtpEncodingParameters[] = [
-  { rid: 'r0', maxBitrate: 150_000, scaleResolutionDownBy: 4, scalabilityMode: 'L1T3' },
-  { rid: 'r1', maxBitrate: 500_000, scaleResolutionDownBy: 2, scalabilityMode: 'L1T3' },
-  { rid: 'r2', maxBitrate: 1_500_000, scaleResolutionDownBy: 1, scalabilityMode: 'L1T3' },
+  {
+    rid: 'r0',
+    maxBitrate: 100_000,
+    maxFramerate: 15,
+    scaleResolutionDownBy: 4,
+    scalabilityMode: 'L1T3',
+    networkPriority: 'low',
+  },
+  {
+    rid: 'r1',
+    maxBitrate: 450_000,
+    maxFramerate: 24,
+    scaleResolutionDownBy: 2,
+    scalabilityMode: 'L1T3',
+    networkPriority: 'medium',
+  },
+  {
+    rid: 'r2',
+    maxBitrate: 1_500_000,
+    maxFramerate: 30,
+    scaleResolutionDownBy: 1,
+    scalabilityMode: 'L1T3',
+    networkPriority: 'high',
+  },
 ];
+
+export const DEFAULT_AUDIO_ENCODINGS: readonly RtpEncodingParameters[] = [
+  { maxBitrate: 40_000, networkPriority: 'high' },
+];
+
+export const DEFAULT_VIDEO_CONSTRAINTS: Readonly<MediaTrackConstraints> = {
+  width: { ideal: 1280, max: 1280 },
+  height: { ideal: 720, max: 720 },
+  frameRate: { ideal: 30, max: 30 },
+};
 
 export const DEFAULT_SCREEN_SHARE_ENCODINGS: readonly RtpEncodingParameters[] = [
   { maxBitrate: 2_500_000, scalabilityMode: 'L1T3' },
 ];
 
 export const DEFAULT_VIDEO_CODEC_OPTIONS: Readonly<ProducerCodecOptions> = {
-  videoGoogleStartBitrate: 1000,
+  videoGoogleStartBitrate: 600,
 };
 
 export const DEFAULT_AUDIO_CODEC_OPTIONS: Readonly<ProducerCodecOptions> = {
-  opusStereo: true,
+  opusStereo: false,
   opusFec: true,
   opusDtx: true,
+  opusMaxAverageBitrate: 36_000,
+  opusPtime: 20,
 };
+
+export const DEFAULT_TYPING_PEER_EXPIRY_MS = 4_500;
+export const DEFAULT_TYPING_SEND_THROTTLE_MS = 2_000;
+export const PREFERRED_VIDEO_PEER_PRIORITY = 200;
+export const BACKGROUND_VIDEO_PEER_PRIORITY = 64;
+export const DEFAULT_VIDEO_PEER_PRIORITY = 128;
 
 export interface TileViewport {
   readonly width: number;
@@ -125,6 +171,12 @@ export interface MeetClientOptions {
   viewportLayerDebounceMs?: number;
   /** Periodic heartbeat interval while joined/lobby in ms (default: 15_000; 0 disables). */
   heartbeatIntervalMs?: number;
+  /** WebRTC stats polling interval for adaptive congestion control in ms (default: 2_500; 0 disables). */
+  networkAdaptationPollIntervalMs?: number;
+  /** Auto-expiry window for stale remote `chat.typing` entries in ms (default: 4_500). */
+  typingPeerExpiryMs?: number;
+  /** Client-side throttle interval for repeated `sendTyping(true)` calls in ms (default: 2_000). */
+  typingSendThrottleMs?: number;
   /** Injectable S3 PUT uploader for React Native or tests. */
   fileUploader?: FileUploader;
   /** Enable automatic ECDH P-256 + AES-256-GCM envelope encryption (default: true). */
@@ -210,6 +262,65 @@ function hasWebCryptoSubtle(): boolean {
   return Boolean(globalThis.crypto?.subtle);
 }
 
+function applyTrackContentHint(track: MediaTrackLike, hint: 'motion' | 'detail'): void {
+  try {
+    track.contentHint = hint;
+  } catch {
+    // Non-fatal: some runtimes expose contentHint as read-only or unsupported
+  }
+}
+
+async function applySenderDegradationPreference(
+  producer: MediaProducerLike,
+  preference: 'maintain-framerate' | 'maintain-resolution' | 'balanced',
+): Promise<void> {
+  const sender = producer.rtpSender;
+  if (
+    !sender ||
+    typeof sender.getParameters !== 'function' ||
+    typeof sender.setParameters !== 'function'
+  ) {
+    return;
+  }
+  try {
+    const params = sender.getParameters();
+    if (params && params.degradationPreference !== preference) {
+      await sender.setParameters({
+        ...params,
+        degradationPreference: preference,
+      });
+    }
+  } catch {
+    // Non-fatal: degradationPreference is not supported on every WebRTC bridge
+  }
+}
+
+function extractProducerNumericScore(payload: Record<string, unknown>): number | null {
+  const rawScore = payload.score;
+  if (typeof rawScore === 'number' && Number.isFinite(rawScore)) {
+    return rawScore;
+  }
+  if (Array.isArray(rawScore)) {
+    let min: number | null = null;
+    for (const item of rawScore) {
+      const val =
+        typeof item === 'number'
+          ? item
+          : item && typeof item === 'object' && typeof (item as { score?: unknown }).score === 'number'
+            ? (item as { score: number }).score
+            : null;
+      if (val !== null && Number.isFinite(val)) {
+        min = min === null ? val : Math.min(min, val);
+      }
+    }
+    return min;
+  }
+  if (rawScore && typeof rawScore === 'object' && typeof (rawScore as { score?: unknown }).score === 'number') {
+    return (rawScore as { score: number }).score;
+  }
+  return null;
+}
+
 function areAudioLevelsEqual(
   a: Readonly<Record<string, number>>,
   b: Readonly<Record<string, number>>,
@@ -262,10 +373,13 @@ export class MeetClient {
   private readonly iceDisconnectRestartDelayMs: number;
   private readonly viewportLayerDebounceMs: number;
   private readonly heartbeatIntervalMs: number;
+  private readonly typingPeerExpiryMs: number;
+  private readonly typingSendThrottleMs: number;
   private readonly enableEncryption: boolean;
   private readonly requireEncryption: boolean;
   private readonly autoConsume: boolean;
   private readonly forceTcp: boolean;
+  private readonly networkAdaptation: NetworkAdaptationController;
 
   private unsubTransportEvent: (() => void) | null = null;
   private unsubTransportState: (() => void) | null = null;
@@ -295,8 +409,20 @@ export class MeetClient {
   private readonly inFlightIceRestarts = new Map<string, Promise<void>>();
 
   private readonly viewportDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly lastSentSpatialLayer = new Map<string, number>();
+  private readonly desiredViewportSpatialLayer = new Map<string, number>();
+  private readonly lastSentPreferredLayers = new Map<
+    string,
+    { spatialLayer: number; temporalLayer?: number }
+  >();
   private readonly viewportPausedConsumers = new Set<string>();
+  private readonly lowDataPausedConsumers = new Set<string>();
+  private lowDataMode = false;
+  private preferredVideoPeerId: string | null = null;
+  private readonly lastSentConsumerPriority = new Map<string, number>();
+
+  private readonly typingExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private lastSentTypingAt = 0;
+  private lastSentTypingState = false;
 
   private readonly heldProducerIds = new Set<string>();
   private readonly heldConsumerIds = new Set<string>();
@@ -332,12 +458,26 @@ export class MeetClient {
     this.iceDisconnectRestartDelayMs = options.iceDisconnectRestartDelayMs ?? 3_000;
     this.viewportLayerDebounceMs = options.viewportLayerDebounceMs ?? 250;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
+    this.typingPeerExpiryMs = options.typingPeerExpiryMs ?? DEFAULT_TYPING_PEER_EXPIRY_MS;
+    this.typingSendThrottleMs = options.typingSendThrottleMs ?? DEFAULT_TYPING_SEND_THROTTLE_MS;
     this.enableEncryption = options.enableEncryption ?? true;
     this.requireEncryption = options.requireEncryption ?? false;
     this.autoConsume = options.autoConsume ?? true;
     this.forceTcp = options.forceTcp ?? false;
 
     this.store = new MeetStateStore(createInitialMeetState());
+    this.networkAdaptation = new NetworkAdaptationController({
+      pollIntervalMs: options.networkAdaptationPollIntervalMs ?? DEFAULT_NETWORK_POLL_INTERVAL_MS,
+      getSendTransport: () => this.sendTransport,
+      getRecvTransport: () => this.recvTransport,
+      getWebcamProducer: () => this.producersBySource.get('webcam') ?? null,
+      onSnapshotChange: (networkQuality) => {
+        this.store.setState({ networkQuality });
+      },
+      onLevelChange: (level) => {
+        this.applyDownlinkAdaptationLayers(level);
+      },
+    });
     this.chatClient = new MeetChatClient({
       transport: this.transport,
       store: this.store,
@@ -459,6 +599,7 @@ export class MeetClient {
       this.attachNetworkObserver();
       this.store.setState({ connectionState: 'connected' });
       this.startHeartbeat();
+      this.networkAdaptation.start();
 
       if (options.audio) {
         await this.enableMic(options.audioConstraints);
@@ -508,6 +649,12 @@ export class MeetClient {
   async leave(reason = 'user_left'): Promise<void> {
     this.stopHeartbeat();
     this.detachNetworkObserver();
+    this.networkAdaptation.reset(false);
+    this.lowDataMode = false;
+    this.preferredVideoPeerId = null;
+    this.clearAllTypingPeers();
+    this.lastSentTypingState = false;
+    this.lastSentTypingAt = 0;
     this.chatClient.cancelAllUploads();
 
     const current = this.store.getSnapshot().connectionState;
@@ -543,6 +690,8 @@ export class MeetClient {
       remoteStreamsByPeer: {},
       consumerScores: {},
       audioLevels: {},
+      typingPeers: {},
+      networkQuality: this.networkAdaptation.getSnapshot(),
       localTracks: { mic: null, webcam: null, screen: null, screenAudio: null },
       localStreams: { webcam: null, screen: null },
       micMuted: true,
@@ -633,7 +782,12 @@ export class MeetClient {
     }
 
     for (const tracked of this.consumersById.values()) {
-      if (!tracked.consumer.closed && this.heldConsumerIds.has(tracked.consumer.id)) {
+      if (
+        !tracked.consumer.closed &&
+        this.heldConsumerIds.has(tracked.consumer.id) &&
+        !this.lowDataPausedConsumers.has(tracked.consumer.id) &&
+        !this.viewportPausedConsumers.has(tracked.consumer.id)
+      ) {
         tracked.consumer.resume();
         this.patchRemoteStream(tracked.consumer.id, { paused: false });
         tasks.push(
@@ -676,6 +830,7 @@ export class MeetClient {
 
     const producer = await sendTransport.produce({
       track,
+      encodings: DEFAULT_AUDIO_ENCODINGS.map((e) => ({ ...e })),
       codecOptions: this.audioCodecOptions,
       stopTracks: false,
       appData: { source: 'mic' satisfies MediaSource },
@@ -735,11 +890,18 @@ export class MeetClient {
     }
 
     const sendTransport = this.requireSendTransport();
-    const stream = await this.mediaAdapter.getUserMedia({ video: constraints ?? true });
+    const videoConstraints: MediaTrackConstraints = constraints ?? {
+      width: { ideal: 1280, max: 1280 },
+      height: { ideal: 720, max: 720 },
+      frameRate: { ideal: 30, max: 30 },
+    };
+    const stream = await this.mediaAdapter.getUserMedia({ video: videoConstraints });
     const track = stream.getVideoTracks()[0] ?? stream.getTracks()[0];
     if (!track) {
       throw new Error('No video track returned by getUserMedia');
     }
+
+    applyTrackContentHint(track, 'motion');
 
     const producer = await sendTransport.produce({
       track,
@@ -748,6 +910,9 @@ export class MeetClient {
       stopTracks: false,
       appData: { source: 'webcam' satisfies MediaSource },
     });
+
+    await applySenderDegradationPreference(producer, 'maintain-framerate');
+    await this.networkAdaptation.syncWebcamProducer(producer);
 
     const cachedStream = this.mediaAdapter.createMediaStream([track]);
     this.registerLocalProducer('webcam', producer, track);
@@ -793,6 +958,8 @@ export class MeetClient {
       throw new Error('No video track returned by getDisplayMedia');
     }
 
+    applyTrackContentHint(videoTrack, 'detail');
+
     const videoProducer = await sendTransport.produce({
       track: videoTrack,
       encodings: [...this.screenShareEncodings],
@@ -800,6 +967,8 @@ export class MeetClient {
       stopTracks: false,
       appData: { source: 'screen' satisfies MediaSource },
     });
+
+    await applySenderDegradationPreference(videoProducer, 'maintain-resolution');
 
     this.registerLocalProducer('screen', videoProducer, videoTrack, () => {
       void this.stopScreenShare();
@@ -894,17 +1063,7 @@ export class MeetClient {
 
       if (!isVisible) {
         // Offscreen video tile: drop to spatial layer 0 and pause consumer for 0 kbps bandwidth
-        if (this.lastSentSpatialLayer.get(consumerId) !== spatialLayer) {
-          this.lastSentSpatialLayer.set(consumerId, spatialLayer);
-          void this.transport
-            .request('media.setConsumerPreferredLayers', {
-              consumerId,
-              spatialLayer,
-            })
-            .catch(() => {
-              this.lastSentSpatialLayer.delete(consumerId);
-            });
-        }
+        this.sendPreferredLayersIfChanged(consumerId, spatialLayer);
 
         if (!this.viewportPausedConsumers.has(consumerId)) {
           this.viewportPausedConsumers.add(consumerId);
@@ -915,7 +1074,7 @@ export class MeetClient {
             currentTracked.consumer.pause();
             this.patchRemoteStream(consumerId, { paused: true });
           }
-          if (!isHeld) {
+          if (!isHeld && !this.lowDataPausedConsumers.has(consumerId)) {
             void this.transport
               .request('media.pauseConsumer', { consumerId })
               .catch(() => {
@@ -927,9 +1086,12 @@ export class MeetClient {
         return;
       }
 
-      // Tile became visible: resume if previously paused due to offscreen viewport
+      this.desiredViewportSpatialLayer.set(consumerId, spatialLayer);
+
+      // Tile became visible: resume if previously paused due to offscreen viewport (unless low-data mode is active)
       const wasViewportPaused = this.viewportPausedConsumers.delete(consumerId);
-      if (wasViewportPaused) {
+      const isLowDataPaused = this.lowDataPausedConsumers.has(consumerId);
+      if (wasViewportPaused && !isLowDataPaused) {
         if (isHeld) {
           this.heldConsumerIds.add(consumerId);
         } else {
@@ -945,22 +1107,140 @@ export class MeetClient {
         }
       }
 
-      if (!wasViewportPaused && this.lastSentSpatialLayer.get(consumerId) === spatialLayer) {
+      if (isLowDataPaused) {
         return;
       }
-      this.lastSentSpatialLayer.set(consumerId, spatialLayer);
-      void this.transport
-        .request('media.setConsumerPreferredLayers', {
-          consumerId,
-          spatialLayer,
-        })
-        .catch(() => {
-          // Allow retry on subsequent viewport updates if RPC failed
-          this.lastSentSpatialLayer.delete(consumerId);
-        });
+
+      const effective = this.computeEffectiveLayersForConsumer(consumerId, spatialLayer);
+      this.sendPreferredLayersIfChanged(
+        consumerId,
+        effective.spatialLayer,
+        effective.temporalLayer,
+        wasViewportPaused,
+      );
     }, this.viewportLayerDebounceMs);
 
     this.viewportDebounceTimers.set(consumerId, timer);
+  }
+
+  /**
+   * Toggles Low-Data Mode:
+   * - When enabled: pauses all incoming remote video consumers (0 kbps video downlink while
+   *   keeping audio 100% active) without forcing the user's local camera off.
+   * - When disabled: cleanly resumes remote video consumers that aren't viewport-paused or held.
+   */
+  async setLowDataMode(enabled: boolean): Promise<void> {
+    if (this.lowDataMode === enabled) {
+      return;
+    }
+    this.lowDataMode = enabled;
+    this.networkAdaptation.setLowDataMode(enabled);
+
+    const isHeld = this.store.getSnapshot().connectionState === 'held';
+    const tasks: Promise<unknown>[] = [];
+
+    if (enabled) {
+      for (const tracked of this.consumersById.values()) {
+        if (tracked.kind !== 'video' || tracked.consumer.closed) {
+          continue;
+        }
+        const cid = tracked.consumer.id;
+        this.lowDataPausedConsumers.add(cid);
+        if (isHeld) {
+          this.heldConsumerIds.delete(cid);
+        }
+        const alreadyPausedLocally = tracked.consumer.paused;
+        if (!alreadyPausedLocally) {
+          tracked.consumer.pause();
+          this.patchRemoteStream(cid, { paused: true });
+        }
+        if (!isHeld && !this.viewportPausedConsumers.has(cid)) {
+          tasks.push(
+            this.transport
+              .request('media.pauseConsumer', { consumerId: cid })
+              .catch(() => undefined),
+          );
+        }
+      }
+      await Promise.all(tasks);
+      return;
+    }
+
+    for (const cid of [...this.lowDataPausedConsumers]) {
+      this.lowDataPausedConsumers.delete(cid);
+      const tracked = this.consumersById.get(cid);
+      if (!tracked || tracked.consumer.closed) {
+        continue;
+      }
+      if (this.viewportPausedConsumers.has(cid)) {
+        continue;
+      }
+      if (isHeld) {
+        this.heldConsumerIds.add(cid);
+        continue;
+      }
+      if (tracked.consumer.paused) {
+        tracked.consumer.resume();
+        this.patchRemoteStream(cid, { paused: false });
+      }
+      tasks.push(
+        this.transport
+          .request('media.resumeConsumer', { consumerId: cid })
+          .catch(() => undefined),
+      );
+      if (tracked.source !== 'screen') {
+        const desired = this.desiredViewportSpatialLayer.get(cid) ?? 2;
+        const effective = this.computeEffectiveLayersForConsumer(cid, desired);
+        this.sendPreferredLayersIfChanged(cid, effective.spatialLayer, effective.temporalLayer, true);
+      }
+    }
+
+    await Promise.all(tasks);
+  }
+
+  /**
+   * Boosts RTP consumer priority (`200`) for a focused/pinned/active-speaker peer's video
+   * while lowering background peers (`64`) so mediasoup BWE preserves the active stage under load.
+   * Pass `null` to restore balanced default priority (`128`) across all video consumers.
+   */
+  async setPreferredVideoPeer(peerId: string | null): Promise<void> {
+    this.preferredVideoPeerId = peerId;
+    const tasks: Promise<unknown>[] = [];
+
+    for (const tracked of this.consumersById.values()) {
+      if (tracked.kind !== 'video' || tracked.consumer.closed) {
+        continue;
+      }
+      const targetPriority =
+        peerId === null
+          ? DEFAULT_VIDEO_PEER_PRIORITY
+          : tracked.peerId === peerId
+            ? PREFERRED_VIDEO_PEER_PRIORITY
+            : BACKGROUND_VIDEO_PEER_PRIORITY;
+      if (this.lastSentConsumerPriority.get(tracked.consumer.id) === targetPriority) {
+        continue;
+      }
+      this.lastSentConsumerPriority.set(tracked.consumer.id, targetPriority);
+      tasks.push(
+        this.transport
+          .request('media.setConsumerPriority', {
+            consumerId: tracked.consumer.id,
+            priority: targetPriority,
+          })
+          .catch(() => {
+            this.lastSentConsumerPriority.delete(tracked.consumer.id);
+          }),
+      );
+    }
+
+    await Promise.all(tasks);
+  }
+
+  /**
+   * Triggers an immediate network telemetry poll (primarily for diagnostics and deterministic tests).
+   */
+  async pollNetworkStats(): Promise<NetworkQualitySnapshot> {
+    return this.networkAdaptation.poll();
   }
 
   async setConsumerPriority(consumerId: string, priority: number): Promise<void> {
@@ -991,7 +1271,40 @@ export class MeetClient {
   }
 
   async sendChatMessage(options: SendChatMessageOptions): Promise<ChatMessage | undefined> {
+    this.lastSentTypingState = false;
+    this.lastSentTypingAt = 0;
     return this.chatClient.sendChatMessage(options);
+  }
+
+  /**
+   * Emits an ephemeral `chat.typing` signal.
+   * Internally throttled to at most once every `typingSendThrottleMs` (~2s) while typing (`true`),
+   * and sent immediately on `false`.
+   */
+  async sendTyping(isTyping: boolean): Promise<void> {
+    if (this.destroyed || this.transport.state !== 'connected') {
+      return;
+    }
+    const connState = this.store.getSnapshot().connectionState;
+    if (connState !== 'connected' && connState !== 'held') {
+      return;
+    }
+
+    const now = Date.now();
+    if (isTyping) {
+      if (this.lastSentTypingState && now - this.lastSentTypingAt < this.typingSendThrottleMs) {
+        return;
+      }
+      this.lastSentTypingState = true;
+      this.lastSentTypingAt = now;
+    } else {
+      this.lastSentTypingState = false;
+      this.lastSentTypingAt = 0;
+    }
+
+    await this.transport
+      .request('chat.typing', { isTyping })
+      .catch(() => undefined);
   }
 
   async getAttachmentDownloadUrl(fileId: string): Promise<PresignedDownloadResult> {
@@ -1427,9 +1740,13 @@ export class MeetClient {
         }
 
         const isHeld = this.store.getSnapshot().connectionState === 'held';
+        const isLowDataVideo = this.lowDataMode && info.kind === 'video';
         if (isHeld) {
           consumer.pause();
           this.heldConsumerIds.add(consumer.id);
+        } else if (isLowDataVideo) {
+          consumer.pause();
+          this.lowDataPausedConsumers.add(consumer.id);
         } else {
           await this.transport
             .request('media.resumeConsumer', { consumerId: consumer.id })
@@ -1438,6 +1755,7 @@ export class MeetClient {
 
         if (isOrphaned()) {
           this.heldConsumerIds.delete(consumer.id);
+          this.lowDataPausedConsumers.delete(consumer.id);
           try {
             if (!consumer.closed) {
               consumer.close();
@@ -1458,7 +1776,7 @@ export class MeetClient {
           source: summary.source,
           track: consumer.track,
           stream: cachedStream,
-          paused: isHeld,
+          paused: isHeld || isLowDataVideo,
           producerPaused: info.producerPaused || summary.paused,
         };
 
@@ -1470,6 +1788,34 @@ export class MeetClient {
           source: summary.source,
         });
         this.consumerIdByProducerId.set(info.producerId, consumer.id);
+
+        if (
+          info.kind === 'video' &&
+          summary.source !== 'screen' &&
+          !isHeld &&
+          !isLowDataVideo &&
+          this.networkAdaptation.getSnapshot().level !== 'good'
+        ) {
+          const effective = this.computeEffectiveLayersForConsumer(consumer.id, 2);
+          this.sendPreferredLayersIfChanged(
+            consumer.id,
+            effective.spatialLayer,
+            effective.temporalLayer,
+          );
+        }
+
+        if (info.kind === 'video' && this.preferredVideoPeerId !== null) {
+          const priority =
+            summary.peerId === this.preferredVideoPeerId
+              ? PREFERRED_VIDEO_PEER_PRIORITY
+              : BACKGROUND_VIDEO_PEER_PRIORITY;
+          this.lastSentConsumerPriority.set(consumer.id, priority);
+          void this.transport
+            .request('media.setConsumerPriority', { consumerId: consumer.id, priority })
+            .catch(() => {
+              this.lastSentConsumerPriority.delete(consumer.id);
+            });
+        }
 
         consumer.on('transportclose', () => {
           this.removeConsumerState(consumer.id);
@@ -1518,9 +1864,13 @@ export class MeetClient {
       clearTimeout(viewportTimer);
       this.viewportDebounceTimers.delete(consumerId);
     }
-    this.lastSentSpatialLayer.delete(consumerId);
+    this.desiredViewportSpatialLayer.delete(consumerId);
+    this.lastSentPreferredLayers.delete(consumerId);
     this.viewportPausedConsumers.delete(consumerId);
+    this.lowDataPausedConsumers.delete(consumerId);
+    this.lastSentConsumerPriority.delete(consumerId);
     this.heldConsumerIds.delete(consumerId);
+    this.networkAdaptation.removeConsumer(consumerId);
 
     this.store.setState((prev) => {
       if (!(consumerId in prev.remoteStreams) && !(consumerId in prev.consumerScores)) {
@@ -1652,8 +2002,11 @@ export class MeetClient {
       clearTimeout(timer);
     }
     this.viewportDebounceTimers.clear();
-    this.lastSentSpatialLayer.clear();
+    this.desiredViewportSpatialLayer.clear();
+    this.lastSentPreferredLayers.clear();
     this.viewportPausedConsumers.clear();
+    this.lowDataPausedConsumers.clear();
+    this.lastSentConsumerPriority.clear();
 
     for (const producer of this.producersBySource.values()) {
       if (!producer.closed) {
@@ -1779,6 +2132,7 @@ export class MeetClient {
       if (savedTracks.mic) {
         const producer = await sendTransport.produce({
           track: savedTracks.mic,
+          encodings: DEFAULT_AUDIO_ENCODINGS.map((e) => ({ ...e })),
           codecOptions: this.audioCodecOptions,
           stopTracks: false,
           appData: { source: 'mic' satisfies MediaSource },
@@ -1803,6 +2157,8 @@ export class MeetClient {
           stopTracks: false,
           appData: { source: 'webcam' satisfies MediaSource },
         });
+        await applySenderDegradationPreference(producer, 'maintain-framerate');
+        await this.networkAdaptation.syncWebcamProducer(producer);
         this.registerLocalProducer('webcam', producer, savedTracks.webcam);
         if (isHeld) {
           producer.pause();
@@ -1821,6 +2177,7 @@ export class MeetClient {
           stopTracks: false,
           appData: { source: 'screen' satisfies MediaSource },
         });
+        await applySenderDegradationPreference(producer, 'maintain-resolution');
         this.registerLocalProducer('screen', producer, savedTracks.screen, () => {
           void this.stopScreenShare();
         });
@@ -1878,9 +2235,12 @@ export class MeetClient {
     if (nextState === 'disconnected' && connState === 'reconnecting') {
       this.stopHeartbeat();
       this.detachNetworkObserver();
+      this.networkAdaptation.reset(false);
+      this.clearAllTypingPeers();
       this.teardownMedia(true);
       this.store.setState({
         connectionState: 'ended',
+        typingPeers: {},
         error: {
           code: 'RECONNECT_EXHAUSTED',
           message: 'Lost connection to meeting server and reconnect window elapsed',
@@ -1959,13 +2319,17 @@ export class MeetClient {
       const restoredState: MeetingConnectionState =
         this.stateBeforeReconnect === 'held' ? 'held' : 'connected';
       this.store.setState({ connectionState: restoredState, error: null });
+      this.networkAdaptation.start();
     } catch (err) {
       const errorState = this.normalizeError(err);
       this.stopHeartbeat();
       this.detachNetworkObserver();
+      this.networkAdaptation.reset(false);
+      this.clearAllTypingPeers();
       this.teardownMedia(true);
       this.store.setState({
         connectionState: 'ended',
+        typingPeers: {},
         error: errorState,
         endedReason: errorState.code,
       });
@@ -1993,6 +2357,7 @@ export class MeetClient {
             // Admitted from lobby or fresh state sync -> initialize media & consume existing producers (H2)
             await this.initializeMedia(snapshot.producers ?? []);
             this.attachNetworkObserver();
+            this.networkAdaptation.start();
             if (prevConnState === 'lobby') {
               this.store.setState({ connectionState: 'connected' });
             }
@@ -2046,6 +2411,7 @@ export class MeetClient {
               this.removeConsumerState(consumerId);
             }
           }
+          this.clearTypingPeerTimer(peerId);
           this.store.setState((prev) => {
             const { [peerId]: _removedP, ...participants } = prev.participants;
             const { [peerId]: _removedL, ...lobbyPeers } = prev.lobbyPeers;
@@ -2054,6 +2420,11 @@ export class MeetClient {
               const { [peerId]: _removedAudio, ...restLevels } = prev.audioLevels;
               audioLevels = restLevels;
             }
+            let typingPeers = prev.typingPeers;
+            if (Object.prototype.hasOwnProperty.call(prev.typingPeers, peerId)) {
+              const { [peerId]: _removedTyping, ...restTyping } = prev.typingPeers;
+              typingPeers = restTyping;
+            }
             return {
               ...prev,
               participants,
@@ -2061,6 +2432,7 @@ export class MeetClient {
               activeSpeakerPeerId:
                 prev.activeSpeakerPeerId === peerId ? null : prev.activeSpeakerPeerId,
               audioLevels,
+              typingPeers,
             };
           });
         }
@@ -2108,6 +2480,7 @@ export class MeetClient {
             await this.initializeMedia([]);
           }
           this.attachNetworkObserver();
+          this.networkAdaptation.start();
           this.store.setState({ connectionState: 'connected' });
         } else if (admittedPeerId) {
           const participant = payload.participant as ParticipantSnapshot | undefined;
@@ -2194,6 +2567,15 @@ export class MeetClient {
         const consumerId = this.consumerIdByProducerId.get(producerId);
         if (consumerId) {
           this.patchRemoteStream(consumerId, { producerPaused: false });
+        }
+        this.emitClientEvent(event, data);
+        return;
+      }
+
+      case 'media.producerScore': {
+        const numericScore = extractProducerNumericScore(payload);
+        if (numericScore !== null) {
+          this.networkAdaptation.recordProducerScore(numericScore);
         }
         this.emitClientEvent(event, data);
         return;
@@ -2295,6 +2677,7 @@ export class MeetClient {
               },
             };
           });
+          this.networkAdaptation.recordConsumerScore(consumerId, numericScore);
         }
         this.emitClientEvent(event, data);
         return;
@@ -2376,11 +2759,35 @@ export class MeetClient {
         try {
           const decoded = await this.chatClient.handleIncomingEvent(data);
           if (decoded) {
+            this.clearTypingPeer(decoded.senderPeerId);
             this.emitClientEvent(event, decoded);
           }
         } catch (err) {
           this.store.setState({ error: this.normalizeError(err, 'DECRYPTION_FAILED') });
         }
+        return;
+      }
+
+      case 'chat.typing': {
+        const peerId = typeof payload.peerId === 'string' ? payload.peerId : '';
+        const isTyping = Boolean(payload.isTyping);
+        const myPeerId = this.store.getSnapshot().me?.peerId;
+        if (peerId && peerId !== myPeerId) {
+          if (isTyping) {
+            const displayName =
+              typeof payload.displayName === 'string' && payload.displayName
+                ? payload.displayName
+                : (this.store.getSnapshot().participants[peerId]?.displayName ?? peerId);
+            const updatedAt =
+              typeof payload.timestamp === 'number' && Number.isFinite(payload.timestamp)
+                ? payload.timestamp
+                : Date.now();
+            this.setTypingPeer(peerId, displayName, updatedAt);
+          } else {
+            this.clearTypingPeer(peerId);
+          }
+        }
+        this.emitClientEvent(event, data);
         return;
       }
 
@@ -2504,6 +2911,136 @@ export class MeetClient {
       }
     }
     this.emitClientEvent('plugin.message', eventObj);
+  }
+
+  private computeEffectiveLayersForConsumer(
+    consumerId: string,
+    desiredSpatialLayer: number,
+  ): { spatialLayer: number; temporalLayer?: number } {
+    const tracked = this.consumersById.get(consumerId);
+    if (tracked && tracked.source === 'screen') {
+      return { spatialLayer: desiredSpatialLayer };
+    }
+    const cap = getDownlinkLayerCap(this.networkAdaptation.getSnapshot().level);
+    const spatialLayer = Math.min(desiredSpatialLayer, cap.maxSpatialLayer);
+    return {
+      spatialLayer,
+      ...(cap.maxTemporalLayer !== undefined ? { temporalLayer: cap.maxTemporalLayer } : {}),
+    };
+  }
+
+  private sendPreferredLayersIfChanged(
+    consumerId: string,
+    spatialLayer: number,
+    temporalLayer?: number,
+    force = false,
+  ): void {
+    const prev = this.lastSentPreferredLayers.get(consumerId);
+    if (
+      !force &&
+      prev &&
+      prev.spatialLayer === spatialLayer &&
+      prev.temporalLayer === temporalLayer
+    ) {
+      return;
+    }
+    this.lastSentPreferredLayers.set(consumerId, {
+      spatialLayer,
+      ...(temporalLayer !== undefined ? { temporalLayer } : {}),
+    });
+    void this.transport
+      .request('media.setConsumerPreferredLayers', {
+        consumerId,
+        spatialLayer,
+        ...(temporalLayer !== undefined ? { temporalLayer } : {}),
+      })
+      .catch(() => {
+        this.lastSentPreferredLayers.delete(consumerId);
+      });
+  }
+
+  private applyDownlinkAdaptationLayers(_level: NetworkQualityLevel): void {
+    if (this.destroyed || this.transport.state !== 'connected') {
+      return;
+    }
+    if (this.store.getSnapshot().connectionState === 'held') {
+      return;
+    }
+
+    for (const tracked of this.consumersById.values()) {
+      if (
+        tracked.kind !== 'video' ||
+        tracked.source === 'screen' ||
+        tracked.consumer.closed ||
+        this.viewportPausedConsumers.has(tracked.consumer.id) ||
+        this.lowDataPausedConsumers.has(tracked.consumer.id)
+      ) {
+        continue;
+      }
+      const desired = this.desiredViewportSpatialLayer.get(tracked.consumer.id) ?? 2;
+      const effective = this.computeEffectiveLayersForConsumer(tracked.consumer.id, desired);
+      this.sendPreferredLayersIfChanged(
+        tracked.consumer.id,
+        effective.spatialLayer,
+        effective.temporalLayer,
+      );
+    }
+  }
+
+  private setTypingPeer(peerId: string, displayName: string, updatedAt: number): void {
+    this.clearTypingPeerTimer(peerId);
+
+    const timer = setTimeout(() => {
+      this.typingExpiryTimers.delete(peerId);
+      this.clearTypingPeer(peerId);
+    }, this.typingPeerExpiryMs);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref?: () => void }).unref!();
+    }
+    this.typingExpiryTimers.set(peerId, timer);
+
+    this.store.setState((prev) => {
+      const existing = prev.typingPeers[peerId];
+      if (existing && existing.displayName === displayName && existing.updatedAt === updatedAt) {
+        return prev;
+      }
+      return {
+        ...prev,
+        typingPeers: {
+          ...prev.typingPeers,
+          [peerId]: { peerId, displayName, updatedAt },
+        },
+      };
+    });
+  }
+
+  private clearTypingPeerTimer(peerId: string): void {
+    const existing = this.typingExpiryTimers.get(peerId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.typingExpiryTimers.delete(peerId);
+    }
+  }
+
+  private clearTypingPeer(peerId: string): void {
+    this.clearTypingPeerTimer(peerId);
+    this.store.setState((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev.typingPeers, peerId)) {
+        return prev;
+      }
+      const { [peerId]: _removed, ...rest } = prev.typingPeers;
+      return {
+        ...prev,
+        typingPeers: rest,
+      };
+    });
+  }
+
+  private clearAllTypingPeers(): void {
+    for (const timer of this.typingExpiryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.typingExpiryTimers.clear();
   }
 
   private attachNetworkObserver(): void {

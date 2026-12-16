@@ -1,6 +1,7 @@
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -15,7 +16,11 @@ import type {
   PeerRemoteStreams,
 } from '@scriptechn/meet-client-core';
 import type { ParticipantSnapshot } from '@scriptechn/meet-protocol';
-import { useConsumerScore, type PluginErrorFallback } from '@scriptechn/meet-react-core';
+import {
+  MeetingInternalContext,
+  useConsumerScore,
+  type PluginErrorFallback,
+} from '@scriptechn/meet-react-core';
 import { Pressable, Text, View, type RNLayoutEvent } from '../rn-primitives.js';
 import { createThemedStyles, useMobileMeetLabels } from '../theme.js';
 import { FILL } from '../ui.js';
@@ -97,6 +102,35 @@ const VARIANTS: Readonly<Record<Placement['kind'], MobileVideoTileVariant>> = {
 function ScoredVideoTile(props: MobileVideoTileProps): ReactNode {
   const networkScore = useConsumerScore(props.consumerId ?? undefined);
   return <MobileVideoTile {...props} networkScore={networkScore} />;
+}
+
+/**
+ * Isolated leaf that tells `MeetClient` which remote peer currently owns focus so mediasoup
+ * boosts their downlink video priority without subscribing `MeetingStage` to meeting context.
+ */
+function PreferredVideoPeerReporter({ peerId }: { readonly peerId: string | null }): ReactNode {
+  const internal = useContext(MeetingInternalContext);
+  const client = internal?.client ?? null;
+  const lastSentRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!client) return;
+    if (lastSentRef.current === peerId) return;
+    lastSentRef.current = peerId;
+    void client.setPreferredVideoPeer(peerId).catch(() => undefined);
+  }, [client, peerId]);
+
+  useEffect(
+    () => () => {
+      if (client && lastSentRef.current !== null) {
+        lastSentRef.current = null;
+        void client.setPreferredVideoPeer(null).catch(() => undefined);
+      }
+    },
+    [client],
+  );
+
+  return null;
 }
 
 /**
@@ -182,6 +216,15 @@ export const MeetingStage = memo(function MeetingStage({
     const myId = me?.peerId;
     const remoteCount = remoteParticipants.length;
     const effectiveMode = resolveEffectiveLayoutMode(layoutMode, remoteCount, Boolean(screen));
+    const pinnedRemote =
+      pinnedPeerId && remoteParticipants.some((peer) => peer.peerId === pinnedPeerId)
+        ? pinnedPeerId
+        : null;
+    const activeRemoteSpeaker =
+      activeSpeakerPeerId &&
+      remoteParticipants.some((peer) => peer.peerId === activeSpeakerPeerId)
+        ? activeSpeakerPeerId
+        : null;
 
     if (screen && effectiveMode !== 'gallery') {
       const tiles = me ? [me, ...remoteParticipants] : remoteParticipants;
@@ -204,6 +247,7 @@ export const MeetingStage = memo(function MeetingStage({
         stripMoreSlot: null as StripSlot | null,
         immersive: false,
         hasStrip: false,
+        focusedPeerId: sharer?.peerId ?? pinnedRemote ?? activeRemoteSpeaker,
       };
     }
 
@@ -217,6 +261,7 @@ export const MeetingStage = memo(function MeetingStage({
         stripMoreSlot: null as StripSlot | null,
         immersive: true,
         hasStrip: false,
+        focusedPeerId: null as string | null,
       };
     }
 
@@ -239,6 +284,7 @@ export const MeetingStage = memo(function MeetingStage({
           stripMoreSlot: null as StripSlot | null,
           immersive: true,
           hasStrip: false,
+          focusedPeerId: selfIsPrimary ? null : remote.peerId,
         };
       }
 
@@ -249,6 +295,8 @@ export const MeetingStage = memo(function MeetingStage({
         activeSpeakerPeerId,
       );
       if (heroPeer) placements.set(heroPeer.peerId, FULL);
+      const focusedPeerId =
+        heroPeer && heroPeer.peerId !== myId ? heroPeer.peerId : activeRemoteSpeaker;
       const others = [
         ...(me && me.peerId !== heroPeer?.peerId ? [me] : []),
         ...remoteParticipants.filter((peer) => peer.peerId !== heroPeer?.peerId),
@@ -263,6 +311,7 @@ export const MeetingStage = memo(function MeetingStage({
           stripMoreSlot: null as StripSlot | null,
           immersive: true,
           hasStrip: false,
+          focusedPeerId,
         };
       }
 
@@ -293,6 +342,7 @@ export const MeetingStage = memo(function MeetingStage({
         stripMoreSlot,
         immersive: true,
         hasStrip: stripCount > 0,
+        focusedPeerId,
       };
     }
 
@@ -320,10 +370,12 @@ export const MeetingStage = memo(function MeetingStage({
       stripMoreSlot: null as StripSlot | null,
       immersive: false,
       hasStrip: false,
+      focusedPeerId: pinnedRemote ?? activeRemoteSpeaker,
     };
   }, [
     me,
     remoteParticipants,
+    sharer,
     screen,
     layoutMode,
     pinnedPeerId,
@@ -439,6 +491,8 @@ export const MeetingStage = memo(function MeetingStage({
       onLayout={handleLayout}
       testID="mobile-stage"
     >
+      <PreferredVideoPeerReporter peerId={layout.focusedPeerId} />
+
       {sharer && screen && layout.hero && (
         <View key={`screen:${sharer.peerId}`} style={[styles.cell, layout.hero]}>
           <ScoredVideoTile

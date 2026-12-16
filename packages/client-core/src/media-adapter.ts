@@ -26,6 +26,7 @@ export interface MediaTrackLike {
   readonly kind: string;
   readonly label?: string;
   enabled: boolean;
+  contentHint?: string;
   readonly readyState?: string;
   onended?: ((ev: unknown) => void) | null;
   stop(): void;
@@ -51,16 +52,48 @@ export interface MediaDeviceInfoLike {
   readonly groupId?: string;
 }
 
+export type RtcStatsReportLike =
+  | RTCStatsReport
+  | ReadonlyMap<string, Record<string, unknown>>
+  | Iterable<readonly [string, Record<string, unknown>]>;
+
+export interface RtpSenderEncodingLike {
+  rid?: string;
+  active?: boolean;
+  maxBitrate?: number;
+  maxFramerate?: number;
+  scaleResolutionDownBy?: number;
+  scalabilityMode?: string;
+  networkPriority?: 'very-low' | 'low' | 'medium' | 'high';
+  priority?: 'very-low' | 'low' | 'medium' | 'high';
+  [key: string]: unknown;
+}
+
+export interface RtpSenderParametersLike {
+  encodings?: RtpSenderEncodingLike[];
+  degradationPreference?: 'maintain-framerate' | 'maintain-resolution' | 'balanced';
+  [key: string]: unknown;
+}
+
+export interface RtpSenderLike {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  getParameters?(): any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  setParameters?(params: any): Promise<void>;
+}
+
 export interface MediaProducerLike {
   readonly id: string;
   readonly kind: 'audio' | 'video';
   readonly closed: boolean;
   readonly paused: boolean;
   readonly track: MediaTrackLike | null;
+  readonly rtpSender?: RtpSenderLike;
   readonly appData: Record<string, unknown>;
   pause(): void;
   resume(): void;
   close(): void;
+  getStats?(): Promise<RtcStatsReportLike>;
   replaceTrack?(params: { track: MediaTrackLike | null }): Promise<void>;
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off?(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -89,6 +122,7 @@ export interface MediaTransportLike {
   readonly direction: 'send' | 'recv';
   readonly connectionState: TransportConnectionState;
   close(): void;
+  getStats?(): Promise<RtcStatsReportLike>;
   restartIce(params: { iceParameters: IceParameters }): Promise<void>;
   updateIceServers?(params?: { iceServers?: RTCIceServer[] }): Promise<void>;
   produce(options?: Record<string, unknown>): Promise<MediaProducerLike>;

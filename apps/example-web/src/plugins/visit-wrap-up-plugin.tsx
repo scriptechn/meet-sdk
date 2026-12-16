@@ -167,12 +167,14 @@ function RecordingsSection({
   const [activePreviewKey, setActivePreviewKey] = useState<string | null>(
     firstPreviewable?.key ?? null,
   );
+  const hasAutoOpenedRef = useRef(Boolean(firstPreviewable));
 
   useEffect(() => {
-    if (!activePreviewKey && firstPreviewable) {
+    if (!hasAutoOpenedRef.current && firstPreviewable) {
+      hasAutoOpenedRef.current = true;
       setActivePreviewKey(firstPreviewable.key);
     }
-  }, [activePreviewKey, firstPreviewable]);
+  }, [firstPreviewable]);
 
   if (resolvedItems.length === 0) return null;
 
@@ -440,6 +442,7 @@ function SoapSummary({ ctx }: PluginComponentProps): ReactNode {
   const recordings = wrapUp?.recordings ?? [];
   const transcript = wrapUp?.transcript ?? null;
   const dataState = summary ? 'ready' : processing ? 'processing' : 'empty';
+  const recordingReadyWhileTranscribing = status === 'transcribing' && recordings.length > 0;
 
   return (
     <section
@@ -463,15 +466,23 @@ function SoapSummary({ ctx }: PluginComponentProps): ReactNode {
         ) : null}
       </header>
 
+      <RecordingsSection recordings={recordings} apiBaseUrl={apiBaseUrl} />
+
       {processing && (
         <div className="tm-soap__status" role="status" data-telemed-processing={status}>
           {!pollTimedOut && <span className="meet-spinner" aria-hidden="true" />}
           <div>
-            <strong>Processing recording and transcribing conversation…</strong>
+            <strong>
+              {recordingReadyWhileTranscribing
+                ? 'Recording ready — transcribing conversation…'
+                : 'Processing recording and transcribing conversation…'}
+            </strong>
             <p className="tm-note">
               {pollTimedOut
                 ? 'Still processing in the background. You can check again in a moment.'
-                : statusStepLabel(status)}
+                : recordingReadyWhileTranscribing
+                  ? 'You can play or download the recording above while the transcript and SOAP note finish.'
+                  : statusStepLabel(status)}
             </p>
           </div>
           {pollTimedOut && (
@@ -489,8 +500,6 @@ function SoapSummary({ ctx }: PluginComponentProps): ReactNode {
           )}
         </div>
       )}
-
-      <RecordingsSection recordings={recordings} apiBaseUrl={apiBaseUrl} />
 
       {summary ? (
         <>

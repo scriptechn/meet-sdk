@@ -41,6 +41,14 @@ export interface MobileMeetLabels {
   readonly unpinParticipant: (name: string) => string;
   readonly moreParticipants: (count: number) => string;
   readonly networkQuality: (level: 'good' | 'fair' | 'poor' | 'unknown') => string;
+  readonly networkGood: string;
+  readonly networkConstrained: string;
+  readonly networkPoor: string;
+  readonly lowDataMode: string;
+  readonly lowDataModeShort: string;
+  readonly lowDataModeHint: string;
+  readonly lowDataModeBanner: string;
+  readonly resumeVideo: string;
   readonly reconnectingBanner: string;
   readonly heldTitle: string;
   readonly heldMessage: string;
@@ -106,10 +114,23 @@ export interface MobileMeetLabels {
   readonly chatEmptyTitle: string;
   readonly chatEmptyMessage: string;
   readonly chatPlaceholder: string;
+  readonly chatCaptionPlaceholder: string;
   readonly chatReadOnly: string;
   readonly chatSend: string;
   readonly chatAttach: string;
   readonly chatSendFailed: string;
+  readonly chatReply: string;
+  readonly chatReplyingTo: (name: string) => string;
+  readonly chatCancelReply: string;
+  readonly chatAttachmentCount: (count: number) => string;
+  readonly chatTypingOne: (name: string) => string;
+  readonly chatTypingTwo: (first: string, second: string) => string;
+  readonly chatTypingMany: (count: number) => string;
+  readonly chatRemoveAttachment: (fileName: string) => string;
+  readonly chatImageLoading: string;
+  readonly chatImagePreview: (fileName: string) => string;
+  readonly chatLightboxOpen: string;
+  readonly chatLightboxClose: string;
   readonly uploadPreparing: string;
   readonly uploadProgress: (percent: number) => string;
   readonly uploadComplete: string;
@@ -155,6 +176,9 @@ export interface MobileMeetLabels {
   readonly recordingStatusLabel: string;
   readonly recordingStatus: (status: string) => string;
   readonly recordingAudioOnly: string;
+  readonly recordingModeLabel: string;
+  readonly recordingModeVideoAudio: string;
+  readonly recordingModeAudioOnly: string;
   readonly recordingConsentResponses: string;
   readonly consentDecision: (decision: string) => string;
   readonly startRecording: string;
@@ -216,6 +240,14 @@ export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<Mobile
   unpinParticipant: (name) => `Unpin ${name}`,
   moreParticipants: (count) => `+${count} more`,
   networkQuality: (level) => `Network quality ${level}`,
+  networkGood: 'Good connection',
+  networkConstrained: 'Weak connection',
+  networkPoor: 'Poor connection',
+  lowDataMode: 'Data Saver (Audio Only)',
+  lowDataModeShort: 'Data Saver',
+  lowDataModeHint: 'Pauses incoming video to save bandwidth and keep audio clear.',
+  lowDataModeBanner: 'Data Saver is on — audio only',
+  resumeVideo: 'Resume video',
   reconnectingBanner: 'Connection changed. Reconnecting your audio and video…',
   heldTitle: 'Call on hold',
   heldMessage: 'Your audio and video are paused.',
@@ -273,10 +305,23 @@ export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<Mobile
   chatEmptyTitle: 'No messages yet',
   chatEmptyMessage: 'Messages and files you share appear here.',
   chatPlaceholder: 'Message',
+  chatCaptionPlaceholder: 'Add a caption…',
   chatReadOnly: 'You can read messages but not send them.',
   chatSend: 'Send message',
   chatAttach: 'Attach file',
   chatSendFailed: 'Message not sent. Try again.',
+  chatReply: 'Reply',
+  chatReplyingTo: (name) => `Replying to ${name}`,
+  chatCancelReply: 'Cancel reply',
+  chatAttachmentCount: (count) => (count === 1 ? '1 attachment' : `${count} attachments`),
+  chatTypingOne: (name) => `${name} is typing…`,
+  chatTypingTwo: (first, second) => `${first} and ${second} are typing…`,
+  chatTypingMany: (count) => `${count} people are typing…`,
+  chatRemoveAttachment: (fileName) => `Remove ${fileName}`,
+  chatImageLoading: 'Loading image…',
+  chatImagePreview: (fileName) => `View image ${fileName}`,
+  chatLightboxOpen: 'Open',
+  chatLightboxClose: 'Close image preview',
   uploadPreparing: 'Preparing…',
   uploadProgress: (percent) => `Uploading ${percent}%`,
   uploadComplete: 'Uploaded',
@@ -320,11 +365,248 @@ export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<Mobile
   recordingStatusLabel: 'Status',
   recordingStatus: (status) => (status === 'idle' ? 'Not recording' : sentenceCase(status)),
   recordingAudioOnly: 'Record audio only',
+  recordingModeLabel: 'Recording mode',
+  recordingModeVideoAudio: 'Video + Audio',
+  recordingModeAudioOnly: 'Audio only (faster transcript)',
   recordingConsentResponses: 'Consent responses',
   consentDecision: sentenceCase,
   startRecording: 'Start recording',
   stopRecording: 'Stop recording',
   recordingFailed: 'Recording didn’t start. Try again.',
+});
+
+const ARABIC_AUDIO_ROUTE_KIND_LABELS: Readonly<Record<AudioRouteKind, string>> = {
+  earpiece: 'سماعة الهاتف',
+  speaker: 'مكبر الصوت',
+  bluetooth: 'بلوتوث',
+  'wired-headset': 'سماعة سلكية',
+  streaming: 'بث صوتي',
+  unknown: 'جهاز صوتي',
+};
+
+const ARABIC_TILE_SIGNAL_LABELS: Readonly<Record<'good' | 'fair' | 'poor' | 'unknown', string>> = {
+  good: 'جيدة',
+  fair: 'متوسطة',
+  poor: 'ضعيفة',
+  unknown: 'غير معروفة',
+};
+
+const ARABIC_ENDED_REASON_LABELS: Readonly<Record<string, string>> = {
+  user_left: 'لقد غادرت المكالمة.',
+  callkit_ended: 'لقد غادرت المكالمة.',
+  room_closed: 'أنهى المضيف المكالمة للجميع.',
+  moderator_closed: 'أنهى المضيف المكالمة للجميع.',
+  kicked: 'تمت إزالتك من المكالمة.',
+  lobby_rejected: 'لم يسمح المضيف بانضمامك إلى هذه المكالمة.',
+};
+
+const ARABIC_ROLE_LABELS: Readonly<Record<string, string>> = {
+  doctor: 'طبيب',
+  clinician: 'طبيب',
+  provider: 'مقدّم رعاية',
+  patient: 'مريض',
+  nurse: 'ممرض',
+  host: 'مضيف',
+  moderator: 'مشرف',
+  participant: 'مشارك',
+  guest: 'ضيف',
+  observer: 'مراقب',
+};
+
+const ARABIC_RECORDING_STATUS_LABELS: Readonly<Record<string, string>> = {
+  idle: 'غير مسجّل',
+  starting: 'جارٍ البدء',
+  consent_pending: 'بانتظار الموافقة',
+  recording: 'جارٍ التسجيل',
+  stopping: 'جارٍ الإيقاف',
+  failed: 'فشل التسجيل',
+};
+
+const ARABIC_CONSENT_DECISION_LABELS: Readonly<Record<string, string>> = {
+  accepted: 'موافق',
+  declined: 'رافض',
+  pending: 'قيد الانتظار',
+};
+
+/**
+ * Complete Arabic (`ar`) localization pack for `@scriptechn/meet-react-native`.
+ *
+ * Pair with `rtl: true` in `createMobileMeetTheme` or `<MobileMeetingScreen>` for full
+ * right-to-left layout mirroring.
+ */
+export const arabicMobileMeetLabels: MobileMeetLabels = Object.freeze<MobileMeetLabels>({
+  close: 'إغلاق',
+  done: 'تم',
+  retry: 'إعادة المحاولة',
+  you: 'أنت',
+  pleaseWait: 'يرجى الانتظار…',
+
+  untitledMeeting: 'اجتماع',
+  encrypted: 'مشفر',
+  encryptedHint: 'الرسائل في هذه المكالمة مشفرة',
+  onHold: 'قيد الانتظار',
+  reconnecting: 'جارٍ إعادة الاتصال…',
+  connecting: 'جارٍ الاتصال…',
+  elapsedTime: (formatted) => `الوقت المنقضي ${formatted}`,
+  recordingBadge: 'تسجيل',
+  recordingPendingBadge: 'تسجيل؟',
+
+  waitingTitle: 'بانتظار الآخرين',
+  waitingMessage: 'تبدأ المكالمة عند انضمام شخص آخر.',
+  screenShareSuffix: 'الشاشة',
+  screenShare: 'مشاركة الشاشة',
+  muted: 'مكتوم',
+  cameraOff: 'الكاميرا متوقفة',
+  swapViews: 'تبديل عرض الفيديو',
+  switchToGallery: 'عرض الشبكة',
+  switchToSpeaker: 'عرض المتحدث',
+  pinned: 'مثبّت',
+  pinParticipant: (name) => `تثبيت ${name}`,
+  unpinParticipant: (name) => `إلغاء تثبيت ${name}`,
+  moreParticipants: (count) => `+${count} آخرين`,
+  networkQuality: (level) => `جودة الشبكة ${ARABIC_TILE_SIGNAL_LABELS[level] ?? 'غير معروفة'}`,
+  networkGood: 'اتصال جيد',
+  networkConstrained: 'اتصال محدود',
+  networkPoor: 'اتصال ضعيف',
+  lowDataMode: 'توفير البيانات (صوت فقط)',
+  lowDataModeShort: 'توفير البيانات',
+  lowDataModeHint: 'يوقف الفيديو الوارد لتوفير البيانات والحفاظ على وضوح الصوت.',
+  lowDataModeBanner: 'وضع توفير البيانات مفعّل — صوت فقط',
+  resumeVideo: 'استئناف الفيديو',
+  reconnectingBanner: 'تغيّر الاتصال. جارٍ إعادة توصيل الصوت والفيديو…',
+  heldTitle: 'المكالمة قيد الانتظار',
+  heldMessage: 'تم إيقاف الصوت والفيديو مؤقتًا.',
+  resume: 'استئناف المكالمة',
+
+  muteMic: 'كتم الميكروفون',
+  unmuteMic: 'إلغاء كتم الميكروفون',
+  stopCamera: 'إيقاف الكاميرا',
+  startCamera: 'تشغيل الكاميرا',
+  camera: 'الكاميرا',
+  moreTools: 'المزيد من الأدوات',
+  endCall: 'إنهاء المكالمة',
+  mediaActionFailed: 'لم يستجب هذا التحكم. تحقّق من أذونات التطبيق وحاول مجددًا.',
+
+  noiseSuppression: 'عزل الضوضاء',
+  noiseSuppressionOn: 'تتم إزالة الضوضاء الخلفية من الميكروفون.',
+  noiseSuppressionOff: 'يمكن للآخرين سماع الأصوات المحيطة بك.',
+  noiseSuppressionEngine: 'DeepFilterNet3 الذكي',
+  toggleNoiseSuppression: 'تبديل عزل الضوضاء',
+  audioSheetTitle: 'الصوت',
+  audioOutput: 'مخرج الصوت',
+  voiceClarity: 'وضوح الصوت',
+  chooseAudioOutput: 'اختر مخرج الصوت',
+  audioRouteKind: (kind) =>
+    ARABIC_AUDIO_ROUTE_KIND_LABELS[kind] ?? ARABIC_AUDIO_ROUTE_KIND_LABELS.unknown,
+  moreAudioDevices: 'المزيد من الأجهزة…',
+
+  toolsTitle: 'الأدوات',
+  audioSettings: 'الصوت وعزل الضوضاء',
+  pluginUnavailable: 'هذه الأداة غير متاحة الآن',
+
+  prejoinSubtitle: 'تحقّق من الكاميرا والصوت قبل الانضمام.',
+  prejoinCameraOff: 'الكاميرا متوقفة',
+  prejoinCameraPending: 'ستعمل الكاميرا عند الانضمام',
+  prejoinCameraUnavailable: 'معاينة الكاميرا غير متاحة. تحقّق من إذن الكاميرا في الإعدادات.',
+  join: 'انضمام إلى المكالمة',
+  cancelJoin: 'ليس الآن',
+  joining: 'جارٍ الانضمام…',
+  joinFailed: 'تعذّر الانضمام إلى المكالمة. تحقّق من الاتصال وحاول مجددًا.',
+
+  lobbyTitle: 'بانتظار السماح بالدخول',
+  lobbyMessage: (meetingTitle) => `سيسمح لك المضيف بالدخول إلى ${meetingTitle} قريبًا.`,
+  leaveLobby: 'مغادرة غرفة الانتظار',
+
+  endedTitle: 'انتهت المكالمة',
+  endedMessage: 'لقد غادرت المكالمة.',
+  endedWithErrorTitle: 'انقطعت المكالمة',
+  connectionLost: 'فُقد الاتصال. يمكنك محاولة إعادة الانضمام.',
+  endedReason: (reason) => ARABIC_ENDED_REASON_LABELS[reason] ?? null,
+  duration: 'المدة',
+  rejoin: 'إعادة الانضمام',
+
+  chatTitle: 'المحادثة',
+  chatEncrypted: 'الرسائل مشفرة (AES-256-GCM)',
+  chatNotEncrypted: 'تُرسل الرسائل دون تشفير',
+  chatEmptyTitle: 'لا توجد رسائل بعد',
+  chatEmptyMessage: 'تظهر هنا الرسائل والملفات التي تشاركها.',
+  chatPlaceholder: 'رسالة',
+  chatCaptionPlaceholder: 'أضف تعليقًا…',
+  chatReadOnly: 'يمكنك قراءة الرسائل فقط دون إرسالها.',
+  chatSend: 'إرسال الرسالة',
+  chatAttach: 'إرفاق ملف',
+  chatSendFailed: 'لم تُرسل الرسالة. حاول مجددًا.',
+  chatReply: 'رد',
+  chatReplyingTo: (name) => `الرد على ${name}`,
+  chatCancelReply: 'إلغاء الرد',
+  chatAttachmentCount: (count) =>
+    count === 1
+      ? 'مرفق واحد'
+      : count === 2
+        ? 'مرفقان'
+        : count >= 3 && count <= 10
+          ? `${count} مرفقات`
+          : `${count} مرفقًا`,
+  chatTypingOne: (name) => `${name} يكتب…`,
+  chatTypingTwo: (first, second) => `${first} و${second} يكتبان…`,
+  chatTypingMany: (count) => `${count} أشخاص يكتبون…`,
+  chatRemoveAttachment: (fileName) => `إزالة ${fileName}`,
+  chatImageLoading: 'جارٍ تحميل الصورة…',
+  chatImagePreview: (fileName) => `عرض الصورة ${fileName}`,
+  chatLightboxOpen: 'فتح',
+  chatLightboxClose: 'إغلاق معاينة الصورة',
+  uploadPreparing: 'جارٍ التحضير…',
+  uploadProgress: (percent) => `جارٍ الرفع ${percent}%`,
+  uploadComplete: 'تم الرفع',
+  uploadCancelled: 'تم الإلغاء',
+  uploadFailed: 'فشل الرفع. حاول مجددًا.',
+  cancelUpload: 'إلغاء',
+  attachmentOpening: 'جارٍ الفتح…',
+  attachmentOpenFailed: 'تعذّر فتح هذا الملف. حاول مجددًا.',
+  attachmentInvalidUrl: 'رابط تنزيل هذا الملف غير صالح.',
+  attachmentBlockedUrl: (protocol) => `تم حظر رابط تنزيل غير آمن (${protocol})`,
+
+  participantsTitle: 'المشاركون',
+  inCall: (count) => `في المكالمة (${count})`,
+  inLobby: (count) => `في الانتظار (${count})`,
+  lobbyOneWaiting: (name) => `${name} بانتظار الانضمام`,
+  lobbyManyWaiting: (count) => `${count} أشخاص بانتظار الانضمام`,
+  review: 'مراجعة',
+  admit: 'قبول',
+  decline: 'رفض',
+  speaking: 'يتحدث',
+  participantFallbackRole: 'مشارك',
+  roleName: (role) => ARABIC_ROLE_LABELS[role.trim().toLowerCase()] ?? sentenceCase(role),
+  lockRoom: 'قفل المكالمة',
+  unlockRoom: 'فتح قفل المكالمة',
+  endForAll: 'إنهاء للجميع',
+  moderateMute: 'كتم',
+  moderateStopVideo: 'إيقاف الفيديو',
+  moderateRemove: 'إزالة',
+  actionFailed: 'تعذّر تنفيذ الإجراء. حاول مجددًا.',
+
+  recordingTitle: 'التسجيل',
+  recordingConsentTitle: 'هل تسمح بتسجيل هذه المكالمة؟',
+  recordingConsentMessage: 'سيتم حفظ الصوت والفيديو. لا يبدأ التسجيل إلا بعد موافقة الجميع.',
+  recordingConsentAccepted: 'لقد وافقت. بانتظار رد الآخرين.',
+  recordingConsentDeclined: 'لقد رفضت. لن يتم تسجيل هذه المكالمة.',
+  recordingConsentFailed: 'لم يتم حفظ ردك. حاول مجددًا.',
+  accept: 'موافقة',
+  saving: 'جارٍ الحفظ…',
+  recordingActiveNotice: 'يتم تسجيل هذه المكالمة الآن',
+  recordingStatusLabel: 'الحالة',
+  recordingStatus: (status) =>
+    ARABIC_RECORDING_STATUS_LABELS[status.trim().toLowerCase()] ?? sentenceCase(status),
+  recordingAudioOnly: 'تسجيل الصوت فقط',
+  recordingModeLabel: 'وضع التسجيل',
+  recordingModeVideoAudio: 'فيديو وصوت',
+  recordingModeAudioOnly: 'صوت فقط (تفريغ نصي أسرع)',
+  recordingConsentResponses: 'ردود الموافقة',
+  consentDecision: (decision) =>
+    ARABIC_CONSENT_DECISION_LABELS[decision.trim().toLowerCase()] ?? sentenceCase(decision),
+  startRecording: 'بدء التسجيل',
+  stopRecording: 'إيقاف التسجيل',
+  recordingFailed: 'لم يبدأ التسجيل. حاول مجددًا.',
 });
 
 /** Merges partial label overrides over a complete base, ignoring `undefined` entries. */

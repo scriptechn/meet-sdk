@@ -10,6 +10,7 @@ import { MeetingModule, type MeetingModuleOptions } from '@scriptechn/meet-nestj
 import { createRecorderEgressDriver } from '@scriptechn/meet-egress-recorder';
 import {
   createDeepgramSttProvider,
+  createElevenLabsScribeSttProvider,
   createMockSttProvider,
   createOpenAIWhisperSttProvider,
   createTranscriptionPipeline,
@@ -35,15 +36,36 @@ export function resolveDefaultLanguageHint(
   return raw;
 }
 
+function parseCsv(raw?: string): string[] | undefined {
+  if (!raw) return undefined;
+  const items = raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return items.length > 0 ? items : undefined;
+}
+
 /**
  * Resolves the configured Speech-to-Text provider in priority order:
- * 1. `DEEPGRAM_API_KEY` -> Deepgram (`nova-3-medical` by default)
- * 2. `OPENAI_API_KEY` or `WHISPER_BASE_URL` -> OpenAI Cloud Whisper or Self-Hosted Whisper (`faster-whisper-server` / `speaches`)
- * 3. Fallback -> built-in `MockSttProvider` for zero-key local development
+ * 1. `ELEVENLABS_API_KEY` -> ElevenLabs Scribe (`scribe_v2` by default, Arabic + medical keyterms)
+ * 2. `DEEPGRAM_API_KEY` -> Deepgram (`nova-3-medical` by default)
+ * 3. `OPENAI_API_KEY` or `WHISPER_BASE_URL` -> OpenAI Cloud Whisper or Self-Hosted Whisper (`faster-whisper-server` / `speaches`)
+ * 4. Fallback -> built-in `MockSttProvider` for zero-key local development
  */
 export function createConfiguredSttProvider(
   env: Record<string, string | undefined> = process.env,
 ): SttProvider {
+  const elevenLabsKey = env.ELEVENLABS_API_KEY?.trim();
+  if (elevenLabsKey) {
+    const modelId = env.ELEVENLABS_MODEL?.trim();
+    const keyterms = parseCsv(env.ELEVENLABS_KEYTERMS);
+    return createElevenLabsScribeSttProvider({
+      apiKey: elevenLabsKey,
+      ...(modelId ? { modelId } : {}),
+      ...(keyterms ? { keyterms } : {}),
+    });
+  }
+
   const deepgramKey = env.DEEPGRAM_API_KEY?.trim();
   if (deepgramKey) {
     return createDeepgramSttProvider({
@@ -250,7 +272,7 @@ class MediaPlaneModule implements OnModuleDestroy {
             try {
               return await rawTranscription.transcribeRecording(params);
             } catch (err) {
-              visitsService.onRecordingFailed({
+              visitsService.onTranscriptionFailed({
                 recordingId: params.artifact.recordingId,
                 roomId: params.artifact.roomId,
                 prefix: params.artifact.prefix,

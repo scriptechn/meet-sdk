@@ -13,7 +13,7 @@ import type { LocalizedByLabel } from '../components/MobilePanelSheet.js';
 import { MeetIcon } from '../icons.js';
 import { Pressable, Text, View } from '../rn-primitives.js';
 import { DEFAULT_MOBILE_MEET_LABELS, createThemedStyles, useMobileMeetTheme } from '../theme.js';
-import { ActionButton, Notice, SwitchTrack, useAsyncAction } from '../ui.js';
+import { ActionButton, Notice, useAsyncAction } from '../ui.js';
 
 const ACTIVE_NOTICE_MS = 8_000;
 
@@ -142,7 +142,7 @@ export function createMobileRecordingPlugin(
 
   function MobileRecordingPanel({ ctx }: PluginComponentProps): ReactNode {
     const styles = useStyles();
-    const { labels } = useMobileMeetTheme();
+    const { tokens, labels } = useMobileMeetTheme();
     const [audioOnly, setAudioOnly] = useState(defaultAudioOnly);
     const { pending, error, run } = useAsyncAction();
 
@@ -169,20 +169,55 @@ export function createMobileRecordingPlugin(
             <Text style={styles.rowLabel}>{labels.recordingStatusLabel}</Text>
             <Text style={styles.rowValue}>{labels.recordingStatus(recording.status)}</Text>
           </View>
-          {!isActive && (
-            <Pressable
-              onPress={() => setAudioOnly((value) => !value)}
-              testID="mobile-recording-audio-only-toggle"
-              accessibilityRole="switch"
-              accessibilityLabel={labels.recordingAudioOnly}
-              accessibilityState={{ checked: audioOnly }}
-              style={[styles.groupRow, styles.groupDivider]}
-            >
-              <Text style={styles.rowLabel}>{labels.recordingAudioOnly}</Text>
-              <SwitchTrack on={audioOnly} />
-            </Pressable>
-          )}
         </View>
+
+        {!isActive && (
+          <View style={styles.section} testID="mobile-recording-mode-selector">
+            <Text style={styles.sectionTitle}>{labels.recordingModeLabel}</Text>
+            <View style={styles.group}>
+              <Pressable
+                onPress={() => setAudioOnly(false)}
+                testID="mobile-recording-mode-video-audio"
+                accessibilityRole="radio"
+                accessibilityLabel={labels.recordingModeVideoAudio}
+                accessibilityState={{ selected: !audioOnly }}
+                style={({ pressed }) => [styles.groupRow, pressed && styles.rowPressed]}
+              >
+                <View style={styles.modeOption}>
+                  <MeetIcon
+                    name="camera"
+                    size={18}
+                    color={!audioOnly ? tokens.colors.accentText : tokens.colors.textMuted}
+                  />
+                  <Text style={styles.rowLabel}>{labels.recordingModeVideoAudio}</Text>
+                </View>
+                {!audioOnly && <MeetIcon name="check" size={18} color={tokens.colors.accent} />}
+              </Pressable>
+              <Pressable
+                onPress={() => setAudioOnly(true)}
+                testID="mobile-recording-mode-audio-only"
+                accessibilityRole="radio"
+                accessibilityLabel={labels.recordingModeAudioOnly}
+                accessibilityState={{ selected: audioOnly }}
+                style={({ pressed }) => [
+                  styles.groupRow,
+                  styles.groupDivider,
+                  pressed && styles.rowPressed,
+                ]}
+              >
+                <View style={styles.modeOption}>
+                  <MeetIcon
+                    name="mic"
+                    size={18}
+                    color={audioOnly ? tokens.colors.accentText : tokens.colors.textMuted}
+                  />
+                  <Text style={styles.rowLabel}>{labels.recordingModeAudioOnly}</Text>
+                </View>
+                {audioOnly && <MeetIcon name="check" size={18} color={tokens.colors.accent} />}
+              </Pressable>
+            </View>
+          </View>
+        )}
 
         {consentEntries.length > 0 && (
           <View style={styles.section}>
@@ -325,6 +360,8 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
     paddingVertical: 10,
   },
   groupDivider: { borderTopWidth: 1, borderTopColor: colors.hairline },
+  rowPressed: { opacity: 0.72 },
+  modeOption: { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 },
   rowLabel: { ...typography.body, color: colors.text, flexShrink: 1 },
   rowValue: { ...typography.label, color: colors.textMuted },
 }));

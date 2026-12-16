@@ -50,6 +50,7 @@ class MockMediaDriver implements MediaPlaneDriver {
   readonly closedRouters: Array<{ nodeId: string; routerId: string }> = [];
   readonly closedProducers: string[] = [];
   readonly pausedProducers: string[] = [];
+  readonly consumerPriorityCalls: Array<{ nodeId: string; consumerId: string; priority: number }> = [];
 
   async listHealthyNodes(): Promise<MediaNodeHeartbeat[]> {
     return [
@@ -150,7 +151,9 @@ class MockMediaDriver implements MediaPlaneDriver {
   async pauseConsumer(): Promise<void> {}
   async resumeConsumer(): Promise<void> {}
   async setConsumerPreferredLayers(): Promise<void> {}
-  async setConsumerPriority(): Promise<void> {}
+  async setConsumerPriority(params: { nodeId: string; consumerId: string; priority: number }): Promise<void> {
+    this.consumerPriorityCalls.push(params);
+  }
   async requestConsumerKeyFrame(): Promise<void> {}
 
   async createPlainTransport(): Promise<PlainTransportInfo> {
@@ -1857,5 +1860,247 @@ describe('MeetingServer (@scriptechn/meet-server)', () => {
 
     // Unsubscribed cleanly from media.onAudioLevels on server.close()
     expect(media.audioLevelHandlerCount).toBe(0);
+  });
+
+  test('10. Rich chat replyTo (plaintext + encrypted), ephemeral chat.typing with throttle & permission enforcement, and media.setConsumerPriority', async () => {
+    const media = new MockMediaDriver();
+    const persistedMessages: ChatMessage[] = [];
+    const stateStore = new MemoryRoomStateStore();
+
+    const server = new MeetingServer({
+      media,
+      stateStore,
+      encryption: { mode: 'optional' },
+      ice: { getIceServers: async () => [] },
+      chat: {
+        onMessage: async (_roomId, msg) => {
+          persistedMessages.push(msg);
+        },
+      },
+      auth: {
+        authorizeJoin: async ({ token }): Promise<AuthorizeJoinResult> => {
+          if (token === 'doc-tok') {
+            return {
+              peerId: 'peer-doc',
+              participantId: 'user-doc',
+              displayName: 'Dr. Ada',
+              permissions: [...ALL_PERMISSIONS],
+            };
+          }
+          if (token === 'pat-tok') {
+            return {
+              peerId: 'peer-pat',
+              participantId: 'user-pat',
+              displayName: 'Patient Sam',
+              permissions: ['media:audio', 'media:video', 'chat:send'],
+            };
+          }
+          if (token === 'readonly-tok') {
+            return {
+              peerId: 'peer-ro',
+              participantId: 'user-ro',
+              displayName: 'Observer',
+              permissions: ['media:audio'],
+            };
+          }
+          return {
+            lobby: true,
+            participant: {
+              peerId: 'peer-lobby',
+              participantId: 'user-lobby',
+              displayName: 'Waiting Guest',
+              permissions: ['chat:send'],
+            },
+          };
+        },
+      },
+    });
+
+    const httpServer = http.createServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const port = (httpServer.address() as AddressInfo).port;
+    const url = `ws://127.0.0.1:${port}/meet-ws`;
+
+    const doc = await TestWsClient.connect(url);
+    const pat = await TestWsClient.connect(url);
+    const observer = await TestWsClient.connect(url);
+    const lobby = await TestWsClient.connect(url);
+
+    try {
+      // Join: doc with ECDH encryption, pat plaintext, observer without chat:send, lobby in waiting room
+      const docPair = await generateEcdhKeyPair();
+      const docSnap = await doc.rpc<RoomStateSnapshot>('session.join', {
+        roomId: 'room-chat-rich',
+        token: 'doc-tok',
+        clientPublicKey: docPair.publicKeyRaw,
+      });
+      const docAesKey = await deriveSessionAesKey({
+        privateKey: docPair.privateKey,
+        peerPublicKeyRaw: docSnap.serverPublicKey!,
+        salt: `room-chat-rich:${docSnap.sessionId}`,
+      });
+
+      await pat.rpc<RoomStateSnapshot>('session.join', {
+        roomId: 'room-chat-rich',
+        token: 'pat-tok',
+      });
+      await observer.rpc<RoomStateSnapshot>('session.join', {
+        roomId: 'room-chat-rich',
+        token: 'readonly-tok',
+      });
+      await lobby.rpc<RoomStateSnapshot>('session.join', {
+        roomId: 'room-chat-rich',
+        token: 'lobby-tok',
+      });
+
+      // 1. Plaintext chat.send with replyTo broadcasts & persists replyTo
+      const replyPreview = {
+        messageId: 'msg-origin-1',
+        senderDisplayName: 'Dr. Ada',
+        textPreview: 'Take 500mg amoxicillin twice daily',
+        attachmentCount: 1,
+      };
+      const docMsg1P = doc.waitForEvent('chat.message');
+      const patRes1 = await pat.rpc<{ message: ChatMessage }>('chat.send', {
+        text: 'Will do, thank you!',
+        replyTo: replyPreview,
+      });
+      expect(patRes1.message.replyTo).toEqual(replyPreview);
+
+      const docEvt1 = await docMsg1P;
+      const decryptedForDoc = await decryptEnvelope<ChatMessage>({
+        key: docAesKey,
+        envelope: (docEvt1.data as { envelope: any }).envelope,
+        expectedAad: 'room-chat-rich',
+      });
+      expect(decryptedForDoc.text).toBe('Will do, thank you!');
+      expect(decryptedForDoc.replyTo).toEqual(replyPreview);
+
+      // 2. Encrypted chat.send with replyTo inside AES-256-GCM envelope preserves replyTo
+      const encryptedReply = {
+        messageId: patRes1.message.messageId,
+        senderDisplayName: 'Patient Sam',
+        textPreview: 'Will do, thank you!',
+        attachmentCount: 0,
+      };
+      const encPayload = await encryptEnvelope({
+        key: docAesKey,
+        kid: docSnap.encryptionKeyId!,
+        payload: {
+          text: 'Let me know if any side effects occur.',
+          replyTo: encryptedReply,
+        },
+        aad: 'room-chat-rich',
+      });
+      const patMsg2P = pat.waitForEvent(
+        'chat.message',
+        (d) => (d as ChatMessage).senderPeerId === 'peer-doc',
+      );
+      await doc.rpc('chat.send', { envelope: encPayload });
+      const patEvt2 = await patMsg2P;
+      expect((patEvt2.data as ChatMessage).replyTo).toEqual(encryptedReply);
+      expect((patEvt2.data as ChatMessage).text).toBe('Let me know if any side effects occur.');
+
+      // Both replyTo previews persisted in host DB callback and room history
+      expect(persistedMessages).toHaveLength(2);
+      expect(persistedMessages[0]!.replyTo).toEqual(replyPreview);
+      expect(persistedMessages[1]!.replyTo).toEqual(encryptedReply);
+
+      const historyRes = await pat.rpc<{ messages: ChatMessage[] }>('chat.getHistory', { limit: 10 });
+      expect(historyRes.messages).toHaveLength(2);
+      expect(historyRes.messages[0]!.replyTo).toEqual(replyPreview);
+      expect(historyRes.messages[1]!.replyTo).toEqual(encryptedReply);
+
+      // 3. chat.typing permission enforcement: observer without chat:send is rejected
+      const observerErr = await observer.rpcExpectError('chat.typing', { isTyping: true });
+      expect(observerErr.code).toBe('FORBIDDEN');
+
+      // Lobby peer is rejected
+      const lobbyErr = await lobby.rpcExpectError('chat.typing', { isTyping: true });
+      expect(lobbyErr.code).toBe('FORBIDDEN');
+
+      // 4. chat.typing broadcasts to other joined peers (NOT sender, NOT lobby), throttles duplicate spam
+      const docTyping1P = doc.waitForEvent('chat.typing');
+      const typingRes1 = await pat.rpc<{ ok: true; throttled?: boolean }>('chat.typing', {
+        isTyping: true,
+      });
+      expect(typingRes1).toEqual({ ok: true });
+
+      const docTypingEvt1 = await docTyping1P;
+      expect(docTypingEvt1.data).toMatchObject({
+        peerId: 'peer-pat',
+        participantId: 'user-pat',
+        displayName: 'Patient Sam',
+        isTyping: true,
+      });
+      expect(typeof (docTypingEvt1.data as { timestamp: number }).timestamp).toBe('number');
+
+      // Duplicate isTyping: true within 800ms is throttled!
+      const typingResDup = await pat.rpc<{ ok: true; throttled?: boolean }>('chat.typing', {
+        isTyping: true,
+      });
+      expect(typingResDup).toEqual({ ok: true, throttled: true });
+
+      // State transition true -> false is NOT throttled and broadcasts immediately
+      const docTypingStopP = doc.waitForEvent(
+        'chat.typing',
+        (d) => (d as { isTyping: boolean }).isTyping === false,
+      );
+      const typingResStop = await pat.rpc<{ ok: true; throttled?: boolean }>('chat.typing', {
+        isTyping: false,
+      });
+      expect(typingResStop).toEqual({ ok: true });
+      await docTypingStopP;
+
+      await new Promise((r) => setTimeout(r, 20));
+      // Sender never receives own typing events, lobby never receives typing events
+      expect(pat.events.filter((e) => e.event === 'chat.typing')).toHaveLength(0);
+      expect(lobby.events.filter((e) => e.event === 'chat.typing')).toHaveLength(0);
+      // Doc received exactly 2 typing events (start + stop; duplicate spam suppressed)
+      expect(doc.events.filter((e) => e.event === 'chat.typing')).toHaveLength(2);
+      // Ephemeral typing is NEVER persisted to history or DB!
+      expect(persistedMessages).toHaveLength(2);
+      const historyAfterTyping = await pat.rpc<{ messages: ChatMessage[] }>('chat.getHistory', {
+        limit: 10,
+      });
+      expect(historyAfterTyping.messages).toHaveLength(2);
+
+      // 5. media.setConsumerPriority RPC forwards to media driver & enforces ownership
+      const sendTr = await doc.rpc<CreatedTransportInfo>('media.createTransport', {
+        direction: 'send',
+      });
+      const { producerId } = await doc.rpc<{ producerId: string }>('media.produce', {
+        transportId: sendTr.id,
+        kind: 'video',
+        source: 'webcam',
+        rtpParameters: {},
+      });
+      const recvTr = await pat.rpc<CreatedTransportInfo>('media.createTransport', {
+        direction: 'recv',
+      });
+      const consumer = await pat.rpc<CreatedConsumerInfo>('media.consume', {
+        producerId,
+        transportId: recvTr.id,
+        rtpCapabilities: {},
+      });
+      await pat.rpc('media.setConsumerPriority', { consumerId: consumer.id, priority: 200 });
+      expect(media.consumerPriorityCalls).toEqual([
+        { nodeId: 'media-node-1', consumerId: consumer.id, priority: 200 },
+      ]);
+      // Another peer cannot adjust pat's consumer priority
+      const stealErr = await doc.rpcExpectError('media.setConsumerPriority', {
+        consumerId: consumer.id,
+        priority: 1,
+      });
+      expect(stealErr.code).toBe('FORBIDDEN');
+    } finally {
+      await doc.close();
+      await pat.close();
+      await observer.close();
+      await lobby.close();
+      await server.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
   });
 });

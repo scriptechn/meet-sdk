@@ -60,6 +60,7 @@ export interface WebRtcTransportLike extends EventEmitterLike {
   readonly observer: EventEmitterLike;
   connect(params: { dtlsParameters: Record<string, unknown> }): Promise<void>;
   restartIce(): Promise<Record<string, unknown>>;
+  setMaxIncomingBitrate?(bitrate: number): Promise<void>;
   produce(params: {
     kind: MediaKind;
     rtpParameters: Record<string, unknown>;
@@ -194,6 +195,7 @@ export interface MediaWorkerEngineConfig {
   useWebRtcServer?: boolean;
   mediaCodecs?: mediasoupTypes.RouterRtpCodecCapability[];
   initialAvailableOutgoingBitrate?: number;
+  maxIncomingBitrate?: number;
   logLevel?: mediasoupTypes.WorkerLogLevel;
   logTags?: mediasoupTypes.WorkerLogTag[];
   engineFactory?: MediasoupEngineFactory;

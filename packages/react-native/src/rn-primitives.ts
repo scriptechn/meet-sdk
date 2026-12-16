@@ -43,6 +43,7 @@ export interface RNViewProps extends RNCommonProps {
 export interface RNTextProps extends RNCommonProps {
   readonly numberOfLines?: number;
   readonly ellipsizeMode?: 'head' | 'middle' | 'tail' | 'clip';
+  readonly onPress?: () => void;
 }
 
 export interface RNPressableProps extends Omit<RNCommonProps, 'style' | 'children'> {
@@ -108,6 +109,20 @@ export interface RNActivityIndicatorProps {
   readonly animating?: boolean;
   readonly style?: RNStyle;
   readonly testID?: string;
+}
+
+export type RNImageSource =
+  | { readonly uri: string; readonly headers?: Readonly<Record<string, string>> }
+  | number;
+
+export type RNImageResizeMode = 'cover' | 'contain' | 'stretch' | 'repeat' | 'center';
+
+export interface RNImageProps extends Omit<RNCommonProps, 'children'> {
+  readonly source: RNImageSource;
+  readonly resizeMode?: RNImageResizeMode;
+  readonly onLoad?: () => void;
+  readonly onLoadEnd?: () => void;
+  readonly onError?: (error?: unknown) => void;
 }
 
 export interface RNLinkingLike {
@@ -190,6 +205,7 @@ export interface RNPrimitives {
   readonly Modal: ComponentType<RNModalProps>;
   readonly SafeAreaView: ComponentType<RNSafeAreaViewProps>;
   readonly ActivityIndicator: ComponentType<RNActivityIndicatorProps>;
+  readonly Image: ComponentType<RNImageProps>;
   readonly Linking?: RNLinkingLike;
   readonly Platform?: RNPlatformLike;
   // Optional platform services. Components degrade to static layouts when they are absent.
@@ -307,6 +323,8 @@ const FallbackSafeAreaView = makeHostPrimitive<RNSafeAreaViewProps>('RNSafeAreaV
 const FallbackActivityIndicator: ComponentType<RNActivityIndicatorProps> = (props) =>
   createElement('RNActivityIndicator', props);
 FallbackActivityIndicator.displayName = 'RNActivityIndicator';
+const FallbackImage: ComponentType<RNImageProps> = (props) => createElement('RNImage', props);
+FallbackImage.displayName = 'RNImage';
 
 export const FALLBACK_RN_PRIMITIVES: RNPrimitives = {
   View: FallbackView,
@@ -317,6 +335,7 @@ export const FALLBACK_RN_PRIMITIVES: RNPrimitives = {
   Modal: FallbackModal,
   SafeAreaView: FallbackSafeAreaView,
   ActivityIndicator: FallbackActivityIndicator,
+  Image: FallbackImage,
   Platform: { OS: 'unknown' },
 };
 
@@ -373,6 +392,7 @@ export function getDefaultRNPrimitives(): RNPrimitives {
         Modal: rn.Modal ?? FALLBACK_RN_PRIMITIVES.Modal,
         SafeAreaView: rn.SafeAreaView ?? rn.View,
         ActivityIndicator: rn.ActivityIndicator ?? FALLBACK_RN_PRIMITIVES.ActivityIndicator,
+        Image: rn.Image ?? FALLBACK_RN_PRIMITIVES.Image,
         Linking: rn.Linking,
         Platform: rn.Platform ?? { OS: 'unknown' },
         KeyboardAvoidingView: rn.KeyboardAvoidingView,
@@ -449,6 +469,11 @@ export function SafeAreaView(props: RNSafeAreaViewProps): ReactNode {
 
 export function ActivityIndicator(props: RNActivityIndicatorProps): ReactNode {
   const { ActivityIndicator: Comp } = useRNPrimitives();
+  return createElement(Comp, props);
+}
+
+export function Image(props: RNImageProps): ReactNode {
+  const { Image: Comp } = useRNPrimitives();
   return createElement(Comp, props);
 }
 

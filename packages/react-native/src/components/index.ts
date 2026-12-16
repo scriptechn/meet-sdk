@@ -8,7 +8,13 @@ export {
   type MobilePanelPresentation,
   type MobilePanelSheetProps,
 } from './MobilePanelSheet.js';
-export type { MobileSafeAreaInsets } from './MeetingChrome.js';
+export {
+  MobileLowDataBanner,
+  MobileNetworkBadge,
+  type MobileLowDataBannerProps,
+  type MobileNetworkBadgeProps,
+  type MobileSafeAreaInsets,
+} from './MeetingChrome.js';
 export type { PreviewMediaAdapter } from './MeetingPhases.js';
 export type { MobileStageLayoutMode } from './stage-layout.js';
 export * from './MobileMeetingScreen.js';

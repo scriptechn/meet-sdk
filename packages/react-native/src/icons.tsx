@@ -32,6 +32,9 @@ export const MEET_ICON_NAMES = [
   'grid',
   'focus',
   'pin',
+  'reply',
+  'image',
+  'signal',
 ] as const;
 
 export type MeetIconName = (typeof MEET_ICON_NAMES)[number];
@@ -225,6 +228,26 @@ const GLYPHS: Readonly<Record<MeetIconName, (pen: Pen) => ReactNode[]>> = {
     p.box(9, 5, 6, 6.5, 1),
     p.box(6, 11.5, 12, 2.4, 1.2),
     p.line(12, 14, 12, 21, 2),
+  ],
+  reply: (p) => [
+    p.line(9, 6, 4.5, 10.5, 2.2),
+    p.line(4.5, 10.5, 9, 15, 2.2),
+    p.line(5.5, 10.5, 15, 10.5, 2.2),
+    p.line(15, 10.5, 19.5, 15, 2.2),
+    p.line(19.5, 15, 19.5, 18.5, 2.2),
+  ],
+  image: (p) => [
+    p.outline(3, 4, 18, 16, 3),
+    p.box(7, 8, 3, 3, 1.5),
+    p.line(5.5, 17, 10.5, 12, 2),
+    p.line(10.5, 12, 14, 15.5, 2),
+    p.line(13.5, 15, 16, 12.5, 2),
+    p.line(16, 12.5, 19, 16.5, 2),
+  ],
+  signal: (p) => [
+    p.box(3.5, 15, 3.5, 5.5, 1.5),
+    p.box(10.25, 10.5, 3.5, 10, 1.5),
+    p.box(17, 5, 3.5, 15.5, 1.5),
   ],
 };
 

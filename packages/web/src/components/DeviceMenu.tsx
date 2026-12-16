@@ -1,9 +1,11 @@
-import type { ReactNode } from 'react';
+import { useContext, type ReactNode } from 'react';
+import { MeetingInternalContext } from '@scriptechn/meet-react-core';
 import { useMediaDevices } from '../hooks/use-media-devices.js';
 import { formatMeetLabel } from '../theme.js';
 import { cx } from '../utils.js';
 import { AudioLinesIcon, CheckIcon } from './Icons.js';
 import { useMeetLabels } from './MeetUi.js';
+import { DataSaverMenuItem } from './NetworkQualityBadge.js';
 
 export type DeviceKind = 'microphone' | 'camera' | 'speaker';
 
@@ -60,15 +62,21 @@ export function DeviceMenu({
   onSelect,
   noiseSuppressionEnabled = false,
   onToggleNoiseSuppression,
+  lowDataMode,
+  onToggleLowDataMode,
 }: {
   readonly kind: 'audio' | 'video';
   readonly selected: Readonly<Record<DeviceKind, string>>;
   readonly onSelect: (kind: DeviceKind, deviceId: string) => void;
   readonly noiseSuppressionEnabled?: boolean;
   readonly onToggleNoiseSuppression?: () => void;
+  readonly lowDataMode?: boolean;
+  readonly onToggleLowDataMode?: () => void;
 }): ReactNode {
   const labels = useMeetLabels();
   const devices = useMediaDevices();
+  const internalCtx = useContext(MeetingInternalContext);
+  const showDataSaver = kind === 'video' && Boolean(onToggleLowDataMode || internalCtx);
 
   return (
     <div
@@ -136,6 +144,18 @@ export function DeviceMenu({
               <span className="meet-switch__thumb" />
             </span>
           </button>
+        </div>
+      )}
+      {showDataSaver && (
+        <div
+          role="group"
+          aria-label={labels.dataSaver}
+          className="meet-menu__group"
+        >
+          <DataSaverMenuItem
+            lowDataMode={lowDataMode}
+            onToggleLowDataMode={onToggleLowDataMode}
+          />
         </div>
       )}
     </div>

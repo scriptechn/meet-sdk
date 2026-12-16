@@ -45,6 +45,13 @@ export {
 } from './components/SidePanelDrawer.js';
 
 export {
+  DataSaverMenuItem,
+  LowDataModeBanner,
+  NetworkQualityBadge,
+  type DataSaverMenuItemProps,
+} from './components/NetworkQualityBadge.js';
+
+export {
   MeetingScreen,
   type MeetingJoinChoices,
   type MeetingScreenProps,
@@ -52,6 +59,7 @@ export {
 
 // White-label theme, brand and labels
 export {
+  arabicMeetLabels,
   clinicalLightTheme,
   createMeetTheme,
   defaultMeetLabels,
@@ -110,6 +118,7 @@ export {
   useLocalMedia,
   useMeetSelector,
   useMeeting,
+  useNetworkQuality,
   useParticipant,
   useParticipants,
   usePeerRemoteStreams,
@@ -117,6 +126,7 @@ export {
   usePluginRegistry,
   useRecording,
   useViewportLayer,
+  type ChatTypingPeer,
   type MeetingPlugin,
   type MeetingPluginContext,
   type MeetingProviderProps,
@@ -128,3 +138,8 @@ export {
   type SlotId,
   type ToolbarItemDef,
 } from '@scriptechn/meet-react-core';
+
+export type {
+  NetworkQualityLevel,
+  NetworkQualitySnapshot,
+} from '@scriptechn/meet-client-core';

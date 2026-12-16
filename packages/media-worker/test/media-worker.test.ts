@@ -6,8 +6,13 @@ import {
   type MediaNodeHeartbeat,
 } from '@scriptechn/meet-protocol';
 import {
+  DEFAULT_AUDIO_CONSUMER_PRIORITY,
+  DEFAULT_INITIAL_AVAILABLE_OUTGOING_BITRATE,
+  DEFAULT_MAX_INCOMING_BITRATE,
   DEFAULT_MEDIA_CODECS,
+  DEFAULT_VIDEO_CONSUMER_PRIORITY,
   VIDEO_ORIENTATION_HEADER_EXTENSION_URI,
+  cloneDefaultMediaCodecs,
   createEmbeddedMediaDriver,
   createRemoteMediaDriver,
   mediaNodeKey,
@@ -44,6 +49,11 @@ interface MockAudioLevelObserverHandle {
 function createMockMediasoupFactory(): {
   factory: MediasoupEngineFactory;
   createdCodecs: unknown[][];
+  createdWebRtcTransportOptions: Array<{
+    direction?: unknown;
+    initialAvailableOutgoingBitrate?: number;
+  }>;
+  maxIncomingBitrateCalls: Array<{ transportId: string; bitrate: number }>;
   keyFrameRequests: string[];
   preferredLayersCalls: Array<{ consumerId: string; spatialLayer: number; temporalLayer?: number }>;
   priorityCalls: Array<{ consumerId: string; priority: number }>;
@@ -53,6 +63,11 @@ function createMockMediasoupFactory(): {
   let seq = 0;
   const nextId = (prefix: string) => `${prefix}-${++seq}`;
   const createdCodecs: unknown[][] = [];
+  const createdWebRtcTransportOptions: Array<{
+    direction?: unknown;
+    initialAvailableOutgoingBitrate?: number;
+  }> = [];
+  const maxIncomingBitrateCalls: Array<{ transportId: string; bitrate: number }> = [];
   const keyFrameRequests: string[] = [];
   const preferredLayersCalls: Array<{
     consumerId: string;
@@ -266,12 +281,20 @@ function createMockMediasoupFactory(): {
               });
               return audioLevelObserver;
             },
-            async createWebRtcTransport() {
+            async createWebRtcTransport(opts: {
+              initialAvailableOutgoingBitrate?: number;
+              appData?: Record<string, unknown>;
+            }) {
+              createdWebRtcTransportOptions.push({
+                direction: opts?.appData?.direction,
+                initialAvailableOutgoingBitrate: opts?.initialAvailableOutgoingBitrate,
+              });
               const tEmitter = trackEmitter(new EventEmitter());
               const tObserver = trackEmitter(new EventEmitter());
               let tClosed = false;
+              const transportId = nextId('wtr');
               const transport: WebRtcTransportLike = Object.assign(tEmitter, {
-                id: nextId('wtr'),
+                id: transportId,
                 get closed() {
                   return tClosed;
                 },
@@ -282,6 +305,9 @@ function createMockMediasoupFactory(): {
                 async connect() {},
                 async restartIce() {
                   return { usernameFragment: 'ufrag2', password: 'pwd2' };
+                },
+                async setMaxIncomingBitrate(bitrate: number) {
+                  maxIncomingBitrateCalls.push({ transportId, bitrate });
                 },
                 async produce(params: {
                   kind: 'audio' | 'video';
@@ -373,6 +399,8 @@ function createMockMediasoupFactory(): {
   return {
     factory,
     createdCodecs,
+    createdWebRtcTransportOptions,
+    maxIncomingBitrateCalls,
     keyFrameRequests,
     preferredLayersCalls,
     priorityCalls,
@@ -557,7 +585,10 @@ describe('EmbeddedMediaDriver', () => {
     expect(mock.preferredLayersCalls).toEqual([
       { consumerId: consumer.id, spatialLayer: 2, temporalLayer: 1 },
     ]);
-    expect(mock.priorityCalls).toEqual([{ consumerId: consumer.id, priority: 200 }]);
+    expect(mock.priorityCalls).toEqual([
+      { consumerId: consumer.id, priority: DEFAULT_VIDEO_CONSUMER_PRIORITY },
+      { consumerId: consumer.id, priority: 200 },
+    ]);
     expect(mock.keyFrameRequests).toEqual([consumer.id]);
 
     // PlainTransport + connect
@@ -949,5 +980,158 @@ describe('RemoteMediaDriver <-> MediaWorkerNode Redis RPC', () => {
     await driver.close();
     await node.close();
     expect(node.getStats().activeListeners).toBe(0);
+  });
+});
+
+describe('Weak-network media-plane optimizations (codecs.ts + engine.ts)', () => {
+  test('DEFAULT_MEDIA_CODECS configures mono Opus FEC/DTX, VP9 profile-id 0, H264 baseline+high, VP8, 600kbps start bitrate, and recorder compatibility', () => {
+    const codecs = cloneDefaultMediaCodecs();
+    const allowedRecorderMimes = new Set(['audio/opus', 'video/VP8', 'video/VP9', 'video/H264']);
+    for (const c of codecs) {
+      expect(allowedRecorderMimes.has(c.mimeType)).toBe(true);
+    }
+
+    // Audio Opus mono voice with in-band FEC + DTX + 36kbps cap
+    const opus = codecs.find((c) => c.mimeType === 'audio/opus');
+    expect(opus).toBeDefined();
+    expect(opus?.channels).toBe(2);
+    expect(opus?.clockRate).toBe(48000);
+    expect(opus?.parameters).toEqual({
+      useinbandfec: 1,
+      usedtx: 1,
+      stereo: 0,
+      'sprop-stereo': 0,
+      maxaveragebitrate: 36000,
+      minptime: 10,
+      ptime: 20,
+    });
+
+    // Video codecs: VP9 profile-id 0 + H264 42e01f & 640032 + VP8 + VP9 profile-id 2
+    const videoCodecs = codecs.filter((c) => c.kind === 'video');
+    expect(videoCodecs.some((c) => c.mimeType === 'video/VP9' && c.parameters?.['profile-id'] === 0)).toBe(true);
+    expect(videoCodecs.some((c) => c.mimeType === 'video/VP9' && c.parameters?.['profile-id'] === 2)).toBe(true);
+    expect(
+      videoCodecs.some(
+        (c) => c.mimeType === 'video/H264' && c.parameters?.['profile-level-id'] === '42e01f',
+      ),
+    ).toBe(true);
+    expect(
+      videoCodecs.some(
+        (c) => c.mimeType === 'video/H264' && c.parameters?.['profile-level-id'] === '640032',
+      ),
+    ).toBe(true);
+    expect(videoCodecs.some((c) => c.mimeType === 'video/VP8')).toBe(true);
+
+    // Every video codec starts at conservative 600 kbps (no initial bufferbloat burst)
+    for (const vc of videoCodecs) {
+      expect(vc.parameters?.['x-google-start-bitrate']).toBe(600);
+    }
+
+    // Mutating cloned codecs must not mutate DEFAULT_MEDIA_CODECS
+    videoCodecs[0]!.parameters!['x-google-start-bitrate'] = 9999;
+    expect(DEFAULT_MEDIA_CODECS.find((c) => c.kind === 'video')?.parameters?.['x-google-start-bitrate']).toBe(600);
+  });
+
+  test('engine sets initialAvailableOutgoingBitrate=600k, applies setMaxIncomingBitrate on send transports only, and prioritizes audio consumers (255) over video (128)', async () => {
+    const mock = createMockMediasoupFactory();
+    const driver = createEmbeddedMediaDriver({
+      nodeId: 'embedded-opt',
+      numWorkers: 1,
+      engineFactory: mock.factory,
+    });
+
+    const { nodeId, routerId, rtpCapabilities } = await driver.createRouter({ roomId: 'room-opt' });
+
+    // Confirm urn:3gpp:video-orientation is intact
+    const headerExts = rtpCapabilities.headerExtensions as Array<{ uri: string }>;
+    expect(headerExts.some((h) => h.uri === VIDEO_ORIENTATION_HEADER_EXTENSION_URI)).toBe(true);
+
+    const sendTr = await driver.createWebRtcTransport({
+      nodeId,
+      routerId,
+      peerId: 'peer-sender',
+      direction: 'send',
+    });
+    const recvTr = await driver.createWebRtcTransport({
+      nodeId,
+      routerId,
+      peerId: 'peer-receiver',
+      direction: 'recv',
+    });
+
+    // Both transports get conservative 600_000 initialAvailableOutgoingBitrate
+    expect(DEFAULT_INITIAL_AVAILABLE_OUTGOING_BITRATE).toBe(600_000);
+    expect(DEFAULT_MAX_INCOMING_BITRATE).toBe(2_500_000);
+    expect(mock.createdWebRtcTransportOptions).toEqual([
+      { direction: 'send', initialAvailableOutgoingBitrate: 600_000 },
+      { direction: 'recv', initialAvailableOutgoingBitrate: 600_000 },
+    ]);
+
+    // setMaxIncomingBitrate called ONLY on the send transport with default 2.5 Mbps cap
+    expect(mock.maxIncomingBitrateCalls).toEqual([
+      { transportId: sendTr.id, bitrate: 2_500_000 },
+    ]);
+
+    // Produce audio + video, consume both on recv WebRtcTransport
+    const audioProd = await driver.produce({
+      nodeId,
+      transportId: sendTr.id,
+      kind: 'audio',
+      source: 'mic',
+      rtpParameters: {},
+    });
+    const videoProd = await driver.produce({
+      nodeId,
+      transportId: sendTr.id,
+      kind: 'video',
+      source: 'webcam',
+      rtpParameters: {},
+    });
+
+    const audioCons = await driver.consume({
+      nodeId,
+      routerId,
+      transportId: recvTr.id,
+      producerId: audioProd.producerId,
+      rtpCapabilities,
+    });
+    const videoCons = await driver.consume({
+      nodeId,
+      routerId,
+      transportId: recvTr.id,
+      producerId: videoProd.producerId,
+      rtpCapabilities,
+    });
+
+    expect(DEFAULT_AUDIO_CONSUMER_PRIORITY).toBe(255);
+    expect(DEFAULT_VIDEO_CONSUMER_PRIORITY).toBe(128);
+    expect(mock.priorityCalls).toEqual([
+      { consumerId: audioCons.id, priority: 255 },
+      { consumerId: videoCons.id, priority: 128 },
+    ]);
+
+    await driver.close();
+
+    // Also verify custom maxIncomingBitrate override
+    const mockCustom = createMockMediasoupFactory();
+    const customDriver = createEmbeddedMediaDriver({
+      nodeId: 'embedded-custom-cap',
+      numWorkers: 1,
+      maxIncomingBitrate: 1_200_000,
+      initialAvailableOutgoingBitrate: 400_000,
+      engineFactory: mockCustom.factory,
+    });
+    const r2 = await customDriver.createRouter({ roomId: 'room-custom' });
+    const sendTr2 = await customDriver.createWebRtcTransport({
+      nodeId: r2.nodeId,
+      routerId: r2.routerId,
+      peerId: 'p1',
+      direction: 'send',
+    });
+    expect(mockCustom.createdWebRtcTransportOptions[0]?.initialAvailableOutgoingBitrate).toBe(400_000);
+    expect(mockCustom.maxIncomingBitrateCalls).toEqual([
+      { transportId: sendTr2.id, bitrate: 1_200_000 },
+    ]);
+    await customDriver.close();
   });
 });

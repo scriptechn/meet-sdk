@@ -71,12 +71,12 @@ export interface MobileTileSlotExtra {
   readonly variant?: MobileVideoTileVariant;
 }
 
-export type NetworkQualityLevel = 'good' | 'fair' | 'poor' | 'unknown';
+export type TileSignalQualityLevel = 'good' | 'fair' | 'poor' | 'unknown';
 
 /**
  * Maps a mediasoup consumer score (0..10) to a concise signal quality bucket.
  */
-export function computeNetworkQualityLevel(score: number | undefined): NetworkQualityLevel {
+export function computeNetworkQualityLevel(score: number | undefined): TileSignalQualityLevel {
   if (score === undefined || Number.isNaN(score)) {
     return 'unknown';
   }
@@ -146,7 +146,7 @@ function resolveNitroVideoView(
   return cachedNitroVideoView;
 }
 
-const QUALITY_DOTS: Readonly<Record<NetworkQualityLevel, number>> = {
+const QUALITY_DOTS: Readonly<Record<TileSignalQualityLevel, number>> = {
   good: 3,
   fair: 2,
   poor: 1,
@@ -158,7 +158,7 @@ function NetworkQualityDots({
   level,
   testID,
 }: {
-  readonly level: NetworkQualityLevel;
+  readonly level: TileSignalQualityLevel;
   readonly testID: string;
 }): ReactNode {
   const styles = useStyles();

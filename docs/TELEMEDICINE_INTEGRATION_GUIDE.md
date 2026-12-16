@@ -26,12 +26,12 @@ We built a **stateless, white-label, telemedicine-grade video conferencing SDK**
 
 | Area | Implemented Capabilities |
 | --- | --- |
-| **Core Video & Audio** | Mediasoup SFU, 3-layer webcam simulcast (`180p/150k`, `360p/500k`, `720p/1.5M`, `L1T3`), viewport-adaptive layer switching + offscreen consumer pause (`0 kbps`), Opus FEC + DTX, screen sharing, automatic ICE restart on Wi-Fi↔4G switch, ephemeral HMAC `coturn` TURN/TURNS relay |
+| **Core Video & Audio** | Mediasoup SFU with mono Opus FEC+DTX (36 kbps voice cap, RTP consumer priority `255` over video `128`), `VP9 profile-id: 0` + H.264 Baseline/High + VP8, `600 kbps` anti-bufferbloat start bitrate, tuned 3-layer simulcast (`180p/15fps/100k`, `360p/24fps/450k`, `720p/30fps/1.5M`, `L1T3`) with `maintain-framerate` & `contentHint`, real-time `getStats()` + score congestion controller (`good` / `constrained` / `poor`) that sheds `r2`/`r1` layers under congestion, viewport-adaptive layer switching + offscreen pause (`0 kbps`), optional Data Saver (`setLowDataMode`), auto ICE restart, and ephemeral HMAC `coturn` TURN/TURNS |
 | **Voice & Active Speaker** | Real mediasoup `AudioLevelObserver` → Redis Pub/Sub → `useAudioLevel(peerId)` (0 re-renders on video tiles), active speaker ring + live 3-bar voice meters on Web & Mobile |
 | **Noise Suppression** | **Web:** In-browser 48 kHz `@shiguredo/rnnoise-wasm` `AudioWorklet` toggle in Pre-Join (with live mic meter) & mid-call mic menu. **Mobile:** Native C++/Rust **DeepFilterNet3** via `@scriptechn/react-native-nitro-webrtc-noise-suppression` |
-| **Layouts & Controls** | Auto / Gallery / Speaker views + Pin/Unpin tile on both Web & Mobile, waiting room / lobby admission, moderation (mute/kick/end-for-all), hand raise, reactions, encrypted chat + S3 file attachments (presigned PUT → server `HEAD` verification → presigned GET) |
+| **Layouts & Rich Chat** | Auto / Gallery / Speaker views + Pin/Unpin tile on Web & Mobile, built-in Arabic label packs (`arabicMeetLabels` / `arabicMobileMeetLabels` + full RTL), waiting room / lobby admission, moderation, WhatsApp/Telegram-grade encrypted chat (inline raster image rendering + full-screen zoom lightbox, inline audio/video playback, attachment staging + captions + `Cmd/Ctrl+V` screenshot paste, quoted replies `replyTo`, ephemeral typing indicators `chat.typing`, safe auto-linked URLs, `dir="auto"`, and S3 presigned PUT → `HEAD` verified uploads) |
 | **Mobile & CallKit** | React Native 0.88+ SwiftPM + Expo CNG config plugin, standalone `@scriptechn/meet-react-native-callkit` for iOS CallKit + PushKit (with killed-app cancellation fix `CancelledCallLedger` & `AudioSessionHandoff` to `NitroWebRTCSPI`) + Android Core Telecom & ForegroundService |
-| **Recording, STT & SOAP** | Server-enforced recording consent, `scriptechn/mediasoup-recorder:1` egress (isolated per-participant audio tracks + `composite.mp4` + `audio.m4a` + `manifest.json` + `events.jsonl` to S3), zero-diarization-error per-track STT pipeline (OpenAI / Groq / Azure OpenAI / Deepgram / Self-Hosted Whisper / custom `SttProvider`), multilingual auto-detect (Arabic + English + RTL display), post-call SOAP note synthesis + optional LLM refinement |
+| **Recording, STT & SOAP** | Server-enforced recording consent, `Video + Audio` or fast `Audio Only` (`audioOnly: true`) recording modes via `scriptechn/mediasoup-recorder:1`, immediate playback as soon as composition finishes (decoupled from transcription), zero-diarization-error per-track STT (`ElevenLabsScribeSttProvider` `scribe_v2` built in + OpenAI / Groq / Azure OpenAI / Deepgram / Self-Hosted Whisper / custom `SttProvider`), multilingual auto-detect (Arabic + English + RTL display), post-call SOAP synthesis + optional LLM refinement |
 
 ---
 
@@ -213,9 +213,9 @@ const clinicTheme = createMeetTheme({
   tokens: {
     accent: '#0f766e',
   },
-  // Set dir="rtl" and override any UI copy for Arabic locales:
+  // Set dir="rtl" and use the built-in Arabic translation pack for Arabic locales:
   // rtl: true,
-  // labels: { joinCall: 'انضمام إلى الجلسة', ... },
+  // labels: arabicMeetLabels,
 });
 
 export function ConsultationPage({ appointmentId, meetingToken, role }: Props) {
@@ -325,44 +325,29 @@ export const vitalsPlugin: MeetingPlugin = {
 
 ---
 
-### Step 4 — Plugging In a Custom Speech-to-Text Provider (e.g. ElevenLabs Scribe v2 for Arabic)
+### Step 4 — Built-In Arabic STT (`ElevenLabsScribeSttProvider`) & Custom Providers
 
-The SDK decouples STT behind a single-method `SttProvider` interface. Each participant's audio is already isolated by `mediasoup-recorder`, so speaker labels (`Doctor` vs `Patient`) are **100% deterministic with zero diarization errors**:
+`@scriptechn/meet-egress-transcription` now ships **`createElevenLabsScribeSttProvider`** (`scribe_v2`, top-tier Arabic dialects + medical keyterm prompting) right out of the box alongside OpenAI / Groq / Azure OpenAI / Deepgram / Self-Hosted Whisper. Each participant's audio is already isolated by `mediasoup-recorder`, so speaker labels (`Doctor` vs `Patient`) are **100% deterministic with zero diarization errors**:
 
 ```ts
-import type { SttProvider, SttTrackInput } from '@scriptechn/meet-protocol';
+import {
+  createElevenLabsScribeSttProvider,
+  createTranscriptionPipeline,
+} from '@scriptechn/meet-egress-transcription';
 
-export function createElevenLabsScribeProvider(apiKey: string): SttProvider {
-  return {
-    name: 'elevenlabs-scribe-v2',
-    async transcribeTrack(input: SttTrackInput) {
-      const form = new FormData();
-      form.append('model_id', 'scribe_v2');
-      form.append('file', new Blob([input.audioBytes], { type: input.mimeType }), `${input.peerId}.m4a`);
-      if (input.languageHint && input.languageHint !== 'auto') {
-        form.append('language_code', input.languageHint);
-      }
-
-      const res = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
-        method: 'POST',
-        headers: { 'xi-api-key': apiKey },
-        body: form,
-      });
-      if (!res.ok) throw new Error(`ElevenLabs STT HTTP ${res.status}`);
-      const data = await res.json();
-
-      return [{
-        startMs: 0,
-        endMs: Math.round((data.words?.at(-1)?.end ?? 0) * 1000),
-        text: data.text?.trim() ?? '',
-        language: data.language_code,
-      }];
-    },
-  };
-}
+const transcription = createTranscriptionPipeline({
+  sttProvider: createElevenLabsScribeSttProvider({
+    apiKey: process.env.ELEVENLABS_API_KEY!,
+    modelId: 'scribe_v2',
+    keyterms: ['Lisinopril', 'Metformin', 'ECG', 'HbA1c'], // Optional clinical vocabulary boost
+  }),
+  // Leave undefined for automatic Arabic / English detection, or pass 'ar' / 'en'
+  defaultLanguageHint: process.env.STT_LANGUAGE_HINT || undefined,
+});
 ```
 
-Or use any **OpenAI-compatible** endpoint with **zero code** via env vars:
+Zero-code env config in `deploy/.env`:
+- **ElevenLabs Scribe v2 (highest priority):** `ELEVENLABS_API_KEY=...`, `ELEVENLABS_MODEL=scribe_v2`, optional `ELEVENLABS_KEYTERMS=Lisinopril,Metformin`
 - **OpenAI:** `OPENAI_API_KEY=...`, `WHISPER_BASE_URL=https://api.openai.com/v1`, `WHISPER_MODEL=gpt-4o-transcribe`
 - **Groq:** `OPENAI_API_KEY=gsk_...`, `WHISPER_BASE_URL=https://api.groq.com/openai/v1`, `WHISPER_MODEL=whisper-large-v3-turbo`
 - **Azure OpenAI (e.g. UAE North):** pass `baseUrl`, `apiVersion`, and `useAzureApiKeyHeader: true` to `createOpenAIWhisperSttProvider(...)`

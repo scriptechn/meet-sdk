@@ -15,6 +15,7 @@ import {
 
 export {
   DEFAULT_MOBILE_MEET_LABELS,
+  arabicMobileMeetLabels,
   mergeMobileMeetLabels,
   type MobileMeetLabels,
 } from './labels.js';

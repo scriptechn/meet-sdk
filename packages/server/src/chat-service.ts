@@ -5,6 +5,7 @@ import {
   sanitizeFileName,
   type AttachmentDescriptor,
   type ChatMessage,
+  type ChatReplyPreview,
   type ParticipantSnapshot,
   type PresignedDownloadResult,
   type PresignedUploadResult,
@@ -125,6 +126,7 @@ export class ChatService {
     participant: ParticipantSnapshot;
     text?: string;
     attachmentIds?: string[];
+    replyTo?: ChatReplyPreview;
     clientMessageId?: string;
   }): Promise<ChatMessage> {
     const uniqueAttachmentIds = params.attachmentIds
@@ -229,6 +231,7 @@ export class ChatService {
       senderDisplayName: params.participant.displayName,
       ...(params.text !== undefined ? { text: params.text } : {}),
       attachments,
+      ...(params.replyTo !== undefined ? { replyTo: params.replyTo } : {}),
       createdAt: Date.now(),
       ...(params.clientMessageId !== undefined
         ? { clientMessageId: params.clientMessageId }

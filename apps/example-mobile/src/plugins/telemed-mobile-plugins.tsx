@@ -567,10 +567,24 @@ export interface VisitTranscriptLine {
   readonly text: string;
 }
 
+export interface VisitRecordingItem {
+  readonly id: string;
+  readonly label: string;
+  readonly fileName: string;
+  readonly kind: 'video' | 'audio' | 'file';
+  readonly mimeType?: string;
+  readonly durationMs?: number;
+  readonly size?: number;
+  readonly url: string | null;
+  readonly audioUrl?: string | null;
+  readonly status?: string;
+}
+
 export interface LiveVisitSummarySnapshot {
   readonly status: VisitSummaryStatus;
   readonly soap: VisitSoapNote | null;
   readonly transcriptLines: readonly VisitTranscriptLine[];
+  readonly recordings: readonly VisitRecordingItem[];
   readonly recordingUrl: string | null;
   readonly errorMessage: string | null;
 }
@@ -608,6 +622,123 @@ export function isSafeHttpsUrl(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Validates that a recording URL is safe to open on mobile: allows `https:`, relative
+ * `/api/...` resolved against a safe `apiBaseUrl`, and local dev `http://localhost` / `127.0.0.1`.
+ */
+export function resolveSafeRecordingUrl(
+  rawUrl: string | null | undefined,
+  apiBaseUrl: string,
+): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  const candidate = trimmed.startsWith('/api/')
+    ? `${apiBaseUrl.trim().replace(/\/+$/, '')}${trimmed}`
+    : trimmed;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'https:') return parsed.toString();
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function formatRecordingDuration(durationMs: number | undefined): string | null {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs <= 0) {
+    return null;
+  }
+  const totalSeconds = Math.floor(durationMs / 1000);
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatRecordingSize(bytes: number | undefined): string | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return null;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function detectRecordingKind(
+  kindRaw: string | null,
+  mimeType: string | null,
+  fileName: string,
+): 'video' | 'audio' | 'file' {
+  const mime = (mimeType ?? '').toLowerCase();
+  const lower = fileName.toLowerCase();
+  if (
+    mime.startsWith('video/') ||
+    /\.(mp4|webm|mkv|mov)$/.test(lower) ||
+    kindRaw === 'video' ||
+    kindRaw === 'composite'
+  ) {
+    return 'video';
+  }
+  if (
+    mime.startsWith('audio/') ||
+    /\.(m4a|mp3|wav|ogg|opus|aac|flac)$/.test(lower) ||
+    kindRaw === 'audio'
+  ) {
+    return 'audio';
+  }
+  return 'file';
+}
+
+function extractRecordings(rawList: unknown): readonly VisitRecordingItem[] {
+  if (!Array.isArray(rawList)) return [];
+  const items: VisitRecordingItem[] = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const rec = asRecord(rawList[i]);
+    if (!rec) continue;
+    const url = firstString(rec.url, rec.downloadUrl, rec.compositeUrl, rec.audioUrl);
+    const audioUrl = firstString(rec.audioUrl);
+    const key = firstString(rec.key, rec.compositeKey, rec.mixedAudioKey, rec.audioKey);
+    const keyLeaf = key ? key.split('/').pop() ?? null : null;
+    const fileName =
+      firstString(rec.fileName, rec.name, keyLeaf) ?? `recording-${i + 1}`;
+    const mimeType = firstString(rec.mimeType, rec.contentType);
+    const kind = detectRecordingKind(firstString(rec.kind), mimeType, fileName);
+    const label =
+      firstString(rec.label) ??
+      (kind === 'video'
+        ? 'Consultation Video Recording'
+        : kind === 'audio'
+          ? 'Consultation Audio Recording'
+          : fileName);
+    const id = firstString(rec.id, rec.recordingId, key) ?? `rec-${i}`;
+    const durationMs =
+      typeof rec.durationMs === 'number' && Number.isFinite(rec.durationMs)
+        ? rec.durationMs
+        : undefined;
+    const rawSize = typeof rec.size === 'number' ? rec.size : rec.sizeBytes;
+    const size = typeof rawSize === 'number' && Number.isFinite(rawSize) ? rawSize : undefined;
+    const status = firstString(rec.status) ?? undefined;
+
+    items.push({
+      id,
+      label,
+      fileName,
+      kind,
+      ...(mimeType ? { mimeType } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(size !== undefined ? { size } : {}),
+      url,
+      ...(audioUrl ? { audioUrl } : {}),
+      ...(status ? { status } : {}),
+    });
+  }
+  return items;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -716,6 +847,8 @@ export function parseVisitSummaryResponse(raw: unknown): LiveVisitSummarySnapsho
     asRecord(summaryObj?.transcript)?.segments;
   const transcriptLines = extractTranscriptLines(rawSegments, fullText);
 
+  const recordings = extractRecordings(root?.recordings ?? summaryObj?.recordings);
+
   const recordingUrl = firstString(
     root?.recordingUrl,
     recordingObj?.downloadUrl,
@@ -727,14 +860,21 @@ export function parseVisitSummaryResponse(raw: unknown): LiveVisitSummarySnapsho
     summaryObj?.recordingUrl,
     summaryObj?.recordingDownloadUrl,
     summaryObj?.artifactUrl,
+    recordings[0]?.url,
   );
 
-  const errorMessage = firstString(root?.error, root?.errorMessage, summaryObj?.error);
+  const errorMessage = firstString(
+    root?.error,
+    root?.errorMessage,
+    root?.failReason,
+    summaryObj?.error,
+  );
 
   return {
     status,
     soap,
     transcriptLines,
+    recordings,
     recordingUrl,
     errorMessage,
   };
@@ -801,7 +941,7 @@ export function createVisitSummaryPlugin(options: {
     const [pollTimedOut, setPollTimedOut] = useState(false);
     const [pollCycle, setPollCycle] = useState(0);
     const [transcriptOpen, setTranscriptOpen] = useState(false);
-    const [openingRecording, setOpeningRecording] = useState(false);
+    const [openingRecordingId, setOpeningRecordingId] = useState<string | null>(null);
     const [recordingError, setRecordingError] = useState<string | null>(null);
     const ctxRef = useRef(ctx);
     ctxRef.current = ctx;
@@ -861,6 +1001,7 @@ export function createVisitSummaryPlugin(options: {
                 status: 'transcribing',
                 soap: null,
                 transcriptLines: [],
+                recordings: [],
                 recordingUrl: null,
                 errorMessage: null,
               });
@@ -871,6 +1012,7 @@ export function createVisitSummaryPlugin(options: {
                 status: 'idle',
                 soap: null,
                 transcriptLines: [],
+                recordings: [],
                 recordingUrl: null,
                 errorMessage: null,
               });
@@ -918,25 +1060,31 @@ export function createVisitSummaryPlugin(options: {
     const isProcessing =
       Boolean(apiBaseUrl) &&
       (loading || (liveData !== null && PROCESSING_STATUSES.has(liveData.status)));
-    const safeRecordingUrl =
-      liveData?.recordingUrl && isSafeHttpsUrl(liveData.recordingUrl)
-        ? liveData.recordingUrl
-        : null;
+    const playableRecordings = (liveData?.recordings ?? [])
+      .map((item) => ({
+        item,
+        safeUrl: resolveSafeRecordingUrl(item.url, apiBaseUrl),
+      }))
+      .filter(
+        (entry): entry is { readonly item: VisitRecordingItem; readonly safeUrl: string } =>
+          entry.safeUrl !== null,
+      );
+    const safeRecordingUrl = resolveSafeRecordingUrl(liveData?.recordingUrl, apiBaseUrl);
 
-    const handleOpenRecording = async () => {
-      const targetUrl = liveData?.recordingUrl;
-      if (!targetUrl || !isSafeHttpsUrl(targetUrl)) {
+    const handleOpenRecordingUrl = async (targetUrl: string | null, itemId: string) => {
+      const safeUrl = resolveSafeRecordingUrl(targetUrl, apiBaseUrl);
+      if (!safeUrl) {
         setRecordingError('Blocked unsafe recording link. Only HTTPS URLs are allowed.');
         return;
       }
-      setOpeningRecording(true);
+      setOpeningRecordingId(itemId);
       setRecordingError(null);
       try {
         const linking = primitives.Linking;
         if (linking?.openURL) {
-          await linking.openURL(targetUrl);
+          await linking.openURL(safeUrl);
         } else {
-          const opened = await openExternalUrl(targetUrl);
+          const opened = await openExternalUrl(safeUrl);
           if (!opened) {
             setRecordingError('Unable to open recording on this device.');
           }
@@ -944,7 +1092,7 @@ export function createVisitSummaryPlugin(options: {
       } catch {
         setRecordingError('Could not open the recording link. Try again.');
       } finally {
-        setOpeningRecording(false);
+        setOpeningRecordingId(null);
       }
     };
 
@@ -1067,15 +1215,65 @@ export function createVisitSummaryPlugin(options: {
               </View>
             )}
 
-            {safeRecordingUrl && (
-              <View style={styles.section}>
-                <Button
-                  tone="secondary"
-                  label={openingRecording ? 'Opening recording…' : 'Open Recording'}
-                  disabled={openingRecording}
-                  onPress={() => void handleOpenRecording()}
-                  testID="telemed-open-recording-btn"
-                />
+            {/* Recordings become playable/openable immediately — even while status === 'transcribing'. */}
+            {playableRecordings.length > 0 ? (
+              <View style={styles.section} testID="telemed-recordings-section">
+                <Text style={styles.sectionTitle}>Visit recordings</Text>
+                <View style={styles.group}>
+                  {playableRecordings.map(({ item, safeUrl }, index) => {
+                    const opening = openingRecordingId === item.id;
+                    const meta = [
+                      item.kind === 'video' ? 'Video' : item.kind === 'audio' ? 'Audio' : 'Recording',
+                      formatRecordingDuration(item.durationMs),
+                      formatRecordingSize(item.size),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    return (
+                      <View
+                        key={item.id}
+                        style={[
+                          styles.groupRow,
+                          styles.recordingRow,
+                          index > 0 && styles.groupDivider,
+                        ]}
+                        testID={`telemed-recording-item-${item.id}`}
+                      >
+                        <View style={styles.recordingIcon}>
+                          <MeetIcon
+                            name={
+                              item.kind === 'video'
+                                ? 'camera'
+                                : item.kind === 'audio'
+                                  ? 'speaker'
+                                  : 'file'
+                            }
+                            size={18}
+                            color={tokens.colors.accentText}
+                          />
+                        </View>
+                        <View style={styles.grow}>
+                          <Text style={styles.rowTitle} numberOfLines={1}>
+                            {item.label}
+                          </Text>
+                          {meta !== '' && <Text style={styles.rowDetail}>{meta}</Text>}
+                        </View>
+                        <Pressable
+                          disabled={opening}
+                          onPress={() => void handleOpenRecordingUrl(safeUrl, item.id)}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Play or open ${item.label}`}
+                          testID={`telemed-recording-open-${item.id}`}
+                          style={({ pressed }) => [styles.inlineBtn, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.inlineBtnText}>
+                            {opening ? 'Opening…' : 'Play'}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    );
+                  })}
+                </View>
                 {recordingError && (
                   <Text
                     style={[styles.rowDetail, styles.statusTextFailed]}
@@ -1085,6 +1283,28 @@ export function createVisitSummaryPlugin(options: {
                   </Text>
                 )}
               </View>
+            ) : (
+              safeRecordingUrl && (
+                <View style={styles.section}>
+                  <Button
+                    tone="secondary"
+                    label={
+                      openingRecordingId === 'legacy' ? 'Opening recording…' : 'Open Recording'
+                    }
+                    disabled={openingRecordingId === 'legacy'}
+                    onPress={() => void handleOpenRecordingUrl(safeRecordingUrl, 'legacy')}
+                    testID="telemed-open-recording-btn"
+                  />
+                  {recordingError && (
+                    <Text
+                      style={[styles.rowDetail, styles.statusTextFailed]}
+                      testID="telemed-recording-error"
+                    >
+                      {recordingError}
+                    </Text>
+                  )}
+                </View>
+              )
             )}
           </View>
         )}
@@ -1285,4 +1505,13 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
   transcriptToggleText: { ...typography.label, color: colors.accentText },
   transcriptSpeaker: { ...typography.label, color: colors.textMuted, marginBottom: 2 },
   transcriptDoctor: { color: colors.accentText },
+  recordingRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  recordingIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: radii.small,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.accentSoft,
+  },
 }));

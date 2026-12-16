@@ -46,6 +46,14 @@ export const ProducerSummarySchema = z.object({
 });
 export type ProducerSummary = z.infer<typeof ProducerSummarySchema>;
 
+export const ChatReplyPreviewSchema = z.object({
+  messageId: z.string().min(1).max(128),
+  senderDisplayName: z.string().min(1).max(128),
+  textPreview: z.string().max(240).optional(),
+  attachmentCount: z.number().int().min(0).max(20).optional(),
+});
+export type ChatReplyPreview = z.infer<typeof ChatReplyPreviewSchema>;
+
 export const ChatMessageSchema = z.object({
   messageId: z.string(),
   roomId: z.string(),
@@ -54,6 +62,7 @@ export const ChatMessageSchema = z.object({
   senderDisplayName: z.string(),
   text: z.string().max(10_000).optional(),
   attachments: z.array(AttachmentDescriptorSchema).max(10).default([]),
+  replyTo: ChatReplyPreviewSchema.optional(),
   createdAt: z.number().int(),
   clientMessageId: z.string().max(128).optional(),
 });
@@ -96,6 +105,7 @@ export const ServerEventNameSchema = z.enum([
   'media.producerClosed',
   'media.producerPaused',
   'media.producerResumed',
+  'media.producerScore',
   'media.consumerClosed',
   'media.consumerPaused',
   'media.consumerResumed',
@@ -107,6 +117,7 @@ export const ServerEventNameSchema = z.enum([
   'moderator.videoStopped',
   'moderator.kicked',
   'chat.message',
+  'chat.typing',
   'plugin.message',
   'recording.consentRequired',
   'recording.statusChanged',
@@ -207,12 +218,26 @@ export const ChatRequestUploadPayloadSchema = z.object({
   sha256: z.string().length(64).optional(),
 });
 
+export const ChatPlaintextPayloadSchema = z.object({
+  text: z.string().max(10_000).optional(),
+  attachmentIds: z.array(z.string().min(1).max(128)).max(10).optional(),
+  clientMessageId: z.string().max(128).optional(),
+  replyTo: ChatReplyPreviewSchema.optional(),
+});
+export type ChatPlaintextPayload = z.infer<typeof ChatPlaintextPayloadSchema>;
+
 export const ChatSendPayloadSchema = z.object({
   text: z.string().max(10_000).optional(),
   attachmentIds: z.array(z.string().min(1).max(128)).max(10).optional(),
   clientMessageId: z.string().max(128).optional(),
+  replyTo: ChatReplyPreviewSchema.optional(),
   envelope: EncryptedEnvelopeSchema.optional(),
 });
+
+export const ChatTypingPayloadSchema = z.object({
+  isTyping: z.boolean(),
+});
+export type ChatTypingPayload = z.infer<typeof ChatTypingPayloadSchema>;
 
 export const ChatGetHistoryPayloadSchema = z.object({
   limit: z.number().int().min(1).max(200).default(100),
@@ -309,6 +334,15 @@ export const ActiveSpeakerEventSchema = z.object({
   levels: z.record(z.number().min(0).max(1)).optional(),
 });
 export type ActiveSpeakerEvent = z.infer<typeof ActiveSpeakerEventSchema>;
+
+export const ChatTypingEventSchema = z.object({
+  peerId: z.string(),
+  participantId: z.string().optional(),
+  displayName: z.string(),
+  isTyping: z.boolean(),
+  timestamp: z.number(),
+});
+export type ChatTypingEvent = z.infer<typeof ChatTypingEventSchema>;
 
 // --- Media Worker Redis RPC Protocol (Control Plane <-> Media Worker) ---
 

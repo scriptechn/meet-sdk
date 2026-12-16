@@ -65,6 +65,35 @@ function resolveChatCompletionsUrl(baseUrl?: string): string {
   return `${base}/v1/chat/completions`;
 }
 
+function resolveKeyUnderPrefix(prefix: string, fileName: string): string {
+  const cleanPrefix = prefix.replace(/^\/+|\/+$/g, '');
+  const cleanFile = fileName.replace(/^\/+/, '');
+  if (!cleanPrefix) return cleanFile;
+  if (cleanFile === cleanPrefix || cleanFile.startsWith(`${cleanPrefix}/`)) {
+    return cleanFile;
+  }
+  return `${cleanPrefix}/${cleanFile}`;
+}
+
+function findArtifactKey(
+  artifacts: readonly string[] | undefined,
+  prefix: string,
+  candidates: readonly string[],
+): string | undefined {
+  if (!Array.isArray(artifacts) || artifacts.length === 0) return undefined;
+  for (const candidate of candidates) {
+    const lowerCandidate = candidate.toLowerCase();
+    const matched = artifacts.find((entry) => {
+      const lower = entry.trim().toLowerCase();
+      return lower === lowerCandidate || lower.endsWith(`/${lowerCandidate}`);
+    });
+    if (matched) {
+      return resolveKeyUnderPrefix(prefix, matched.trim());
+    }
+  }
+  return undefined;
+}
+
 function createSeededVisit(visitId: string): VisitRecord {
   if (visitId === 'visit-102') {
     return {
@@ -442,28 +471,43 @@ export class VisitsService implements MeetingAuthProvider {
     this.visitIdByRecordingId.set(record.recordingId, record.visitId);
     const list = this.recordingsByVisit.get(record.visitId) ?? [];
     const idx = list.findIndex((r) => r.recordingId === record.recordingId);
+    const normalizedAudioKey = record.mixedAudioKey ?? record.audioKey;
+    const normalizedRecord: VisitRecordingRecord = {
+      ...record,
+      ...(normalizedAudioKey
+        ? { mixedAudioKey: normalizedAudioKey, audioKey: normalizedAudioKey }
+        : {}),
+    };
     if (idx >= 0) {
       const prev = list[idx]!;
+      const mergedAudioKey =
+        normalizedRecord.mixedAudioKey ??
+        normalizedRecord.audioKey ??
+        prev.mixedAudioKey ??
+        prev.audioKey;
       const merged: VisitRecordingRecord = {
         ...prev,
-        ...record,
-        prefix: record.prefix || prev.prefix,
-        compositeKey: record.compositeKey ?? prev.compositeKey,
-        mixedAudioKey: record.mixedAudioKey ?? prev.mixedAudioKey,
-        thumbnailKey: record.thumbnailKey ?? prev.thumbnailKey,
-        manifestKey: record.manifestKey ?? prev.manifestKey,
-        eventsKey: record.eventsKey ?? prev.eventsKey,
-        transcriptKey: record.transcriptKey ?? prev.transcriptKey,
-        durationMs: record.durationMs ?? prev.durationMs,
-        completedAt: record.completedAt ?? prev.completedAt,
+        ...normalizedRecord,
+        prefix: normalizedRecord.prefix || prev.prefix,
+        compositeKey: normalizedRecord.compositeKey ?? prev.compositeKey,
+        ...(mergedAudioKey
+          ? { mixedAudioKey: mergedAudioKey, audioKey: mergedAudioKey }
+          : {}),
+        thumbnailKey: normalizedRecord.thumbnailKey ?? prev.thumbnailKey,
+        manifestKey: normalizedRecord.manifestKey ?? prev.manifestKey,
+        eventsKey: normalizedRecord.eventsKey ?? prev.eventsKey,
+        transcriptKey: normalizedRecord.transcriptKey ?? prev.transcriptKey,
+        durationMs: normalizedRecord.durationMs ?? prev.durationMs,
+        sizeBytes: normalizedRecord.sizeBytes ?? prev.sizeBytes,
+        completedAt: normalizedRecord.completedAt ?? prev.completedAt,
       };
       list[idx] = merged;
       this.recordingsByVisit.set(record.visitId, list);
       return merged;
     }
-    list.unshift(record);
+    list.unshift(normalizedRecord);
     this.recordingsByVisit.set(record.visitId, list);
-    return record;
+    return normalizedRecord;
   }
 
   onRecordingStarted(visitId: string, recordingId: string, prefix = '', startedAt = Date.now()): void {
@@ -491,6 +535,13 @@ export class VisitsService implements MeetingAuthProvider {
     const visitId = this.resolveVisitId(input.roomId, input.recordingId);
     if (!visitId) return;
     const visit = this.getOrCreateVisit(visitId);
+    const existing = (this.recordingsByVisit.get(visit.visitId) ?? []).find(
+      (r) => r.recordingId === input.recordingId,
+    );
+    if (existing?.status === 'ready') {
+      // Never regress an already-composed ready recording back to 'composing'
+      return;
+    }
     this.recordingStatusByVisit.set(visit.visitId, 'composing');
     this.upsertRecordingRecord({
       recordingId: input.recordingId,
@@ -505,33 +556,103 @@ export class VisitsService implements MeetingAuthProvider {
   }
 
   onRecordingComplete(
-    artifact: RecordingArtifact,
+    artifact: RecordingArtifact & { audioKey?: string; sizeBytes?: number },
     options?: { expectingTranscription?: boolean },
   ): VisitRecordingRecord | null {
     const visitId = this.resolveVisitId(artifact.roomId, artifact.recordingId);
     if (!visitId) return null;
     const visit = this.getOrCreateVisit(visitId);
     const expectingTranscription = options?.expectingTranscription ?? true;
-    const nextStatus: Exclude<VisitRecordingStatus, 'idle'> = expectingTranscription
-      ? 'transcribing'
-      : 'ready';
+    const existingSummary = this.summariesByVisit.get(visit.visitId);
+    const alreadyTranscribedThisRecording =
+      existingSummary?.recordingId === artifact.recordingId;
+    const visitStatus: Exclude<VisitRecordingStatus, 'idle'> =
+      expectingTranscription && !alreadyTranscribedThisRecording
+        ? 'transcribing'
+        : 'ready';
 
     this.recordingFailureByVisit.delete(visit.visitId);
-    this.recordingStatusByVisit.set(visit.visitId, nextStatus);
+    this.recordingStatusByVisit.set(visit.visitId, visitStatus);
 
+    const compositeKey =
+      artifact.compositeKey?.trim() ||
+      findArtifactKey(artifact.artifacts, artifact.prefix, ['composite.mp4']);
+    const resolvedAudioKey =
+      artifact.mixedAudioKey?.trim() ||
+      artifact.audioKey?.trim() ||
+      findArtifactKey(artifact.artifacts, artifact.prefix, [
+        'audio.m4a',
+        'mixed_audio.m4a',
+        'audio.ogg',
+        'audio.webm',
+      ]);
+    const thumbnailKey =
+      artifact.thumbnailKey?.trim() ||
+      findArtifactKey(artifact.artifacts, artifact.prefix, ['thumbnail.jpg', 'thumbnail.png']);
+    const manifestKey =
+      artifact.manifestKey?.trim() ||
+      findArtifactKey(artifact.artifacts, artifact.prefix, ['manifest.json']);
+    const eventsKey =
+      artifact.eventsKey?.trim() ||
+      findArtifactKey(artifact.artifacts, artifact.prefix, ['events.jsonl']);
+
+    // Recording playback is decoupled from transcription: mark the recording itself
+    // immediately `'ready'` so clients can play/download composite.mp4 or audio.m4a
+    // while the visit summary status is still `'transcribing'`.
     return this.upsertRecordingRecord({
       recordingId: artifact.recordingId,
       visitId: visit.visitId,
-      status: nextStatus,
+      status: 'ready',
       prefix: artifact.prefix,
       startedAt: artifact.startedAt,
       completedAt: artifact.completedAt ?? Date.now(),
       ...(artifact.durationMs !== undefined ? { durationMs: artifact.durationMs } : {}),
-      ...(artifact.compositeKey ? { compositeKey: artifact.compositeKey } : {}),
-      ...(artifact.mixedAudioKey ? { mixedAudioKey: artifact.mixedAudioKey } : {}),
-      ...(artifact.thumbnailKey ? { thumbnailKey: artifact.thumbnailKey } : {}),
-      ...(artifact.manifestKey ? { manifestKey: artifact.manifestKey } : {}),
-      ...(artifact.eventsKey ? { eventsKey: artifact.eventsKey } : {}),
+      ...(artifact.sizeBytes !== undefined ? { sizeBytes: artifact.sizeBytes } : {}),
+      ...(compositeKey ? { compositeKey } : {}),
+      ...(resolvedAudioKey ? { mixedAudioKey: resolvedAudioKey, audioKey: resolvedAudioKey } : {}),
+      ...(thumbnailKey ? { thumbnailKey } : {}),
+      ...(manifestKey ? { manifestKey } : {}),
+      ...(eventsKey ? { eventsKey } : {}),
+    });
+  }
+
+  onTranscriptionFailed(
+    artifact: Pick<RecordingArtifact, 'recordingId'> & {
+      roomId?: string;
+      prefix?: string;
+      startedAt?: number;
+      completedAt?: number;
+      failReason?: string;
+    },
+  ): void {
+    const visitId = this.resolveVisitId(artifact.roomId, artifact.recordingId);
+    if (!visitId) return;
+    const visit = this.getOrCreateVisit(visitId);
+    const reason = artifact.failReason?.trim() || 'Transcription failed';
+
+    this.recordingFailureByVisit.set(visit.visitId, reason);
+    this.recordingStatusByVisit.set(visit.visitId, 'failed');
+
+    // Keep an already-ready recording playable/downloadable even if STT fails.
+    const existing = (this.recordingsByVisit.get(visit.visitId) ?? []).find(
+      (r) => r.recordingId === artifact.recordingId,
+    );
+    if (
+      existing &&
+      existing.status === 'ready' &&
+      (existing.compositeKey || existing.mixedAudioKey || existing.audioKey)
+    ) {
+      return;
+    }
+
+    this.upsertRecordingRecord({
+      recordingId: artifact.recordingId,
+      visitId: visit.visitId,
+      status: 'failed',
+      prefix: artifact.prefix ?? '',
+      startedAt: artifact.startedAt ?? Date.now(),
+      completedAt: artifact.completedAt ?? Date.now(),
+      failReason: reason,
     });
   }
 

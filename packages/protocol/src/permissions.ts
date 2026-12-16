@@ -55,6 +55,7 @@ export const ClientActionSchema = z.enum([
   'chat.keyExchange',
   'chat.requestUpload',
   'chat.send',
+  'chat.typing',
   'chat.getHistory',
   'chat.requestDownload',
 
@@ -115,6 +116,7 @@ export const ACTION_POLICY: Record<ClientAction, ActionPolicyRule> = {
   'chat.keyExchange': { kind: 'member' },
   'chat.requestUpload': { kind: 'permission', permission: 'chat:file' },
   'chat.send': { kind: 'permission', permission: 'chat:send' },
+  'chat.typing': { kind: 'permission', permission: 'chat:send' },
   'chat.getHistory': { kind: 'member' },
   'chat.requestDownload': { kind: 'member' },
 

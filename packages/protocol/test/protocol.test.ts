@@ -2,8 +2,15 @@ import { describe, expect, test } from 'bun:test';
 import {
   ACTION_POLICY,
   ActiveSpeakerEventSchema,
+  ChatMessageSchema,
+  ChatPlaintextPayloadSchema,
+  ChatReplyPreviewSchema,
+  ChatSendPayloadSchema,
+  ChatTypingEventSchema,
+  ChatTypingPayloadSchema,
   ClientActionSchema,
   DEFAULT_UPLOAD_POLICY,
+  ServerEventNameSchema,
   decryptEnvelope,
   deriveSessionAesKey,
   encryptEnvelope,
@@ -147,5 +154,101 @@ describe('ActiveSpeakerEventSchema', () => {
         levels: { 'peer-1': 1.5 },
       }).success,
     ).toBe(false);
+  });
+});
+
+describe('Rich chat wire protocol (replyTo + chat.typing)', () => {
+  test('chat.typing requires chat:send permission and joined state', () => {
+    expect(ClientActionSchema.options).toContain('chat.typing');
+    expect(ServerEventNameSchema.options).toContain('chat.typing');
+    expect(ServerEventNameSchema.options).toContain('media.producerScore');
+    expect(ACTION_POLICY['chat.typing']).toEqual({ kind: 'permission', permission: 'chat:send' });
+
+    expect(
+      isActionAuthorized({
+        action: 'chat.typing',
+        state: 'joined',
+        permissions: ['chat:send'],
+      }).allowed,
+    ).toBe(true);
+
+    expect(
+      isActionAuthorized({
+        action: 'chat.typing',
+        state: 'joined',
+        permissions: ['media:audio'],
+      }).allowed,
+    ).toBe(false);
+
+    expect(
+      isActionAuthorized({
+        action: 'chat.typing',
+        state: 'lobby',
+        permissions: ['chat:send'],
+      }).allowed,
+    ).toBe(false);
+  });
+
+  test('validates ChatReplyPreview, optional replyTo on messages/payloads, and ChatTyping schemas', () => {
+    const replyPreview = ChatReplyPreviewSchema.parse({
+      messageId: 'msg-100',
+      senderDisplayName: 'Dr. Ada',
+      textPreview: 'Please take 500mg twice daily',
+      attachmentCount: 1,
+    });
+    expect(replyPreview.messageId).toBe('msg-100');
+
+    // Backwards-compatible message without replyTo
+    const legacyMsg = ChatMessageSchema.parse({
+      messageId: 'msg-1',
+      roomId: 'room-1',
+      senderPeerId: 'peer-1',
+      senderParticipantId: 'user-1',
+      senderDisplayName: 'Dr. Ada',
+      text: 'Hello',
+      createdAt: 1700000000000,
+    });
+    expect(legacyMsg.replyTo).toBeUndefined();
+
+    // Rich message with replyTo
+    const replyMsg = ChatMessageSchema.parse({
+      messageId: 'msg-2',
+      roomId: 'room-1',
+      senderPeerId: 'peer-2',
+      senderParticipantId: 'user-2',
+      senderDisplayName: 'Patient Sam',
+      text: 'Got it, thanks!',
+      replyTo: replyPreview,
+      createdAt: 1700000001000,
+    });
+    expect(replyMsg.replyTo).toEqual(replyPreview);
+
+    expect(
+      ChatSendPayloadSchema.parse({ text: 'Reply', replyTo: replyPreview }).replyTo,
+    ).toEqual(replyPreview);
+    expect(
+      ChatPlaintextPayloadSchema.parse({ text: 'Reply', replyTo: replyPreview }).replyTo,
+    ).toEqual(replyPreview);
+
+    // Rejects overly long textPreview (> 240 chars)
+    expect(
+      ChatReplyPreviewSchema.safeParse({
+        messageId: 'msg-1',
+        senderDisplayName: 'Dr. Ada',
+        textPreview: 'a'.repeat(241),
+      }).success,
+    ).toBe(false);
+
+    expect(ChatTypingPayloadSchema.parse({ isTyping: true })).toEqual({ isTyping: true });
+    expect(ChatTypingPayloadSchema.safeParse({ isTyping: 'yes' }).success).toBe(false);
+
+    const typingEvt = ChatTypingEventSchema.parse({
+      peerId: 'peer-2',
+      participantId: 'user-2',
+      displayName: 'Patient Sam',
+      isTyping: true,
+      timestamp: 1700000002000,
+    });
+    expect(typingEvt.isTyping).toBe(true);
   });
 });

@@ -32,6 +32,7 @@ import {
   runBeforeJoinGuards,
   runBeforeRecordingStartGuards,
   type GuardEvaluationResult,
+  type MeetingCommands,
   type MeetingPlugin,
   type MeetingPluginCommands,
   type MeetingPluginContext,
@@ -85,6 +86,8 @@ export function shallowEqual<T>(a: T, b: T): boolean {
   }
   return true;
 }
+
+export type { MeetingCommands };
 
 export interface MeetingInternalContextValue {
   readonly client: MeetClient;

@@ -100,9 +100,11 @@ export interface VisitRecordingRecord {
   readonly startedAt: number;
   readonly completedAt?: number;
   readonly durationMs?: number;
+  readonly sizeBytes?: number;
   readonly failReason?: string;
   readonly compositeKey?: string;
   readonly mixedAudioKey?: string;
+  readonly audioKey?: string;
   readonly thumbnailKey?: string;
   readonly manifestKey?: string;
   readonly eventsKey?: string;
@@ -116,6 +118,7 @@ export interface VisitRecordingWithUrls extends VisitRecordingRecord {
   readonly key?: string;
   readonly kind: 'video' | 'audio' | 'composite';
   readonly mimeType?: string;
+  readonly size?: number;
   readonly url?: string;
   readonly downloadUrl?: string;
   readonly compositeUrl?: string;

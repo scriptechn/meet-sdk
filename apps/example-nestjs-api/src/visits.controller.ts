@@ -256,12 +256,37 @@ export class VisitsController {
       }
     };
 
-    const [composite, audio, thumbnail, manifest, transcript] = await Promise.all([
+    const resolvedAudioKey = rec.mixedAudioKey ?? rec.audioKey;
+    const primaryKey = rec.compositeKey ?? resolvedAudioKey ?? rec.manifestKey;
+
+    const inferAudioFormat = (key?: string): { ext: string; mimeType: string } => {
+      const lower = (key ?? '').toLowerCase();
+      if (lower.endsWith('.webm')) return { ext: 'webm', mimeType: 'audio/webm' };
+      if (lower.endsWith('.ogg')) return { ext: 'ogg', mimeType: 'audio/ogg' };
+      if (lower.endsWith('.opus')) return { ext: 'opus', mimeType: 'audio/opus' };
+      if (lower.endsWith('.mp3')) return { ext: 'mp3', mimeType: 'audio/mpeg' };
+      if (lower.endsWith('.wav')) return { ext: 'wav', mimeType: 'audio/wav' };
+      return { ext: 'm4a', mimeType: 'audio/mp4' };
+    };
+    const audioFmt = inferAudioFormat(resolvedAudioKey);
+
+    const headOptionalSize = async (key: string | undefined): Promise<number | undefined> => {
+      if (!key) return undefined;
+      try {
+        const head = await storage.headObject(key);
+        return head.exists && typeof head.size === 'number' ? head.size : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const [composite, audio, thumbnail, manifest, transcript, headedSize] = await Promise.all([
       presignOptional(rec.compositeKey, `${rec.recordingId}-composite.mp4`),
-      presignOptional(rec.mixedAudioKey, `${rec.recordingId}-audio.m4a`),
+      presignOptional(resolvedAudioKey, `${rec.recordingId}-audio.${audioFmt.ext}`),
       presignOptional(rec.thumbnailKey, `${rec.recordingId}-thumbnail.jpg`),
       presignOptional(rec.manifestKey, `${rec.recordingId}-manifest.json`),
       presignOptional(rec.transcriptKey, `${rec.recordingId}-transcript.json`),
+      rec.sizeBytes !== undefined ? Promise.resolve(rec.sizeBytes) : headOptionalSize(primaryKey),
     ]);
 
     const urlsExpiresAt =
@@ -273,11 +298,11 @@ export class VisitsController {
 
     const primaryUrl = composite.url ?? audio.url;
     const isVideo = Boolean(composite.url || rec.compositeKey);
-    const isAudioOnly = !isVideo && Boolean(audio.url || rec.mixedAudioKey);
+    const isAudioOnly = !isVideo && Boolean(audio.url || resolvedAudioKey);
     const fileName = isVideo
       ? `${rec.recordingId}-composite.mp4`
       : isAudioOnly
-        ? `${rec.recordingId}-audio.m4a`
+        ? `${rec.recordingId}-audio.${audioFmt.ext}`
         : `${rec.recordingId}.mp4`;
     const kind = isVideo ? 'video' : isAudioOnly ? 'audio' : 'composite';
     const label = isVideo
@@ -285,17 +310,19 @@ export class VisitsController {
       : isAudioOnly
         ? 'Consultation Audio Recording'
         : 'Consultation Recording';
-    const mimeType = isVideo ? 'video/mp4' : isAudioOnly ? 'audio/mp4' : undefined;
-    const primaryKey = rec.compositeKey ?? rec.mixedAudioKey ?? rec.manifestKey;
+    const mimeType = isVideo ? 'video/mp4' : isAudioOnly ? audioFmt.mimeType : undefined;
+    const resolvedSize = rec.sizeBytes ?? headedSize;
 
     return {
       ...rec,
+      ...(resolvedAudioKey ? { mixedAudioKey: resolvedAudioKey, audioKey: resolvedAudioKey } : {}),
       id: rec.recordingId,
       label,
       fileName,
       kind,
       ...(primaryKey ? { key: primaryKey } : {}),
       ...(mimeType ? { mimeType } : {}),
+      ...(resolvedSize !== undefined ? { sizeBytes: resolvedSize, size: resolvedSize } : {}),
       ...(primaryUrl ? { url: primaryUrl, downloadUrl: primaryUrl } : {}),
       ...(composite.url ? { compositeUrl: composite.url } : {}),
       ...(audio.url ? { audioUrl: audio.url } : {}),

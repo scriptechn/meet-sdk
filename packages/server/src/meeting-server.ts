@@ -3,9 +3,11 @@ import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import {
+  ChatPlaintextPayloadSchema,
   MeetProtocolError,
   type ActiveSpeakerEvent,
   type ChatMessage,
+  type ChatReplyPreview,
   type ClientAction,
   type MediaAudioLevelsEvent,
   type ParticipantSnapshot,
@@ -18,7 +20,6 @@ import {
   type WireRequestFrame,
   type WireResponseFrame,
 } from '@scriptechn/meet-protocol';
-import { z } from 'zod';
 import { ChatService } from './chat-service.js';
 import { CryptoSessionManager, type ActiveCryptoSession } from './crypto-session.js';
 import {
@@ -49,11 +50,7 @@ const ACTIVE_RECORDING_STATUSES = new Set([
   'stopping',
 ]);
 
-const DecryptedChatPayloadSchema = z.object({
-  text: z.string().max(10_000).optional(),
-  attachmentIds: z.array(z.string().min(1).max(128)).max(10).optional(),
-  clientMessageId: z.string().max(128).optional(),
-});
+const TYPING_THROTTLE_MS = 800;
 
 export interface MeetingServerStats {
   readonly connections: number;
@@ -79,6 +76,8 @@ interface ClientConnection {
   isAlive: boolean;
   closed: boolean;
   leftExplicitly: boolean;
+  lastTypingState?: boolean;
+  lastTypingBroadcastAt?: number;
   joinTimer?: ReturnType<typeof setTimeout>;
   closeTimer?: ReturnType<typeof setTimeout>;
   frameQueue: Promise<void>;
@@ -1382,6 +1381,7 @@ export class MeetingServer {
             text?: string;
             attachmentIds?: string[];
             clientMessageId?: string;
+            replyTo?: ChatReplyPreview;
             envelope?: {
               v: 1;
               alg: 'AES-256-GCM';
@@ -1392,6 +1392,8 @@ export class MeetingServer {
             };
           },
         );
+      case 'chat.typing':
+        return this.handleChatTyping(conn, payload as { isTyping: boolean });
       case 'chat.getHistory':
         return this.handleChatGetHistory(
           conn,
@@ -2519,6 +2521,7 @@ export class MeetingServer {
       text?: string;
       attachmentIds?: string[];
       clientMessageId?: string;
+      replyTo?: ChatReplyPreview;
       envelope?: {
         v: 1;
         alg: 'AES-256-GCM';
@@ -2533,6 +2536,7 @@ export class MeetingServer {
     let text = payload.text;
     let attachmentIds = payload.attachmentIds;
     let clientMessageId = payload.clientMessageId;
+    let replyTo = payload.replyTo;
 
     if (payload.envelope) {
       const decryptedRaw = await this.cryptoManager.decrypt<unknown>(
@@ -2540,13 +2544,14 @@ export class MeetingServer {
         payload.envelope,
         roomId,
       );
-      const parsed = DecryptedChatPayloadSchema.safeParse(decryptedRaw);
+      const parsed = ChatPlaintextPayloadSchema.safeParse(decryptedRaw);
       if (!parsed.success) {
         throw new MeetProtocolError('INVALID_PAYLOAD', 'Decrypted chat payload is invalid');
       }
       text = parsed.data.text;
       attachmentIds = parsed.data.attachmentIds;
       clientMessageId = parsed.data.clientMessageId ?? clientMessageId;
+      replyTo = parsed.data.replyTo ?? replyTo;
     } else if (this.cryptoManager.mode === 'required') {
       throw new MeetProtocolError(
         'ENCRYPTION_REQUIRED',
@@ -2559,8 +2564,12 @@ export class MeetingServer {
       participant: conn.participant!,
       text,
       attachmentIds,
+      replyTo,
       clientMessageId,
     });
+
+    conn.lastTypingState = false;
+    conn.lastTypingBroadcastAt = undefined;
 
     await this.stateStore.publishRoomEvent(roomId, {
       roomId,
@@ -2583,6 +2592,43 @@ export class MeetingServer {
       createdAt: message.createdAt,
       message,
     };
+  }
+
+  private async handleChatTyping(
+    conn: ClientConnection,
+    payload: { isTyping: boolean },
+  ): Promise<{ ok: true; throttled?: boolean }> {
+    const now = Date.now();
+    if (
+      conn.lastTypingState === payload.isTyping &&
+      conn.lastTypingBroadcastAt !== undefined &&
+      now - conn.lastTypingBroadcastAt < TYPING_THROTTLE_MS
+    ) {
+      return { ok: true, throttled: true };
+    }
+
+    conn.lastTypingState = payload.isTyping;
+    conn.lastTypingBroadcastAt = now;
+
+    const roomId = conn.roomId!;
+    const participant = conn.participant!;
+
+    // Ephemeral Pub/Sub broadcast only — NEVER persisted to chat history / DB / Redis keys
+    await this.stateStore.publishRoomEvent(roomId, {
+      roomId,
+      event: 'chat.typing',
+      data: {
+        peerId: participant.peerId,
+        participantId: participant.participantId,
+        displayName: participant.displayName,
+        isTyping: payload.isTyping,
+        timestamp: now,
+      },
+      excludePeerId: participant.peerId,
+      audience: 'joined',
+    });
+
+    return { ok: true };
   }
 
   private async handleChatGetHistory(

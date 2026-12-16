@@ -41,6 +41,7 @@ export {
   useLocalMedia,
   useMeetSelector,
   useMeeting,
+  useNetworkQuality,
   useParticipant,
   useParticipants,
   usePeerRemoteStreams,
@@ -52,6 +53,7 @@ export {
 
 export type {
   BadgeValue,
+  ChatTypingPeer,
   GuardEvaluationResult,
   GuardResult,
   MeetingPlugin,
@@ -79,3 +81,8 @@ export type {
   ToolbarItemDef,
   ToolbarPlacement,
 } from '@scriptechn/meet-react-core';
+
+export type {
+  NetworkQualityLevel,
+  NetworkQualitySnapshot,
+} from '@scriptechn/meet-client-core';

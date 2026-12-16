@@ -12,6 +12,7 @@ import {
   ShieldLockIcon,
 } from './Icons.js';
 import { useMeetLabels } from './MeetUi.js';
+import { NetworkQualityBadge } from './NetworkQualityBadge.js';
 import { WebPluginErrorFallback } from './PluginErrorFallback.js';
 
 /** Ticks on its own so the rest of the meeting does not re-render every second. */
@@ -92,6 +93,7 @@ export function HeaderBar({
             {labels.locked}
           </span>
         )}
+        <NetworkQualityBadge />
         <PluginSlot slotId="header.start" fallback={WebPluginErrorFallback} />
       </div>
 

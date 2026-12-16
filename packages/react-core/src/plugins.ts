@@ -84,8 +84,11 @@ export interface MeetingPluginCommands {
   startScreenShare(constraints?: MediaStreamConstraints | Record<string, unknown>): Promise<void>;
   stopScreenShare(): Promise<void>;
   setNoiseSuppression(enabled: boolean): Promise<void>;
+  setLowDataMode(enabled: boolean): Promise<void>;
+  setPreferredVideoPeer(peerId: string | null): Promise<void>;
 
   sendChatMessage(options: SendChatMessageOptions): Promise<ChatMessage | undefined>;
+  sendTyping(isTyping: boolean): Promise<void>;
   uploadFile(file: UploadInput, options?: UploadFileOptions): UploadHandle;
   getAttachmentDownloadUrl(fileId: string): Promise<PresignedDownloadResult>;
   getChatHistory(options?: { limit?: number; before?: number }): Promise<ChatMessage[]>;
@@ -111,6 +114,8 @@ export interface MeetingPluginCommands {
   closePanel(panelId?: string): void;
   togglePanel(panelId: string): void;
 }
+
+export type MeetingCommands = MeetingPluginCommands;
 
 export interface MeetingPluginEvents {
   on(event: ServerEventName | string, handler: ClientEventHandler): () => void;
@@ -581,8 +586,11 @@ export function createMeetingCommands(params: {
     startScreenShare: (constraints) => client.startScreenShare(constraints),
     stopScreenShare: () => client.stopScreenShare(),
     setNoiseSuppression: (enabled) => client.setNoiseSuppression(enabled),
+    setLowDataMode: (enabled) => client.setLowDataMode(enabled),
+    setPreferredVideoPeer: (peerId) => client.setPreferredVideoPeer(peerId),
 
     sendChatMessage: (options) => client.sendChatMessage(options),
+    sendTyping: (isTyping) => client.sendTyping(isTyping),
     uploadFile: (file, options) => client.uploadFile(file, options),
     getAttachmentDownloadUrl: (fileId) => client.getAttachmentDownloadUrl(fileId),
     getChatHistory: (options) => client.getChatHistory(options),

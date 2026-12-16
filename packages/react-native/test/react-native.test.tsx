@@ -47,9 +47,11 @@ import {
   MobileMeetingScreen,
   MobileVideoTile,
   Pressable,
+  RNPrimitivesProvider,
   Text,
   View,
   adaptMeetClientForCallKit,
+  arabicMobileMeetLabels,
   createDefaultMobilePlugins,
   createFallbackRNWebRTCMediaAdapter,
   createMobileChatPlugin,
@@ -57,14 +59,20 @@ import {
   createMobileParticipantsPlugin,
   createMobileRecordingPlugin,
   createNitroWebRTCMediaAdapter,
+  isSafeInlineImageMimeType,
   mobileClinicalLightTheme,
   mobileMeetDarkTheme,
   mobileMeetLightTheme,
+  parseSafeTextLinks,
   useMobileMeetTheme,
+  useNetworkQuality,
   type DeepFilterNoiseSuppressorLike,
   type MeetingPlugin,
+  type MobileUploadInput,
   type NetInfoLike,
   type NetInfoStateLike,
+  type NetworkQualityLevel,
+  type NetworkQualitySnapshot,
   type NitroRTCVideoViewProps,
   type PluginComponentProps,
 } from '../src/index.js';
@@ -1338,6 +1346,12 @@ describe('Built-in mobile plugins', () => {
     const attachBtn = findByTestId(renderer.getTree(), 'mobile-chat-attach-btn')!;
     expect(attachBtn).not.toBeNull();
     (attachBtn.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // File is staged above the composer before sending
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-staged-strip')).not.toBeNull();
+    const sendBtn = findByTestId(renderer.getTree(), 'mobile-chat-send-btn')!;
+    (sendBtn.props.onPress as () => void)();
     await new Promise((r) => setTimeout(r, 20));
 
     expect(uploadedPayloads).toEqual(['https://s3.local/presigned-put']);
@@ -1435,9 +1449,12 @@ describe('Built-in mobile plugins', () => {
       />,
     );
 
-    // Open Chat panel and start file upload
+    // Open Chat panel, stage image attachment, then press Send to start S3 upload
     (findByTestId(renderer.getTree(), 'mobile-toolbar-plugin-chat-toggle')!.props.onPress as () => void)();
     (findByTestId(renderer.getTree(), 'mobile-chat-attach-btn')!.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-staged-strip')).not.toBeNull();
+    (findByTestId(renderer.getTree(), 'mobile-chat-send-btn')!.props.onPress as () => void)();
     await new Promise((r) => setTimeout(r, 15));
 
     const uploads = Object.values(client.getSnapshot().uploads);
@@ -2799,6 +2816,667 @@ describe('Pre-join and post-call', () => {
     emit('system', { system: 'ended', endReason: 'local-ended' });
     await tick();
     expect(client.getSnapshot().connectionState).toBe('ended');
+
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+// ============================================================================
+// 10. Rich Mobile Chat: Inline Images, Lightbox, Staging, Reply, Typing & Links
+// ============================================================================
+
+describe('Rich mobile chat', () => {
+  test('renders inline <Image> for JPEG/PNG, keeps SVG as a file card, and supports Lightbox with HTTPS safety guard', async () => {
+    expect(isSafeInlineImageMimeType('image/jpeg')).toBe(true);
+    expect(isSafeInlineImageMimeType('image/png')).toBe(true);
+    expect(isSafeInlineImageMimeType('image/webp')).toBe(true);
+    expect(isSafeInlineImageMimeType('image/gif')).toBe(true);
+    expect(isSafeInlineImageMimeType('image/heic')).toBe(true);
+    expect(isSafeInlineImageMimeType('image/avif')).toBe(true);
+    expect(isSafeInlineImageMimeType('image/svg+xml')).toBe(false);
+    expect(isSafeInlineImageMimeType('application/pdf')).toBe(false);
+
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    const { client, transport } = createCallClient(doctor, [patient]);
+
+    const downloadFetches: string[] = [];
+    const openedExternal: Array<{ url: string; fileId: string }> = [];
+    const downloadUrlByFileId: Record<string, string> = {
+      'img-jpg': 'https://cdn.example.clinic/presigned/rash.jpg',
+      'img-png': 'https://cdn.example.clinic/presigned/ecg.png',
+      'img-svg': 'https://cdn.example.clinic/presigned/diagram.svg',
+      'img-unsafe': 'javascript:alert(1)',
+    };
+
+    transport.onRequest('chat.requestDownload', (data) => {
+      const fileId = (data as { fileId: string }).fileId;
+      downloadFetches.push(fileId);
+      return {
+        fileId,
+        downloadUrl: downloadUrlByFileId[fileId] ?? 'https://cdn.example.clinic/fallback.bin',
+        expiresAt: Date.now() + 300_000,
+      };
+    });
+
+    client.store.setState({
+      messages: [
+        {
+          messageId: 'msg-media',
+          roomId: 'visit-101',
+          senderPeerId: patient.peerId,
+          senderParticipantId: patient.participantId,
+          senderDisplayName: patient.displayName,
+          text: 'Sharing photos and diagram',
+          attachments: [
+            {
+              fileId: 'img-jpg',
+              fileName: 'rash.jpg',
+              mimeType: 'image/jpeg',
+              size: 120_000,
+              storageKey: 'rooms/visit-101/rash.jpg',
+              uploadedBy: patient.participantId,
+              uploadedAt: 1000,
+            },
+            {
+              fileId: 'img-png',
+              fileName: 'ecg.png',
+              mimeType: 'image/png',
+              size: 84_000,
+              storageKey: 'rooms/visit-101/ecg.png',
+              uploadedBy: patient.participantId,
+              uploadedAt: 1001,
+            },
+            {
+              fileId: 'img-svg',
+              fileName: 'diagram.svg',
+              mimeType: 'image/svg+xml',
+              size: 4_200,
+              storageKey: 'rooms/visit-101/diagram.svg',
+              uploadedBy: patient.participantId,
+              uploadedAt: 1002,
+            },
+            {
+              fileId: 'img-unsafe',
+              fileName: 'spoof.png',
+              mimeType: 'image/png',
+              size: 10_000,
+              storageKey: 'rooms/visit-101/spoof.png',
+              uploadedBy: patient.participantId,
+              uploadedAt: 1003,
+            },
+          ],
+          createdAt: 1000,
+        },
+      ],
+    });
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={[
+          createMobileChatPlugin({
+            placement: 'primary',
+            openUrl: (url, att) => {
+              openedExternal.push({ url, fileId: att.fileId });
+            },
+          }),
+        ]}
+      />,
+    );
+
+    // Open chat panel -> lazily fetches presigned URLs for raster images only (NEVER SVG!)
+    press(renderer, 'mobile-toolbar-plugin-chat-toggle');
+    await tick(25);
+
+    expect(downloadFetches).toContain('img-jpg');
+    expect(downloadFetches).toContain('img-png');
+    expect(downloadFetches).not.toContain('img-svg');
+
+    // JPEG and PNG render inline <RNImage> with validated HTTPS URIs
+    const jpgNode = findByTestId(renderer.getTree(), 'mobile-chat-image-img-jpg');
+    const pngNode = findByTestId(renderer.getTree(), 'mobile-chat-image-img-png');
+    expect(jpgNode).not.toBeNull();
+    expect(jpgNode!.type).toBe('RNImage');
+    expect(jpgNode!.props.source).toEqual({ uri: 'https://cdn.example.clinic/presigned/rash.jpg' });
+    expect(jpgNode!.props.resizeMode).toBe('cover');
+    expect(pngNode).not.toBeNull();
+    expect(pngNode!.type).toBe('RNImage');
+    expect(pngNode!.props.source).toEqual({ uri: 'https://cdn.example.clinic/presigned/ecg.png' });
+
+    // SVG is NEVER rendered inline as <RNImage>; remains a file card
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-image-img-svg')).toBeNull();
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-attachment-img-svg')).not.toBeNull();
+
+    // Unsafe javascript: image URL is blocked and NEVER rendered in <RNImage>
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-image-img-unsafe')).toBeNull();
+    press(renderer, 'mobile-chat-attachment-img-unsafe');
+    await tick(15);
+    expect(openedExternal).toEqual([]);
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-error')).not.toBeNull();
+
+    // Tap inline JPEG -> opens Full-Screen Image Lightbox with resizeMode="contain"
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-lightbox')).toBeNull();
+    press(renderer, 'mobile-chat-attachment-img-jpg');
+    const lightbox = findByTestId(renderer.getTree(), 'mobile-chat-lightbox');
+    expect(lightbox).not.toBeNull();
+    const lightboxImg = findByTestId(renderer.getTree(), 'mobile-chat-lightbox-image')!;
+    expect(lightboxImg.type).toBe('RNImage');
+    expect(lightboxImg.props.resizeMode).toBe('contain');
+    expect(lightboxImg.props.source).toEqual({
+      uri: 'https://cdn.example.clinic/presigned/rash.jpg',
+    });
+
+    // Open button in Lightbox invokes openUrl with validated HTTPS presigned URL
+    press(renderer, 'mobile-chat-lightbox-open');
+    await tick(15);
+    expect(openedExternal).toEqual([
+      { url: 'https://cdn.example.clinic/presigned/rash.jpg', fileId: 'img-jpg' },
+    ]);
+
+    // Close button dismisses Lightbox cleanly
+    press(renderer, 'mobile-chat-lightbox-close');
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-lightbox')).toBeNull();
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('stages attachments with local thumbnails & caption, supports replyTo quotes, typingPeers, and safe links', async () => {
+    // Pure safe link parser checks
+    expect(parseSafeTextLinks('See https://clinic.example/visit and http://localhost:3000/a.')).toEqual([
+      { kind: 'text', text: 'See ' },
+      { kind: 'link', text: 'https://clinic.example/visit', href: 'https://clinic.example/visit' },
+      { kind: 'text', text: ' and ' },
+      { kind: 'link', text: 'http://localhost:3000/a', href: 'http://localhost:3000/a' },
+      { kind: 'text', text: '.' },
+    ]);
+    expect(parseSafeTextLinks('Ignore javascript:alert(1) and data:text/html,<b>x</b>')).toEqual([
+      { kind: 'text', text: 'Ignore javascript:alert(1) and data:text/html,<b>x</b>' },
+    ]);
+
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    const { client, transport } = createCallClient(doctor, [patient]);
+
+    let nextFileSeq = 0;
+    transport.onRequest('chat.requestUpload', (data) => {
+      nextFileSeq += 1;
+      const req = data as { fileName: string };
+      return {
+        fileId: `file-${nextFileSeq}`,
+        storageKey: `rooms/visit-101/${req.fileName}`,
+        uploadUrl: `https://s3.local/put/${req.fileName}`,
+        method: 'PUT',
+        headers: {},
+        expiresAt: Date.now() + 60_000,
+      };
+    });
+    const sentPayloads: unknown[] = [];
+    transport.onRequest('chat.send', (data) => {
+      sentPayloads.push(data);
+      const req = data as {
+        text?: string;
+        attachmentIds?: string[];
+        replyTo?: {
+          messageId: string;
+          senderDisplayName: string;
+          textPreview?: string;
+          attachmentCount?: number;
+        };
+      };
+      return {
+        message: {
+          messageId: `msg-sent-${sentPayloads.length}`,
+          roomId: 'visit-101',
+          senderPeerId: doctor.peerId,
+          senderParticipantId: doctor.participantId,
+          senderDisplayName: doctor.displayName,
+          ...(req.text ? { text: req.text } : {}),
+          attachments: (req.attachmentIds ?? []).map((id) => ({
+            fileId: id,
+            fileName: `${id}.png`,
+            mimeType: 'image/png',
+            size: 2048,
+            storageKey: `rooms/visit-101/${id}.png`,
+            uploadedBy: doctor.participantId,
+            uploadedAt: Date.now(),
+          })),
+          ...(req.replyTo ? { replyTo: req.replyTo } : {}),
+          createdAt: Date.now(),
+        },
+      };
+    });
+    transport.onRequest('chat.requestDownload', (data) => ({
+      fileId: (data as { fileId: string }).fileId,
+      downloadUrl: 'https://s3.local/get/photo.png',
+      expiresAt: Date.now() + 60_000,
+    }));
+
+    const typingRequests: boolean[] = [];
+    transport.onRequest('chat.typing', (data) => {
+      typingRequests.push(Boolean((data as { isTyping: boolean }).isTyping));
+      return { ok: true };
+    });
+    await transport.connect();
+
+    const uploadClient = new MeetClient({
+      transport,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+      fileUploader: async ({ onProgress }) => {
+        onProgress(100, 100);
+      },
+    });
+    uploadClient.store.setState({
+      connectionState: 'connected',
+      roomId: 'visit-101',
+      me: doctor,
+      participants: { [doctor.peerId]: doctor, [patient.peerId]: patient },
+      messages: [
+        {
+          messageId: 'msg-pat-1',
+          roomId: 'visit-101',
+          senderPeerId: patient.peerId,
+          senderParticipantId: patient.participantId,
+          senderDisplayName: patient.displayName,
+          text: 'Check https://med.example/guide and avoid javascript:alert(1)',
+          attachments: [],
+          createdAt: 1000,
+        },
+      ],
+    });
+
+    const pickedBatch: readonly MobileUploadInput[] = [
+      {
+        name: 'keep-photo.png',
+        type: 'image/png',
+        size: 2048,
+        data: new Uint8Array([1, 2, 3]),
+        previewUri: 'file:///cache/keep-photo.png',
+      },
+      {
+        name: 'drop-doc.pdf',
+        type: 'application/pdf',
+        size: 4096,
+        data: new Uint8Array([4, 5, 6]),
+      },
+    ];
+
+    const openedLinks: string[] = [];
+    const renderer = createTestRenderer(
+      <RNPrimitivesProvider
+        primitives={{
+          Linking: {
+            openURL: async (url) => {
+              openedLinks.push(url);
+            },
+          },
+        }}
+      >
+        <MobileMeetingScreen
+          client={uploadClient}
+          plugins={[
+            createMobileChatPlugin({
+              placement: 'primary',
+              pickFile: async () => pickedBatch,
+            }),
+          ]}
+        />
+      </RNPrimitivesProvider>,
+    );
+
+    press(renderer, 'mobile-toolbar-plugin-chat-toggle');
+
+    // Safe link is clickable via openExternalUrl; javascript: stays plain text
+    const safeLinkNode = findByTestId(renderer.getTree(), 'mobile-chat-link-msg-pat-1-1');
+    expect(safeLinkNode).not.toBeNull();
+    expect(safeLinkNode!.props.accessibilityRole).toBe('link');
+    (safeLinkNode!.props.onPress as () => void)();
+    await tick();
+    expect(openedLinks).toEqual(['https://med.example/guide']);
+
+    // Typing indicator renders 1, 2, and 3+ typing peers cleanly
+    uploadClient.store.setState({
+      typingPeers: {
+        [patient.peerId]: {
+          peerId: patient.peerId,
+          displayName: patient.displayName,
+          updatedAt: Date.now(),
+        },
+      },
+    });
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-chat-typing-indicator'))).toBe(
+      `${patient.displayName} is typing…`,
+    );
+
+    uploadClient.store.setState({
+      typingPeers: {
+        p1: { peerId: 'p1', displayName: 'Alice', updatedAt: 1 },
+        p2: { peerId: 'p2', displayName: 'Bob', updatedAt: 2 },
+        p3: { peerId: 'p3', displayName: 'Carol', updatedAt: 3 },
+      },
+    });
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-chat-typing-indicator'))).toBe(
+      '3 people are typing…',
+    );
+
+    // Tap Reply on patient's message -> opens quote bar above composer
+    press(renderer, 'mobile-chat-reply-btn-msg-pat-1');
+    const replyBar = findByTestId(renderer.getTree(), 'mobile-chat-reply-bar');
+    expect(replyBar).not.toBeNull();
+    expect(collectText(replyBar)).toContain(`Replying to ${patient.displayName}`);
+
+    // Pick 2 files -> stages both with local thumbnail for PNG, then remove the PDF before sending
+    press(renderer, 'mobile-chat-attach-btn');
+    await tick(15);
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-staged-strip')).not.toBeNull();
+    const thumb = findByTestId(renderer.getTree(), 'mobile-chat-staged-thumb-staged-1');
+    expect(thumb).not.toBeNull();
+    expect(thumb!.props.source).toEqual({ uri: 'file:///cache/keep-photo.png' });
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-staged-staged-2')).not.toBeNull();
+
+    // Remove second staged file
+    press(renderer, 'mobile-chat-staged-remove-staged-2');
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-staged-staged-2')).toBeNull();
+
+    // Type caption -> sends typing(true), then Send -> sends typing(false) + uploads + single chat.send with caption + attachment + replyTo
+    const input = findByTestId(renderer.getTree(), 'mobile-chat-input')!;
+    (input.props.onChangeText as (t: string) => void)('Reviewed the photo');
+    await tick();
+    expect(typingRequests).toContain(true);
+
+    press(renderer, 'mobile-chat-send-btn');
+    await tick(25);
+    expect(typingRequests[typingRequests.length - 1]).toBe(false);
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0]).toMatchObject({
+      text: 'Reviewed the photo',
+      attachmentIds: ['file-1'],
+      replyTo: {
+        messageId: 'msg-pat-1',
+        senderDisplayName: patient.displayName,
+        textPreview: 'Check https://med.example/guide and avoid javascript:alert(1)',
+      },
+    });
+
+    // Reply bar and staged strip clear after send; sent bubble renders quoted preview
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-reply-bar')).toBeNull();
+    expect(findByTestId(renderer.getTree(), 'mobile-chat-staged-strip')).toBeNull();
+    const quoteNode = findByTestId(renderer.getTree(), 'mobile-chat-quote-msg-sent-1');
+    expect(quoteNode).not.toBeNull();
+    expect(collectText(quoteNode)).toContain(patient.displayName);
+
+    renderer.unmount();
+    await uploadClient.destroy();
+    await client.destroy();
+  });
+});
+
+// ============================================================================
+// 11. Complete Arabic Mobile Label Pack (`arabicMobileMeetLabels`)
+// ============================================================================
+
+describe('Arabic mobile label pack', () => {
+  test('has 100% key and type parity with DEFAULT_MOBILE_MEET_LABELS and every formatter executes cleanly', () => {
+    const defaultKeys = Object.keys(DEFAULT_MOBILE_MEET_LABELS).sort();
+    const arabicKeys = Object.keys(arabicMobileMeetLabels).sort();
+    expect(arabicKeys).toEqual(defaultKeys);
+
+    for (const key of defaultKeys) {
+      const k = key as keyof typeof DEFAULT_MOBILE_MEET_LABELS;
+      const enVal = DEFAULT_MOBILE_MEET_LABELS[k];
+      const arVal = arabicMobileMeetLabels[k];
+      expect(typeof arVal).toBe(typeof enVal);
+      if (typeof arVal === 'string') {
+        expect(arVal.trim().length).toBeGreaterThan(0);
+      }
+    }
+
+    // Exercise EVERY formatter function across normal and edge values
+    expect(arabicMobileMeetLabels.elapsedTime('05:12')).toContain('05:12');
+    expect(arabicMobileMeetLabels.pinParticipant('د. سارة')).toContain('د. سارة');
+    expect(arabicMobileMeetLabels.unpinParticipant('د. سارة')).toContain('د. سارة');
+    expect(arabicMobileMeetLabels.moreParticipants(3)).toContain('3');
+    for (const level of ['good', 'fair', 'poor', 'unknown'] as const) {
+      expect(arabicMobileMeetLabels.networkQuality(level).length).toBeGreaterThan(0);
+    }
+    for (const kind of [
+      'earpiece',
+      'speaker',
+      'bluetooth',
+      'wired-headset',
+      'streaming',
+      'unknown',
+    ] as const) {
+      expect(arabicMobileMeetLabels.audioRouteKind(kind).length).toBeGreaterThan(0);
+    }
+    expect(arabicMobileMeetLabels.lobbyMessage('عيادة القلب')).toContain('عيادة القلب');
+    expect(arabicMobileMeetLabels.endedReason('room_closed')).not.toBeNull();
+    expect(arabicMobileMeetLabels.endedReason('user_left')).not.toBeNull();
+    expect(arabicMobileMeetLabels.endedReason('kicked')).not.toBeNull();
+    expect(arabicMobileMeetLabels.endedReason('lobby_rejected')).not.toBeNull();
+    expect(arabicMobileMeetLabels.endedReason('unknown_reason')).toBeNull();
+    expect(arabicMobileMeetLabels.chatReplyingTo('د. سارة')).toContain('د. سارة');
+    expect(arabicMobileMeetLabels.chatAttachmentCount(1).length).toBeGreaterThan(0);
+    expect(arabicMobileMeetLabels.chatAttachmentCount(2).length).toBeGreaterThan(0);
+    expect(arabicMobileMeetLabels.chatAttachmentCount(5)).toContain('5');
+    expect(arabicMobileMeetLabels.chatAttachmentCount(12)).toContain('12');
+    expect(arabicMobileMeetLabels.chatTypingOne('أحمد')).toContain('أحمد');
+    expect(arabicMobileMeetLabels.chatTypingTwo('أحمد', 'سارة')).toContain('سارة');
+    expect(arabicMobileMeetLabels.chatTypingMany(4)).toContain('4');
+    expect(arabicMobileMeetLabels.chatRemoveAttachment('scan.jpg')).toContain('scan.jpg');
+    expect(arabicMobileMeetLabels.chatImagePreview('scan.jpg')).toContain('scan.jpg');
+    expect(arabicMobileMeetLabels.uploadProgress(75)).toContain('75%');
+    expect(arabicMobileMeetLabels.attachmentBlockedUrl('javascript:')).toContain('javascript:');
+    expect(arabicMobileMeetLabels.inCall(4)).toContain('4');
+    expect(arabicMobileMeetLabels.inLobby(2)).toContain('2');
+    expect(arabicMobileMeetLabels.lobbyOneWaiting('خالد')).toContain('خالد');
+    expect(arabicMobileMeetLabels.lobbyManyWaiting(3)).toContain('3');
+    expect(arabicMobileMeetLabels.roleName('doctor')).toBe('طبيب');
+    expect(arabicMobileMeetLabels.roleName('patient')).toBe('مريض');
+    expect(arabicMobileMeetLabels.roleName('custom_role')).toBe('Custom role');
+    expect(arabicMobileMeetLabels.recordingStatus('recording').length).toBeGreaterThan(0);
+    expect(arabicMobileMeetLabels.recordingStatus('idle').length).toBeGreaterThan(0);
+    expect(arabicMobileMeetLabels.consentDecision('accepted').length).toBeGreaterThan(0);
+    expect(arabicMobileMeetLabels.consentDecision('declined').length).toBeGreaterThan(0);
+  });
+
+  test('renders MobileMeetingScreen cleanly with arabicMobileMeetLabels and rtl: true', async () => {
+    const doctor = makeDoctor();
+    const { client } = createCallClient(doctor);
+    const arabicTheme = createMobileMeetTheme({
+      base: mobileClinicalLightTheme,
+      labels: arabicMobileMeetLabels,
+      rtl: true,
+    });
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        theme={arabicTheme}
+        plugins={createDefaultMobilePlugins()}
+      />,
+    );
+
+    const root = findByTestId(renderer.getTree(), 'mobile-meeting-screen')!;
+    expect(flattenStyle(root.props.style)).toMatchObject({ direction: 'rtl' });
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-waiting-for-peers'))).toContain(
+      arabicMobileMeetLabels.waitingTitle,
+    );
+
+    press(renderer, 'mobile-toolbar-overflow');
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-overflow-low-data-toggle'))).toContain(
+      arabicMobileMeetLabels.lowDataMode,
+    );
+
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+// ============================================================================
+// 12. Adaptive Media, Network Quality Badge, Low-Data Mode & Audio-Only Recording
+// ============================================================================
+
+describe('Adaptive media, network quality & audioOnly recording', () => {
+  test('useNetworkQuality badge & Data Saver toggle update live with ZERO RTCVideoView re-renders', async () => {
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    const { client } = createCallClient(doctor, [patient]);
+    const videoTrack = createFakeTrack('video', 'remote-cam-nq');
+    client.store.setState({
+      remoteStreamsByPeer: {
+        [patient.peerId]: {
+          video: {
+            consumerId: 'cons-nq-1',
+            producerId: 'prod-nq-1',
+            peerId: patient.peerId,
+            kind: 'video',
+            source: 'webcam',
+            track: videoTrack,
+            stream: createFakeStream([videoTrack], 'stream-nq-1'),
+            paused: false,
+            producerPaused: false,
+          },
+        },
+      },
+    } as unknown as Parameters<typeof client.store.setState>[0]);
+
+    let rtcVideoRenders = 0;
+    const MockRTCVideoView = (props: NitroRTCVideoViewProps) => {
+      rtcVideoRenders += 1;
+      return <View testID={`mock-rtc-video-${props.trackId}`} />;
+    };
+
+    const lowDataCalls: boolean[] = [];
+    const origSetLowDataMode = client.setLowDataMode.bind(client);
+    client.setLowDataMode = async (enabled: boolean) => {
+      lowDataCalls.push(enabled);
+      await origSetLowDataMode(enabled);
+    };
+
+    const observed: { level: NetworkQualityLevel | null } = { level: null };
+    const NetworkProbe = () => {
+      const snap: NetworkQualitySnapshot = useNetworkQuality();
+      observed.level = snap.level;
+      return null;
+    };
+
+    const renderer = createTestRenderer(
+      <MeetingProvider client={client}>
+        <NetworkProbe />
+        <MobileMeetingScreen videoViewComponent={MockRTCVideoView} />
+      </MeetingProvider>,
+    );
+
+    expect(rtcVideoRenders).toBe(1);
+    expect(observed.level).toBe('good');
+    // Healthy network + Data Saver off -> badge & banner stay hidden
+    expect(findByTestId(renderer.getTree(), 'mobile-network-badge')).toBeNull();
+    expect(findByTestId(renderer.getTree(), 'mobile-low-data-banner')).toBeNull();
+
+    // Constrained & poor network transitions update ONLY the isolated badge (0 RTCVideoView re-renders!)
+    const setQuality = (patch: Partial<NetworkQualitySnapshot>) => {
+      const prev = client.getSnapshot().networkQuality;
+      client.store.setState({
+        networkQuality: { ...prev, ...patch, updatedAt: Date.now() },
+      });
+    };
+
+    setQuality({ level: 'constrained', rttMs: 240, packetLossPct: 3.2 });
+    expect(observed.level).toBe('constrained');
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-network-badge'))).toContain(
+      DEFAULT_MOBILE_MEET_LABELS.networkConstrained,
+    );
+    expect(rtcVideoRenders).toBe(1);
+
+    setQuality({ level: 'poor', rttMs: 520, packetLossPct: 9.5 });
+    expect(observed.level).toBe('poor');
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-network-badge'))).toContain(
+      DEFAULT_MOBILE_MEET_LABELS.networkPoor,
+    );
+    expect(rtcVideoRenders).toBe(1);
+
+    // Open Overflow sheet & enable Data Saver (Audio Only) -> calls setLowDataMode(true) & shows Resume video banner
+    press(renderer, 'mobile-toolbar-overflow');
+    press(renderer, 'mobile-overflow-low-data-toggle');
+    await tick(15);
+    expect(lowDataCalls).toEqual([true]);
+    expect(client.getSnapshot().networkQuality.lowDataMode).toBe(true);
+    expect(findByTestId(renderer.getTree(), 'mobile-low-data-banner')).not.toBeNull();
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-network-badge'))).toContain(
+      DEFAULT_MOBILE_MEET_LABELS.lowDataModeShort,
+    );
+    expect(rtcVideoRenders).toBe(1);
+
+    // 1-tap "Resume video" button on banner calls setLowDataMode(false) and hides banner
+    press(renderer, 'mobile-low-data-resume-btn');
+    await tick(15);
+    expect(lowDataCalls).toEqual([true, false]);
+    expect(client.getSnapshot().networkQuality.lowDataMode).toBe(false);
+    expect(findByTestId(renderer.getTree(), 'mobile-low-data-banner')).toBeNull();
+    expect(rtcVideoRenders).toBe(1);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('wires setPreferredVideoPeer when focused peer changes and supports audioOnly vs video+audio recording selection', async () => {
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    const nurse = makePatient('peer-nurse');
+    const { client, transport } = createCallClient(doctor, [patient, nurse]);
+
+    const preferredCalls: Array<string | null> = [];
+    const origSetPreferred = client.setPreferredVideoPeer.bind(client);
+    client.setPreferredVideoPeer = async (peerId: string | null) => {
+      preferredCalls.push(peerId);
+      await origSetPreferred(peerId);
+    };
+
+    const startRecordingPayloads: unknown[] = [];
+    transport.onRequest('recording.start', (data) => {
+      startRecordingPayloads.push(data);
+      return { recordingId: 'rec-audio-1', status: 'recording' };
+    });
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={[createMobileRecordingPlugin({ placement: 'primary', requireConsent: false })]}
+      />,
+    );
+
+    // Pinning nurse boosts nurse as preferred video peer
+    press(renderer, `tile-press-${nurse.peerId}`);
+    await tick();
+    expect(preferredCalls).toContain(nurse.peerId);
+
+    // Open Recording panel -> host sees Video + Audio and Audio only (faster transcript) options
+    press(renderer, 'mobile-toolbar-plugin-recording-toggle');
+    expect(findByTestId(renderer.getTree(), 'mobile-recording-mode-video-audio')).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), 'mobile-recording-mode-audio-only')).not.toBeNull();
+
+    // Select Audio only (faster transcript) and press Start recording
+    press(renderer, 'mobile-recording-mode-audio-only');
+    expect(
+      findByTestId(renderer.getTree(), 'mobile-recording-mode-audio-only')!.props
+        .accessibilityState,
+    ).toEqual({ selected: true });
+    press(renderer, 'mobile-recording-action-btn');
+    await tick(15);
+
+    expect(startRecordingPayloads).toHaveLength(1);
+    expect(startRecordingPayloads[0]).toMatchObject({ audioOnly: true, requireConsent: false });
+
+    // Switching back to Video + Audio sends audioOnly: false
+    press(renderer, 'mobile-recording-mode-video-audio');
+    press(renderer, 'mobile-recording-action-btn');
+    await tick(15);
+    expect(startRecordingPayloads).toHaveLength(2);
+    expect(startRecordingPayloads[1]).toMatchObject({ audioOnly: false, requireConsent: false });
 
     renderer.unmount();
     await client.destroy();

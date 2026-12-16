@@ -4,6 +4,7 @@ import {
   decryptEnvelope,
   encryptEnvelope,
   type ChatMessage,
+  type ChatReplyPreview,
   type EncryptedEnvelope,
   type PresignedDownloadResult,
   type PresignedUploadResult,
@@ -64,6 +65,7 @@ export interface SendChatMessageOptions {
   text?: string;
   files?: readonly UploadInput[];
   attachmentIds?: readonly string[];
+  replyTo?: ChatReplyPreview;
   clientMessageId?: string;
   onUploadProgress?: (fileIndex: number, progress: number) => void;
 }
@@ -443,6 +445,7 @@ export class MeetChatClient {
         payload: {
           ...(options.text !== undefined ? { text: options.text } : {}),
           ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+          ...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
           clientMessageId,
         },
         aad: cryptoCtx.roomId,
@@ -456,6 +459,7 @@ export class MeetChatClient {
       response = await this.transport.request('chat.send', {
         ...(options.text !== undefined ? { text: options.text } : {}),
         ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+        ...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
         clientMessageId,
       });
     }

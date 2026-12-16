@@ -8,7 +8,7 @@ export interface TranscriptionLogger {
 }
 
 export interface TranscriptionPipelineConfig {
-  /** Pluggable Speech-to-Text provider (OpenAI Whisper, Deepgram, Mock, or custom) */
+  /** Pluggable Speech-to-Text provider (ElevenLabs Scribe, Deepgram, OpenAI Whisper, Mock, or custom) */
   sttProvider: SttProvider;
   /** Maximum concurrent per-track STT requests (default 4) */
   concurrency?: number;

@@ -289,6 +289,47 @@ export const PinOffIcon = createIcon(
   </>,
 );
 
+export const ReplyIcon = createIcon(
+  'reply',
+  <>
+    <path d="M9 17 4 12l5-5" />
+    <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
+  </>,
+);
+
+export const ZoomInIcon = createIcon(
+  'zoom-in',
+  <>
+    <circle cx="11" cy="11" r="7" />
+    <path d="m20 20-3.8-3.8" />
+    <path d="M11 8v6M8 11h6" />
+  </>,
+);
+
+export const ZoomOutIcon = createIcon(
+  'zoom-out',
+  <>
+    <circle cx="11" cy="11" r="7" />
+    <path d="m20 20-3.8-3.8" />
+    <path d="M8 11h6" />
+  </>,
+);
+
+export const PlayIcon = createIcon(
+  'play',
+  <path d="M7 5.25 18.5 12 7 18.75V5.25Z" fill="currentColor" stroke="none" />,
+);
+
+export const SignalIcon = createIcon(
+  'signal',
+  <>
+    <path d="M4 19v-3" />
+    <path d="M9.5 19v-7" />
+    <path d="M15 19V8" />
+    <path d="M20.5 19V4" />
+  </>,
+);
+
 /** Names accepted by `toolbar[].icon` and `panels[].icon` when a plugin passes a string. */
 export const MEET_ICONS: Readonly<Record<string, IconComponent>> = Object.freeze({
   mic: MicIcon,
@@ -326,4 +367,9 @@ export const MEET_ICONS: Readonly<Record<string, IconComponent>> = Object.freeze
   'layout-auto': LayoutAutoIcon,
   pin: PinIcon,
   'pin-off': PinOffIcon,
+  reply: ReplyIcon,
+  'zoom-in': ZoomInIcon,
+  'zoom-out': ZoomOutIcon,
+  play: PlayIcon,
+  signal: SignalIcon,
 });

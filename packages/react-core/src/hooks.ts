@@ -6,6 +6,7 @@ import type {
   MeetingConnectionState,
   MeetingErrorState,
   MeetingRecordingState,
+  NetworkQualitySnapshot,
   PeerRemoteStreams,
   TileViewport,
 } from '@scriptechn/meet-client-core';
@@ -59,12 +60,16 @@ const selectLocalMediaSlice = (state: MeetClientState) => ({
 const selectChatSlice = (state: MeetClientState) => ({
   messages: state.messages,
   uploads: state.uploads,
+  typingPeers: state.typingPeers,
   encryptionActive: state.encryptionActive,
 });
 
 const selectRecording = (state: MeetClientState): MeetingRecordingState => state.recording;
 
 const selectActiveSpeaker = (state: MeetClientState): string | null => state.activeSpeakerPeerId;
+
+const selectNetworkQuality = (state: MeetClientState): NetworkQualitySnapshot =>
+  state.networkQuality;
 
 function areResolvedPanelsEqual(
   a: readonly ResolvedPanel[],
@@ -260,12 +265,19 @@ export function useLocalMedia() {
   );
 }
 
+export interface ChatTypingPeer {
+  readonly peerId: string;
+  readonly displayName: string;
+}
+
 export interface UseChatResult {
   readonly messages: readonly ChatMessage[];
   readonly uploads: readonly FileUploadEntry[];
   readonly uploadsMap: Readonly<Record<string, FileUploadEntry>>;
+  readonly typingPeers: readonly ChatTypingPeer[];
   readonly encryptionActive: boolean;
   readonly sendMessage: MeetingPluginContext['commands']['sendChatMessage'];
+  readonly sendTyping: MeetingPluginContext['commands']['sendTyping'];
   readonly uploadFile: MeetingPluginContext['commands']['uploadFile'];
   readonly getDownloadUrl: MeetingPluginContext['commands']['getAttachmentDownloadUrl'];
   readonly loadHistory: MeetingPluginContext['commands']['getChatHistory'];
@@ -276,19 +288,28 @@ export function useChat(): UseChatResult {
   const slice = useMeetSelector(selectChatSlice, shallowEqual);
 
   const uploads = useMemo(() => Object.values(slice.uploads), [slice.uploads]);
+  const typingPeers = useMemo<readonly ChatTypingPeer[]>(
+    () =>
+      Object.values(slice.typingPeers)
+        .sort((a, b) => a.updatedAt - b.updatedAt)
+        .map(({ peerId, displayName }) => ({ peerId, displayName })),
+    [slice.typingPeers],
+  );
 
   return useMemo(
     () => ({
       messages: slice.messages,
       uploads,
       uploadsMap: slice.uploads,
+      typingPeers,
       encryptionActive: slice.encryptionActive,
       sendMessage: commands.sendChatMessage,
+      sendTyping: commands.sendTyping,
       uploadFile: commands.uploadFile,
       getDownloadUrl: commands.getAttachmentDownloadUrl,
       loadHistory: commands.getChatHistory,
     }),
-    [slice.messages, uploads, slice.uploads, slice.encryptionActive, commands],
+    [slice.messages, uploads, slice.uploads, typingPeers, slice.encryptionActive, commands],
   );
 }
 
@@ -319,6 +340,14 @@ export function useRecording(): UseRecordingResult {
 /** Subscribes ONLY to `state.activeSpeakerPeerId`. */
 export function useActiveSpeaker(): string | null {
   return useMeetSelector(selectActiveSpeaker);
+}
+
+/**
+ * Subscribes ONLY to `state.networkQuality` via `useSyncExternalStore`.
+ * Incurs ZERO re-renders on unrelated state updates (chat, participants, activeSpeaker, etc.).
+ */
+export function useNetworkQuality(): NetworkQualitySnapshot {
+  return useMeetSelector(selectNetworkQuality);
 }
 
 /** Subscribes ONLY to a single peer's live normalized voice activity level (`0..1`). */

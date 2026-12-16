@@ -593,8 +593,18 @@ describe('Telemedicine NestJS API (apps/example-nestjs-api)', () => {
     }
   });
 
-  test('wires STT provider priority (Deepgram > OpenAI/Self-Hosted Whisper > Mock), tracks recording lifecycle + presigned artifact URLs, and refines SOAP notes with LLM /chat/completions', async () => {
+  test('wires STT provider priority (ElevenLabs > Deepgram > OpenAI/Self-Hosted Whisper > Mock), decouples recording playback from transcription (video & audio-only), and refines SOAP notes with LLM /chat/completions', async () => {
     // 1. Verify STT provider selection priority
+    expect(
+      createConfiguredSttProvider({
+        ELEVENLABS_API_KEY: 'el-key',
+        ELEVENLABS_MODEL: 'scribe_v2',
+        ELEVENLABS_KEYTERMS: 'Lisinopril, Atorvastatin, HbA1c',
+        DEEPGRAM_API_KEY: 'dg-key',
+        OPENAI_API_KEY: 'sk-key',
+        WHISPER_BASE_URL: 'http://whisper:8000/v1',
+      }).name,
+    ).toBe('elevenlabs-scribe');
     expect(
       createConfiguredSttProvider({
         DEEPGRAM_API_KEY: 'dg-key',
@@ -692,14 +702,30 @@ describe('Telemedicine NestJS API (apps/example-nestjs-api)', () => {
       const transcribingBody = (await transcribingRes.json()) as VisitSummaryResponse;
       expect(transcribingBody.status).toBe('transcribing');
       expect(transcribingBody.summary).toBeNull();
+      // Decoupled playback: recording is immediately ready with playable url/downloadUrl while transcribing!
+      expect(transcribingBody.recordings[0]?.status).toBe('ready');
+      expect(transcribingBody.recordings[0]?.kind).toBe('video');
+      expect(transcribingBody.recordings[0]?.url).toContain('/api/storage/object?');
+      expect(transcribingBody.recordings[0]?.downloadUrl).toContain('/api/storage/object?');
+      expect(transcribingBody.recordings[0]?.compositeKey).toBe(`${prefix}/composite.mp4`);
+      expect(transcribingBody.recordings[0]?.audioKey).toBe(`${prefix}/audio.m4a`);
+      expect(transcribingBody.recordings[0]?.thumbnailKey).toBe(`${prefix}/thumbnail.jpg`);
+      expect(transcribingBody.recordings[0]?.durationMs).toBe(95_000);
+      expect(transcribingBody.recordings[0]?.sizeBytes).toBe(4);
+      expect(transcribingBody.recordings[0]?.size).toBe(4);
       expect(transcribingBody.recordings[0]?.compositeUrl).toContain('/api/storage/object?');
       expect(transcribingBody.recordings[0]?.audioUrl).toContain('/api/storage/object?');
       expect(transcribingBody.recordings[0]?.thumbnailUrl).toContain('/api/storage/object?');
       expect(transcribingBody.recordings[0]?.manifestUrl).toContain('/api/storage/object?');
 
-      // Verify presigned composite download URL actually downloads the stored bytes!
-      const downloadRes = await fetch(transcribingBody.recordings[0]!.compositeUrl!);
+      // A stale composing event must not regress an already-ready recording back to 'composing'
+      visitsService.onRecordingComposing({ recordingId: 'rec-live-1', roomId: visitId });
+      expect(visitsService.listVisitRecordings(visitId)[0]?.status).toBe('ready');
+
+      // Verify presigned url/downloadUrl actually downloads the stored bytes during 'transcribing'!
+      const downloadRes = await fetch(transcribingBody.recordings[0]!.url!);
       expect(downloadRes.status).toBe(200);
+      expect(new Uint8Array(await downloadRes.arrayBuffer())).toEqual(new Uint8Array([0, 0, 0, 24]));
 
       // 6. Transcript ready WITH external LLM configured -> calls /chat/completions and stores refined SOAP + segments
       let capturedLlmUrl = '';
@@ -786,7 +812,67 @@ describe('Telemedicine NestJS API (apps/example-nestjs-api)', () => {
       expect(readyBody.recordings[0]?.downloadUrl).toContain('/api/storage/object?');
       expect(readyBody.recordings[0]?.transcriptUrl).toContain('/api/storage/object?');
 
-      // 7. Failed recording tracking on a separate visit
+      // 7. Audio-only recording (no compositeKey, only audioKey/mixedAudioKey) is immediately playable during transcribing & survives transcription failure
+      const audioOnlyVisitId = 'visit-audio-only-1';
+      const audioPrefix = `meet/${audioOnlyVisitId}/recordings/rec-audio-1`;
+      const audioPayload = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+      await storageService.getAdapter().putObject({
+        key: `${audioPrefix}/audio.m4a`,
+        body: audioPayload,
+        contentType: 'audio/mp4',
+      });
+
+      visitsService.onRecordingComplete(
+        {
+          recordingId: 'rec-audio-1',
+          roomId: audioOnlyVisitId,
+          status: 'ready',
+          prefix: audioPrefix,
+          artifacts: [`${audioPrefix}/audio.m4a`, `${audioPrefix}/manifest.json`],
+          mixedAudioKey: `${audioPrefix}/audio.m4a`,
+          manifestKey: `${audioPrefix}/manifest.json`,
+          durationMs: 42_000,
+          startedAt: Date.now() - 42_000,
+          completedAt: Date.now(),
+        },
+        { expectingTranscription: true },
+      );
+
+      const audioSummaryRes = await fetch(`${baseUrl}/api/visits/${audioOnlyVisitId}/summary`);
+      expect(audioSummaryRes.status).toBe(200);
+      const audioSummaryBody = (await audioSummaryRes.json()) as VisitSummaryResponse;
+      expect(audioSummaryBody.status).toBe('transcribing');
+      expect(audioSummaryBody.summary).toBeNull();
+      expect(audioSummaryBody.recordings).toHaveLength(1);
+      expect(audioSummaryBody.recordings[0]?.status).toBe('ready');
+      expect(audioSummaryBody.recordings[0]?.kind).toBe('audio');
+      expect(audioSummaryBody.recordings[0]?.mimeType).toBe('audio/mp4');
+      expect(audioSummaryBody.recordings[0]?.compositeUrl).toBeUndefined();
+      expect(audioSummaryBody.recordings[0]?.audioKey).toBe(`${audioPrefix}/audio.m4a`);
+      expect(audioSummaryBody.recordings[0]?.url).toContain('/api/storage/object?');
+      expect(audioSummaryBody.recordings[0]?.url).toBe(audioSummaryBody.recordings[0]?.audioUrl);
+      expect(audioSummaryBody.recordings[0]?.downloadUrl).toBe(audioSummaryBody.recordings[0]?.audioUrl);
+      expect(audioSummaryBody.recordings[0]?.sizeBytes).toBe(audioPayload.byteLength);
+
+      const audioDownloadRes = await fetch(audioSummaryBody.recordings[0]!.url!);
+      expect(audioDownloadRes.status).toBe(200);
+      expect(new Uint8Array(await audioDownloadRes.arrayBuffer())).toEqual(audioPayload);
+
+      // Even if STT subsequently fails, the already-ready audio recording stays status='ready' and playable!
+      visitsService.onTranscriptionFailed({
+        recordingId: 'rec-audio-1',
+        roomId: audioOnlyVisitId,
+        failReason: 'transcription_failed: upstream timeout',
+      });
+      const sttFailRes = await fetch(`${baseUrl}/api/visits/${audioOnlyVisitId}/summary`);
+      expect(sttFailRes.status).toBe(200);
+      const sttFailBody = (await sttFailRes.json()) as VisitSummaryResponse;
+      expect(sttFailBody.status).toBe('failed');
+      expect(sttFailBody.failReason).toContain('transcription_failed');
+      expect(sttFailBody.recordings[0]?.status).toBe('ready');
+      expect(sttFailBody.recordings[0]?.url).toContain('/api/storage/object?');
+
+      // 8. Failed recording tracking on a separate visit
       const failedVisitId = 'visit-rec-failed-1';
       visitsService.onRecordingFailed({
         recordingId: 'rec-fail-1',

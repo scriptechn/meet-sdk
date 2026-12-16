@@ -42,6 +42,7 @@ import { AudioRouteSheet } from './AudioRouteSheet.js';
 import {
   MeetingDock,
   MeetingTopBar,
+  MobileLowDataBanner,
   SafeFrame,
   type MobileSafeAreaInsets,
 } from './MeetingChrome.js';
@@ -348,6 +349,10 @@ function MobileMeetingScreenInner({
     runControl('hold', () =>
       callKitBinding ? callKitBinding.setHeld(false) : meeting.setHeld(false),
     );
+  const handleDisableLowDataMode = useCallback(
+    () => meeting.client.setLowDataMode(false),
+    [meeting.client],
+  );
 
   const handleLeave = () =>
     runControl('leave', async () => {
@@ -548,6 +553,7 @@ function MobileMeetingScreenInner({
             encrypted={meeting.encryptionActive}
             currentRoute={currentRoute}
             onOpenAudio={openAudioSheet}
+            onOpenTools={openTools}
             effectiveLayout={effectiveLayout}
             showLayoutToggle={participants.length >= 2}
             onToggleLayout={handleToggleLayout}
@@ -558,6 +564,7 @@ function MobileMeetingScreenInner({
                 {labels.reconnectingBanner}
               </Notice>
             )}
+            <MobileLowDataBanner onResumeVideo={handleDisableLowDataMode} />
             {actionError && (
               <Notice tone="danger" testID="mobile-action-error">
                 {actionError}

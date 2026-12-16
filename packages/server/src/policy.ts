@@ -6,6 +6,7 @@ import {
   ChatRequestDownloadPayloadSchema,
   ChatRequestUploadPayloadSchema,
   ChatSendPayloadSchema,
+  ChatTypingPayloadSchema,
   ClientActionSchema,
   ConnectTransportPayloadSchema,
   ConsumePayloadSchema,
@@ -70,6 +71,7 @@ export const ACTION_PAYLOAD_SCHEMAS: Record<ClientAction, z.ZodTypeAny> = {
   'chat.keyExchange': ChatKeyExchangePayloadSchema,
   'chat.requestUpload': ChatRequestUploadPayloadSchema,
   'chat.send': ChatSendPayloadSchema,
+  'chat.typing': ChatTypingPayloadSchema,
   'chat.getHistory': ChatGetHistoryPayloadSchema.optional().default({ limit: 100 }),
   'chat.requestDownload': ChatRequestDownloadPayloadSchema,
 

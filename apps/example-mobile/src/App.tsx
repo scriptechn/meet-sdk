@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, 
 import {
   MeetClient,
   type JoinMeetingOptions,
-  type UploadInput,
 } from '@scriptechn/meet-client-core';
 import {
   getMeetCallKit,
@@ -17,6 +16,7 @@ import {
   createNitroWebRTCMediaAdapter,
   loadOptionalModule,
   type MobileSafeAreaInsets,
+  type MobileUploadInput,
   type NitroWebRTCAdapterOptions,
   type MeetingPlugin,
   type NitroRTCVideoViewProps,
@@ -68,7 +68,7 @@ interface ExpoDocumentPickerModule {
  */
 export function createExpoDocumentPickerHandler(
   pickerOverride?: ExpoDocumentPickerModule,
-): () => Promise<readonly UploadInput[] | null> {
+): () => Promise<readonly MobileUploadInput[] | null> {
   return async () => {
     const picker =
       pickerOverride ??
@@ -79,8 +79,8 @@ export function createExpoDocumentPickerHandler(
     }
 
     const result = await picker.getDocumentAsync({
-      type: ['application/pdf', 'image/*', 'text/plain'],
-      multiple: false,
+      type: ['image/*', 'application/pdf', 'text/plain'],
+      multiple: true,
       copyToCacheDirectory: true,
     });
 
@@ -88,15 +88,18 @@ export function createExpoDocumentPickerHandler(
       return null;
     }
 
-    const uploads: UploadInput[] = [];
+    const uploads: MobileUploadInput[] = [];
     for (const asset of result.assets) {
       const response = await fetch(asset.uri);
       const blob = await response.blob();
+      const resolvedType = asset.mimeType ?? blob.type ?? 'application/octet-stream';
+      const isImage = resolvedType.toLowerCase().startsWith('image/');
       uploads.push({
         name: asset.name,
-        type: asset.mimeType ?? blob.type ?? 'application/octet-stream',
+        type: resolvedType,
         size: asset.size ?? blob.size,
         data: blob,
+        ...(isImage && asset.uri ? { previewUri: asset.uri } : {}),
       });
     }
 

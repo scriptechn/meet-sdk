@@ -79,6 +79,11 @@ interface ConsumerRecord {
   cleanups: Array<() => void>;
 }
 
+export const DEFAULT_INITIAL_AVAILABLE_OUTGOING_BITRATE = 600_000;
+export const DEFAULT_MAX_INCOMING_BITRATE = 2_500_000;
+export const DEFAULT_AUDIO_CONSUMER_PRIORITY = 255;
+export const DEFAULT_VIDEO_CONSUMER_PRIORITY = 128;
+
 /**
  * Normalizes a mediasoup AudioLevelObserver dBov value (typically `-127..0`, threshold `-50`)
  * into a UI-friendly `0..1` voice activity level.
@@ -123,6 +128,7 @@ export class MediaWorkerEngine {
   private readonly useWebRtcServer: boolean;
   private readonly mediaCodecs: mediasoupTypes.RouterRtpCodecCapability[];
   private readonly initialAvailableOutgoingBitrate: number;
+  private readonly maxIncomingBitrate: number;
   private readonly logLevel: mediasoupTypes.WorkerLogLevel;
   private readonly logTags: mediasoupTypes.WorkerLogTag[];
   private readonly factory: MediasoupEngineFactory;
@@ -158,7 +164,9 @@ export class MediaWorkerEngine {
     this.mediaCodecs = config.mediaCodecs
       ? config.mediaCodecs.map((c) => ({ ...c, ...(c.parameters ? { parameters: { ...c.parameters } } : {}) }))
       : cloneDefaultMediaCodecs();
-    this.initialAvailableOutgoingBitrate = config.initialAvailableOutgoingBitrate ?? 1_000_000;
+    this.initialAvailableOutgoingBitrate =
+      config.initialAvailableOutgoingBitrate ?? DEFAULT_INITIAL_AVAILABLE_OUTGOING_BITRATE;
+    this.maxIncomingBitrate = config.maxIncomingBitrate ?? DEFAULT_MAX_INCOMING_BITRATE;
     this.logLevel = config.logLevel ?? 'warn';
     this.logTags = config.logTags ?? ['ice', 'dtls', 'rtp', 'srtp', 'rtcp'];
     this.factory = config.engineFactory ?? createMediasoupEngineFactory();
@@ -568,6 +576,22 @@ export class MediaWorkerEngine {
       appData: { peerId: params.peerId, direction: params.direction },
     });
 
+    if (
+      params.direction === 'send' &&
+      this.maxIncomingBitrate > 0 &&
+      typeof transport.setMaxIncomingBitrate === 'function'
+    ) {
+      try {
+        await transport.setMaxIncomingBitrate(this.maxIncomingBitrate);
+      } catch (err) {
+        this.logger?.warn('Failed to set maxIncomingBitrate on send WebRtcTransport', {
+          nodeId: this.nodeId,
+          transportId: transport.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
     this.registerTransport(routerRec, 'webrtc', transport, params.peerId);
 
     return {
@@ -689,6 +713,24 @@ export class MediaWorkerEngine {
     });
 
     this.registerConsumer(routerRec.id, transportRec.id, consumer);
+
+    // Prioritize audio RTP packets (255) strictly ahead of video (128) under BWE congestion
+    if (transportRec.kind === 'webrtc' && typeof consumer.setPriority === 'function') {
+      const defaultPriority =
+        consumer.kind === 'audio'
+          ? DEFAULT_AUDIO_CONSUMER_PRIORITY
+          : DEFAULT_VIDEO_CONSUMER_PRIORITY;
+      try {
+        await consumer.setPriority(defaultPriority);
+      } catch (err) {
+        this.logger?.warn('Failed to apply default consumer RTP priority', {
+          nodeId: this.nodeId,
+          consumerId: consumer.id,
+          kind: consumer.kind,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
 
     return {
       id: consumer.id,

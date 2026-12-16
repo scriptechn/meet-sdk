@@ -2,6 +2,7 @@ import { useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import type { AudioRoute } from '@scriptechn/meet-react-native-callkit';
 import {
   PluginSlot,
+  useNetworkQuality,
   usePluginContext,
   usePluginRegistry,
   useRecording,
@@ -27,7 +28,7 @@ import {
   useMobileMeetLabels,
   useMobileMeetTheme,
 } from '../theme.js';
-import { Badge, ControlButton, PluginGlyph } from '../ui.js';
+import { ActionButton, Badge, ControlButton, PluginGlyph } from '../ui.js';
 import { audioRouteIcon, formatAudioRouteLabel } from './AudioRouteSheet.js';
 import { resolvePluginLabel } from './MobilePanelSheet.js';
 
@@ -129,6 +130,125 @@ export function RecordingPill({
   );
 }
 
+export interface MobileNetworkBadgeProps {
+  readonly onPress?: () => void;
+  readonly testID?: string;
+}
+
+/**
+ * Isolated leaf network-quality & Data Saver badge.
+ *
+ * Subscribes ONLY to `useNetworkQuality()` so periodic stats polls never re-render the top
+ * bar, stage, or any `<RTCVideoView />`. Hidden when the connection is healthy and Data Saver
+ * is off.
+ */
+export function MobileNetworkBadge({
+  onPress,
+  testID = 'mobile-network-badge',
+}: MobileNetworkBadgeProps): ReactNode {
+  const styles = useStyles();
+  const { tokens, labels } = useMobileMeetTheme();
+  const quality = useNetworkQuality();
+
+  if (quality.level === 'good' && !quality.lowDataMode) {
+    return null;
+  }
+
+  const isPoor = !quality.lowDataMode && quality.level === 'poor';
+  const badgeText = quality.lowDataMode
+    ? labels.lowDataModeShort
+    : isPoor
+      ? labels.networkPoor
+      : labels.networkConstrained;
+  const toneStyle = isPoor ? styles.netPillPoor : styles.netPillWarn;
+  const fgColor = isPoor ? tokens.colors.dangerText : tokens.colors.warningText;
+  const detailParts: string[] = [badgeText];
+  if (quality.rttMs !== null) detailParts.push(`${Math.round(quality.rttMs)} ms`);
+  if (quality.packetLossPct !== null && quality.packetLossPct > 0) {
+    detailParts.push(`${quality.packetLossPct.toFixed(1)}%`);
+  }
+  const a11yLabel = detailParts.join(', ');
+
+  const content = (
+    <>
+      <MeetIcon name="signal" size={12} color={fgColor} />
+      <Text style={[styles.netPillText, { color: fgColor }]} numberOfLines={1}>
+        {badgeText}
+      </Text>
+    </>
+  );
+
+  if (onPress) {
+    return (
+      <Pressable
+        onPress={onPress}
+        testID={testID}
+        accessibilityRole="button"
+        accessibilityLabel={a11yLabel}
+        hitSlop={4}
+        style={({ pressed }) => [styles.netPill, toneStyle, pressed && styles.actionPillPressed]}
+      >
+        {content}
+      </Pressable>
+    );
+  }
+
+  return (
+    <View style={[styles.netPill, toneStyle]} testID={testID} accessible accessibilityLabel={a11yLabel}>
+      {content}
+    </View>
+  );
+}
+
+export interface MobileLowDataBannerProps {
+  readonly onResumeVideo: () => void | Promise<void>;
+  readonly testID?: string;
+}
+
+/**
+ * Isolated leaf stage banner displayed while Data Saver (Audio Only) is active, offering a
+ * 1-tap "Resume video" action without re-rendering `<MeetingStage />` or video surfaces.
+ */
+export function MobileLowDataBanner({
+  onResumeVideo,
+  testID = 'mobile-low-data-banner',
+}: MobileLowDataBannerProps): ReactNode {
+  const styles = useStyles();
+  const { tokens, labels } = useMobileMeetTheme();
+  const { lowDataMode } = useNetworkQuality();
+  const [resuming, setResuming] = useState(false);
+
+  if (!lowDataMode) return null;
+
+  const handleResume = () => {
+    setResuming(true);
+    void Promise.resolve(onResumeVideo()).finally(() => setResuming(false));
+  };
+
+  return (
+    <View
+      style={styles.lowDataBanner}
+      testID={testID}
+      accessibilityLiveRegion="polite"
+    >
+      <View style={styles.lowDataInfo}>
+        <MeetIcon name="signal" size={15} color={tokens.colors.warningText} />
+        <Text style={styles.lowDataText} numberOfLines={2}>
+          {labels.lowDataModeBanner}
+        </Text>
+      </View>
+      <ActionButton
+        compact
+        tone="secondary"
+        label={labels.resumeVideo}
+        busy={resuming}
+        onPress={handleResume}
+        testID="mobile-low-data-resume-btn"
+      />
+    </View>
+  );
+}
+
 interface SlotErrorProps {
   readonly pluginErrorFallback: PluginErrorFallback;
   readonly onPluginError?: (pluginId: string, error: Error, errorInfo: ErrorInfo) => void;
@@ -142,6 +262,7 @@ export interface MeetingTopBarProps extends SlotErrorProps {
   readonly encrypted: boolean;
   readonly currentRoute?: AudioRoute;
   readonly onOpenAudio: () => void;
+  readonly onOpenTools?: () => void;
   /** Active effective stage layout (`'gallery'` or `'speaker'`). */
   readonly effectiveLayout?: 'gallery' | 'speaker';
   /** Shows the Gallery / Speaker toggle button when 2+ participants are in the call. */
@@ -156,6 +277,7 @@ export function MeetingTopBar({
   encrypted,
   currentRoute,
   onOpenAudio,
+  onOpenTools,
   effectiveLayout = 'speaker',
   showLayoutToggle = false,
   onToggleLayout,
@@ -210,6 +332,7 @@ export function MeetingTopBar({
               </Text>
             </View>
           )}
+          <MobileNetworkBadge onPress={onOpenTools} />
         </View>
         <PluginSlot
           slotId="header.center"
@@ -469,6 +592,40 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
   },
   recDot: { width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.onDanger },
   recText: { ...typography.caption, fontSize: 11, fontWeight: '700', color: colors.onDanger },
+
+  netPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 1,
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+    borderRadius: radii.pill,
+  },
+  netPillWarn: { backgroundColor: colors.warningSoft },
+  netPillPoor: { backgroundColor: colors.dangerSoft },
+  netPillText: {
+    ...typography.caption,
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+
+  lowDataBanner: {
+    ...shadows.floating,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingStart: 14,
+    paddingEnd: 10,
+    paddingVertical: 9,
+    borderRadius: radii.medium,
+    backgroundColor: colors.warningSoft,
+  },
+  lowDataInfo: { flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 },
+  lowDataText: { ...typography.footnote, fontWeight: '600', color: colors.warningText, flex: 1 },
 
   bottomStack: { gap: 10, paddingHorizontal: 12, paddingBottom: 8 },
   actions: { flexGrow: 0, marginHorizontal: -12 },

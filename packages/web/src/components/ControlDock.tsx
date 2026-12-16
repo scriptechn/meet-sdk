@@ -35,6 +35,7 @@ import {
   VideoOffIcon,
 } from './Icons.js';
 import { useMeetLabels } from './MeetUi.js';
+import { DataSaverMenuItem } from './NetworkQualityBadge.js';
 import { WebPluginErrorFallback } from './PluginErrorFallback.js';
 
 type PluginErrorHandler = (pluginId: string, error: Error, errorInfo: ErrorInfo) => void;
@@ -188,8 +189,7 @@ export function ControlDock({
   const menuItems = [...folded, ...toolbar.overflow];
   const foldedBadge = folded.some((item) => Boolean(item.badgeValue) && item.pluginId === 'builtin:chat');
   const showScreenInMenu = compact && canScreen;
-  const hasMenu =
-    menuItems.length > 0 || showScreenInMenu || fullscreen.supported || (compact && canAudio);
+  const hasMenu = true;
 
   const micLabel = micMuted ? labels.unmute : labels.mute;
   const camLabel = camOff ? labels.startVideo : labels.stopVideo;
@@ -400,6 +400,9 @@ export function ControlDock({
                   </span>
                 </button>
               )}
+              <div className="meet-menu__group">
+                <DataSaverMenuItem />
+              </div>
             </div>
           )}
         </div>

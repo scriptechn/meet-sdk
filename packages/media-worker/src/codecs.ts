@@ -11,11 +11,15 @@ import type { types as mediasoupTypes } from 'mediasoup';
 export const VIDEO_ORIENTATION_HEADER_EXTENSION_URI = 'urn:3gpp:video-orientation';
 
 /**
- * Default production router media codecs:
- * - Opus (48kHz stereo/mono, in-band FEC + DTX enabled)
- * - VP8
- * - VP9 (profile 2)
- * - H264 (Constrained Baseline + High profile with packetization-mode=1, level-asymmetry-allowed=1)
+ * Default production router media codecs (100% compatible with `scriptechn/mediasoup-recorder:1`):
+ * - Opus (48kHz mono voice with in-band FEC + DTX + 36kbps cap for speech clarity under packet loss)
+ * - VP9 (profile 0 8-bit 4:2:0 for superior low-bitrate compression on weak links)
+ * - H264 (Constrained Baseline 42e01f + High 640032 for mobile hardware acceleration)
+ * - VP8 (universal WebRTC fallback)
+ * - VP9 (profile 2 10-bit for HDR-capable endpoints)
+ *
+ * All video codecs use a conservative 600 kbps start bitrate to prevent initial bufferbloat
+ * on constrained 300-600 kbps cellular/Wi-Fi links.
  */
 export const DEFAULT_MEDIA_CODECS: readonly mediasoupTypes.RouterRtpCodecCapability[] = [
   {
@@ -26,16 +30,11 @@ export const DEFAULT_MEDIA_CODECS: readonly mediasoupTypes.RouterRtpCodecCapabil
     parameters: {
       useinbandfec: 1,
       usedtx: 1,
-      stereo: 1,
-      'sprop-stereo': 1,
-    },
-  },
-  {
-    kind: 'video',
-    mimeType: 'video/VP8',
-    clockRate: 90000,
-    parameters: {
-      'x-google-start-bitrate': 1000,
+      stereo: 0,
+      'sprop-stereo': 0,
+      maxaveragebitrate: 36000,
+      minptime: 10,
+      ptime: 20,
     },
   },
   {
@@ -43,8 +42,8 @@ export const DEFAULT_MEDIA_CODECS: readonly mediasoupTypes.RouterRtpCodecCapabil
     mimeType: 'video/VP9',
     clockRate: 90000,
     parameters: {
-      'profile-id': 2,
-      'x-google-start-bitrate': 1000,
+      'profile-id': 0,
+      'x-google-start-bitrate': 600,
     },
   },
   {
@@ -55,7 +54,7 @@ export const DEFAULT_MEDIA_CODECS: readonly mediasoupTypes.RouterRtpCodecCapabil
       'packetization-mode': 1,
       'profile-level-id': '42e01f',
       'level-asymmetry-allowed': 1,
-      'x-google-start-bitrate': 1000,
+      'x-google-start-bitrate': 600,
     },
   },
   {
@@ -66,7 +65,24 @@ export const DEFAULT_MEDIA_CODECS: readonly mediasoupTypes.RouterRtpCodecCapabil
       'packetization-mode': 1,
       'profile-level-id': '640032',
       'level-asymmetry-allowed': 1,
-      'x-google-start-bitrate': 1000,
+      'x-google-start-bitrate': 600,
+    },
+  },
+  {
+    kind: 'video',
+    mimeType: 'video/VP8',
+    clockRate: 90000,
+    parameters: {
+      'x-google-start-bitrate': 600,
+    },
+  },
+  {
+    kind: 'video',
+    mimeType: 'video/VP9',
+    clockRate: 90000,
+    parameters: {
+      'profile-id': 2,
+      'x-google-start-bitrate': 600,
     },
   },
 ];

@@ -7,8 +7,10 @@ import {
 } from '@scriptechn/meet-protocol';
 import {
   DeepgramSttProvider,
+  ElevenLabsScribeSttProvider,
   MockSttProvider,
   OpenAIWhisperSttProvider,
+  createElevenLabsScribeSttProvider,
   createTranscriptionPipeline,
   formatTimestampMs,
 } from '../src/index.js';
@@ -727,5 +729,237 @@ describe('Built-in STT Providers', () => {
       text: 'Much milder since starting the new dosage.',
     });
     await pipeline.close();
+  });
+
+  test('ElevenLabsScribeSttProvider groups Arabic word-level timestamps into timed segments (punctuation ؟/., pauses > 1.2s, > 22 words) and computes confidence', async () => {
+    let capturedUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+    let capturedForm: FormData | undefined;
+
+    const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = String(input);
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      capturedForm = init?.body as FormData;
+      return new Response(
+        JSON.stringify({
+          language_code: 'ar',
+          text: 'السلام عليكم دكتور، هل أستمر على الدواء؟ عندي صداع خفيف منذ أمس بعد الظهر',
+          words: [
+            // Sentence 1: split on Arabic question mark `؟`
+            { text: 'السلام', start: 0.2, end: 0.6, type: 'word', logprob: -0.02 },
+            { text: ' ', start: 0.6, end: 0.65, type: 'spacing', logprob: 0.0 },
+            { text: 'عليكم', start: 0.65, end: 1.0, type: 'word', logprob: -0.04 },
+            { text: ' ', start: 1.0, end: 1.05, type: 'spacing', logprob: 0.0 },
+            { text: 'دكتور،', start: 1.05, end: 1.5, type: 'word', logprob: -0.01 },
+            { text: ' ', start: 1.5, end: 1.55, type: 'spacing' },
+            { text: 'هل', start: 1.55, end: 1.8, type: 'word', logprob: -0.02 },
+            { text: ' ', start: 1.8, end: 1.85, type: 'spacing' },
+            { text: 'أستمر', start: 1.85, end: 2.3, type: 'word', logprob: -0.03 },
+            { text: ' ', start: 2.3, end: 2.35, type: 'spacing' },
+            { text: 'على', start: 2.35, end: 2.6, type: 'word', logprob: -0.02 },
+            { text: ' ', start: 2.6, end: 2.65, type: 'spacing' },
+            { text: 'الدواء؟', start: 2.65, end: 3.1, type: 'word', logprob: -0.02 },
+            { text: '(cough)', start: 3.1, end: 3.25, type: 'audio_event' },
+            { text: ' ', start: 3.25, end: 3.4, type: 'spacing' },
+            // Sentence 2: ends right before a 1.5s pause (4.3s -> 5.8s)
+            { text: 'عندي', start: 3.4, end: 3.8, type: 'word', logprob: -0.05 },
+            { text: ' ', start: 3.8, end: 3.85, type: 'spacing' },
+            { text: 'صداع', start: 3.85, end: 4.3, type: 'word', logprob: -0.05 },
+            { text: ' ', start: 4.3, end: 5.8, type: 'spacing' },
+            // Sentence 3: after pause > 1.2s
+            { text: 'خفيف', start: 5.8, end: 6.2, type: 'word', logprob: -0.01 },
+            { text: ' ', start: 6.2, end: 6.25, type: 'spacing' },
+            { text: 'منذ', start: 6.25, end: 6.5, type: 'word', logprob: -0.01 },
+            { text: ' ', start: 6.5, end: 6.55, type: 'spacing' },
+            { text: 'أمس.', start: 6.55, end: 7.0, type: 'word', logprob: -0.01 },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const provider = createElevenLabsScribeSttProvider({
+      apiKey: 'el-secret-key',
+      fetchImpl: fakeFetch,
+    });
+    expect(provider.name).toBe('elevenlabs-scribe');
+
+    const segments = await provider.transcribeTrack({
+      recordingId: 'rec-ar-1',
+      roomId: 'visit-ar',
+      peerId: 'peer-patient',
+      participantId: 'pat-1',
+      displayName: 'Patient',
+      trackOffsetMs: 0,
+      mimeType: 'audio/mp4',
+      audioBytes: new Uint8Array([0, 0, 0, 24]),
+      languageHint: 'ar',
+    });
+
+    expect(capturedUrl).toBe('https://api.elevenlabs.io/v1/speech-to-text');
+    expect(capturedHeaders['xi-api-key']).toBe('el-secret-key');
+    expect(capturedForm?.get('model_id')).toBe('scribe_v2');
+    expect(capturedForm?.get('language_code')).toBe('ar');
+    expect(capturedForm?.get('timestamps_granularity')).toBe('word');
+    expect(capturedForm?.get('tag_audio_events')).toBe('false');
+    const uploadedFile = capturedForm?.get('file') as File;
+    expect(uploadedFile.name).toBe('peer-patient.m4a');
+    expect(uploadedFile.type).toBe('audio/mp4');
+
+    expect(segments).toHaveLength(3);
+    expect(segments[0]).toMatchObject({
+      startMs: 200,
+      endMs: 3100,
+      text: 'السلام عليكم دكتور، هل أستمر على الدواء؟',
+      language: 'ar',
+    });
+    expect(segments[0]?.confidence).toBeGreaterThan(0.95);
+    expect(segments[0]?.confidence).toBeLessThanOrEqual(1);
+
+    expect(segments[1]).toMatchObject({
+      startMs: 3400,
+      endMs: 4300,
+      text: 'عندي صداع',
+      language: 'ar',
+    });
+    expect(segments[1]?.confidence).toBeCloseTo(Math.exp(-0.05), 3);
+
+    expect(segments[2]).toMatchObject({
+      startMs: 5800,
+      endMs: 7000,
+      text: 'خفيف منذ أمس.',
+      language: 'ar',
+    });
+
+    // Also verify long unpunctuated utterance (> 22 words) splits cleanly
+    const manyWords = Array.from({ length: 26 }, (_, i) => [
+      { text: `word${i + 1}`, start: i * 0.3, end: i * 0.3 + 0.25, type: 'word' },
+      ...(i < 25 ? [{ text: ' ', start: i * 0.3 + 0.25, end: (i + 1) * 0.3, type: 'spacing' }] : []),
+    ]).flat();
+
+    const longProvider = new ElevenLabsScribeSttProvider({
+      apiKey: 'el-long-key',
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ language_code: 'en', words: manyWords }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as unknown as typeof fetch,
+    });
+    const longSegments = await longProvider.transcribeTrack({
+      recordingId: 'rec-long',
+      roomId: 'visit-long',
+      peerId: 'peer-doc',
+      participantId: 'doc-1',
+      displayName: 'Doctor',
+      trackOffsetMs: 0,
+      mimeType: 'audio/webm;codecs=opus',
+      audioBytes: new Uint8Array([1, 2, 3]),
+    });
+    expect(longSegments).toHaveLength(2);
+    expect(longSegments[0]?.text.split(' ')).toHaveLength(22);
+    expect(longSegments[1]?.text.split(' ')).toHaveLength(4);
+  });
+
+  test('ElevenLabsScribeSttProvider omits language_code for auto, forwards keyterms + xi-api-key, falls back to text, and handles errors safely', async () => {
+    const capturedRequests: Array<{
+      url: string;
+      headers: Record<string, string>;
+      languageCode: FormDataEntryValue | null;
+      keyterms: FormDataEntryValue[];
+      fileName: string;
+      fileType: string;
+    }> = [];
+
+    const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const form = init?.body as FormData;
+      const file = form.get('file') as File;
+      capturedRequests.push({
+        url: String(input),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        languageCode: form.get('language_code'),
+        keyterms: form.getAll('keyterms'),
+        fileName: file.name,
+        fileType: file.type,
+      });
+      return new Response(
+        JSON.stringify({
+          language_code: 'ar',
+          text: 'المريض يأخذ ليسينوبريل عشرة ملغ يومياً',
+          words: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const provider = new ElevenLabsScribeSttProvider({
+      apiKey: 'el-super-secret-token',
+      baseUrl: 'https://eu.elevenlabs.internal/',
+      keyterms: ['  Lisinopril ', '', 'Atorvastatin', 'HbA1c  '],
+      fetchImpl: fakeFetch,
+    });
+
+    const segments = await provider.transcribeTrack({
+      recordingId: 'rec-2',
+      roomId: 'visit-2',
+      peerId: 'p-1',
+      participantId: 'u-1',
+      displayName: 'Doctor',
+      trackOffsetMs: 0,
+      mimeType: 'audio/ogg;codecs=opus',
+      audioBytes: new Uint8Array([5, 6, 7]),
+      languageHint: 'auto',
+    });
+
+    expect(capturedRequests).toHaveLength(1);
+    expect(capturedRequests[0]?.url).toBe('https://eu.elevenlabs.internal/v1/speech-to-text');
+    expect(capturedRequests[0]?.headers['xi-api-key']).toBe('el-super-secret-token');
+    expect(capturedRequests[0]?.languageCode).toBeNull();
+    expect(capturedRequests[0]?.keyterms).toEqual(['Lisinopril', 'Atorvastatin', 'HbA1c']);
+    expect(capturedRequests[0]?.fileName).toBe('p-1.ogg');
+    expect(capturedRequests[0]?.fileType).toBe('audio/ogg');
+
+    // Falls back to single segment from `data.text` when `words` is empty
+    expect(segments).toEqual([
+      {
+        startMs: 0,
+        endMs: 0,
+        text: 'المريض يأخذ ليسينوبريل عشرة ملغ يومياً',
+        language: 'ar',
+      },
+    ]);
+
+    // Constructor requires non-empty apiKey
+    expect(() => new ElevenLabsScribeSttProvider({ apiKey: '   ' })).toThrow(
+      'ElevenLabsScribeSttProvider requires an apiKey',
+    );
+
+    // Non-2xx response throws clean error without leaking apiKey
+    const failingProvider = new ElevenLabsScribeSttProvider({
+      apiKey: 'el-never-leak-me',
+      fetchImpl: (async () =>
+        new Response('{"detail":"quota_exceeded"}', {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        })) as unknown as typeof fetch,
+    });
+    let caughtError: Error | null = null;
+    try {
+      await failingProvider.transcribeTrack({
+        recordingId: 'rec-err',
+        roomId: 'visit-err',
+        peerId: 'p-err',
+        participantId: 'u-err',
+        displayName: 'Patient',
+        trackOffsetMs: 0,
+        mimeType: 'audio/wav',
+        audioBytes: new Uint8Array([1, 2]),
+      });
+    } catch (err) {
+      caughtError = err as Error;
+    }
+    expect(caughtError).not.toBeNull();
+    expect(caughtError?.message).toContain('HTTP 429');
+    expect(caughtError?.message).toContain('quota_exceeded');
+    expect(caughtError?.message).not.toContain('el-never-leak-me');
   });
 });

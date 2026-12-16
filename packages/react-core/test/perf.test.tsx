@@ -28,11 +28,15 @@ import {
   useLocalMedia,
   useMeetSelector,
   useMeeting,
+  useNetworkQuality,
   useParticipant,
   useParticipants,
   usePeerRemoteStreams,
+  usePluginContext,
   usePluginRegistry,
   useRecording,
+  type ChatTypingPeer,
+  type MeetingCommands,
   type MeetingInternalContextValue,
   type MeetingPlugin,
   type PluginComponentProps,
@@ -1242,6 +1246,228 @@ describe('react-core zero-waste selector-based subscriptions', () => {
     expect(observed.levelA).toBe(0);
     expect(counts.audioLevelB).toBe(1);
     expect(counts.participants).toBe(1);
+
+    root.unmount();
+    await client.destroy();
+  });
+
+  test('typingPeers & networkQuality updates are strictly selector-isolated (ZERO re-renders on useParticipants, video tiles, and unrelated hooks) and commands expose setLowDataMode/setPreferredVideoPeer/sendTyping', async () => {
+    const sentRequests: Array<{ action: ClientAction; data: unknown }> = [];
+    class RecordingTransport implements SignalingTransport {
+      state: SignalingConnectionState = 'connected';
+      async connect(): Promise<void> {}
+      async request<T = unknown>(action: ClientAction, data: unknown = {}): Promise<T> {
+        sentRequests.push({ action, data });
+        return {} as T;
+      }
+      onEvent(): () => void {
+        return () => {};
+      }
+      onStateChange(): () => void {
+        return () => {};
+      }
+      close(): void {
+        this.state = 'closed';
+      }
+    }
+
+    const client = new MeetClient({
+      transport: new RecordingTransport(),
+      heartbeatIntervalMs: 0,
+      networkAdaptationPollIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    const peerA = makePeer('peer-a', 'Dr. Ada', 'doctor');
+    const peerB = makePeer('peer-b', 'Patient Sam', 'patient');
+    const streamA = makeRemoteStream('cons-a', 'peer-a');
+    const initialRemoteStreams = { 'cons-a': streamA };
+
+    client.store.setState({
+      roomId: 'room-iso',
+      sessionId: 'sess-iso',
+      connectionState: 'connected',
+      me: peerA,
+      participants: { 'peer-a': peerA, 'peer-b': peerB },
+      remoteStreams: initialRemoteStreams,
+      remoteStreamsByPeer: syncPeerRemoteStreams({}, initialRemoteStreams),
+    });
+
+    const counts = {
+      participants: 0,
+      tileA: 0,
+      chat: 0,
+      networkQuality: 0,
+      meeting: 0,
+      localMedia: 0,
+      recording: 0,
+      activeSpeaker: 0,
+    };
+
+    const captured: {
+      typingPeers: readonly ChatTypingPeer[];
+      networkLevel: string;
+      lowData: boolean;
+      sendTyping: ((isTyping: boolean) => Promise<void>) | null;
+      commands: MeetingCommands | null;
+    } = {
+      typingPeers: [],
+      networkLevel: 'good',
+      lowData: false,
+      sendTyping: null,
+      commands: null,
+    };
+
+    function ParticipantsView(): ReactNode {
+      counts.participants += 1;
+      useParticipants();
+      return null;
+    }
+
+    function TileA(): ReactNode {
+      counts.tileA += 1;
+      useParticipant('peer-a');
+      usePeerRemoteStreams('peer-a');
+      return null;
+    }
+
+    function ChatPanel(): ReactNode {
+      counts.chat += 1;
+      const chat = useChat();
+      captured.typingPeers = chat.typingPeers;
+      captured.sendTyping = chat.sendTyping;
+      return null;
+    }
+
+    function NetworkBadge(): ReactNode {
+      counts.networkQuality += 1;
+      const nq = useNetworkQuality();
+      captured.networkLevel = nq.level;
+      captured.lowData = nq.lowDataMode;
+      return null;
+    }
+
+    function Header(): ReactNode {
+      counts.meeting += 1;
+      useMeeting();
+      const pluginCtx = usePluginContext();
+      captured.commands = pluginCtx.commands;
+      return null;
+    }
+
+    function Controls(): ReactNode {
+      counts.localMedia += 1;
+      useLocalMedia();
+      return null;
+    }
+
+    function RecBadge(): ReactNode {
+      counts.recording += 1;
+      useRecording();
+      return null;
+    }
+
+    function SpeakerBadge(): ReactNode {
+      counts.activeSpeaker += 1;
+      useActiveSpeaker();
+      return null;
+    }
+
+    const root = new HeadlessReactRoot();
+    root.render(
+      <MeetingProvider client={client}>
+        <ParticipantsView />
+        <TileA />
+        <ChatPanel />
+        <NetworkBadge />
+        <Header />
+        <Controls />
+        <RecBadge />
+        <SpeakerBadge />
+      </MeetingProvider>,
+    );
+
+    expect(counts).toEqual({
+      participants: 1,
+      tileA: 1,
+      chat: 1,
+      networkQuality: 1,
+      meeting: 1,
+      localMedia: 1,
+      recording: 1,
+      activeSpeaker: 1,
+    });
+    expect(captured.typingPeers).toEqual([]);
+    expect(captured.networkLevel).toBe('good');
+    expect(captured.lowData).toBe(false);
+
+    // 1. Rapid typingPeers updates -> ONLY useChat re-renders (0 re-renders on useParticipants, TileA, NetworkBadge, etc.!)
+    for (let i = 1; i <= 15; i += 1) {
+      client.store.setState({
+        typingPeers: {
+          'peer-b': { peerId: 'peer-b', displayName: 'Patient Sam', updatedAt: 1700000000000 + i },
+        },
+      });
+    }
+    expect(counts.chat).toBe(16);
+    expect(captured.typingPeers).toEqual([{ peerId: 'peer-b', displayName: 'Patient Sam' }]);
+    expect(counts.participants).toBe(1);
+    expect(counts.tileA).toBe(1);
+    expect(counts.networkQuality).toBe(1);
+    expect(counts.meeting).toBe(1);
+    expect(counts.localMedia).toBe(1);
+    expect(counts.recording).toBe(1);
+    expect(counts.activeSpeaker).toBe(1);
+
+    // Clear typingPeers -> ONLY useChat re-renders
+    client.store.setState({ typingPeers: {} });
+    expect(counts.chat).toBe(17);
+    expect(captured.typingPeers).toEqual([]);
+    expect(counts.participants).toBe(1);
+    expect(counts.tileA).toBe(1);
+    expect(counts.networkQuality).toBe(1);
+
+    // 2. Rapid networkQuality updates -> ONLY useNetworkQuality re-renders (0 re-renders on useParticipants, useChat, TileA, etc.!)
+    for (let i = 1; i <= 20; i += 1) {
+      client.store.setState({
+        networkQuality: {
+          level: i % 2 === 0 ? 'poor' : 'constrained',
+          uplinkScore: i % 2 === 0 ? 2 : 5,
+          downlinkScore: 6,
+          rttMs: 250 + i * 20,
+          packetLossPct: i % 2 === 0 ? 12 : 5,
+          availableOutgoingBitrateKbps: i % 2 === 0 ? 180 : 480,
+          activeSimulcastLayers: i % 2 === 0 ? 1 : 2,
+          lowDataMode: false,
+          updatedAt: Date.now() + i,
+        },
+      });
+    }
+    expect(counts.networkQuality).toBe(21);
+    expect(captured.networkLevel).toBe('poor');
+    expect(counts.participants).toBe(1);
+    expect(counts.tileA).toBe(1);
+    expect(counts.chat).toBe(17);
+    expect(counts.meeting).toBe(1);
+    expect(counts.localMedia).toBe(1);
+    expect(counts.recording).toBe(1);
+    expect(counts.activeSpeaker).toBe(1);
+
+    // 3. Commands expose setLowDataMode, setPreferredVideoPeer, and sendTyping
+    expect(captured.commands).not.toBeNull();
+    expect(typeof captured.commands!.setLowDataMode).toBe('function');
+    expect(typeof captured.commands!.setPreferredVideoPeer).toBe('function');
+    expect(typeof captured.commands!.sendTyping).toBe('function');
+    expect(captured.sendTyping).toBe(captured.commands!.sendTyping);
+
+    await captured.commands!.setLowDataMode(true);
+    expect(captured.lowData).toBe(true);
+    expect(counts.networkQuality).toBe(22);
+    expect(counts.participants).toBe(1);
+
+    await captured.commands!.setPreferredVideoPeer('peer-b');
+    await captured.sendTyping!(true);
+    expect(sentRequests.some((r) => r.action === 'chat.typing')).toBe(true);
 
     root.unmount();
     await client.destroy();

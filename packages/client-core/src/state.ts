@@ -9,6 +9,10 @@ import type {
   RecordingStopReason,
 } from '@scriptechn/meet-protocol';
 import type { MediaStreamLike, MediaTrackLike } from './media-adapter.js';
+import {
+  createInitialNetworkQuality,
+  type NetworkQualitySnapshot,
+} from './network-adaptation.js';
 
 export type MeetingConnectionState =
   | 'idle'
@@ -89,6 +93,12 @@ export interface FileUploadEntry {
   readonly cancel: () => void;
 }
 
+export interface TypingPeerEntry {
+  readonly peerId: string;
+  readonly displayName: string;
+  readonly updatedAt: number;
+}
+
 export interface MeetingErrorState {
   readonly code: MeetErrorCode | string;
   readonly message: string;
@@ -116,8 +126,10 @@ export interface MeetClientState {
   readonly activeSpeakerPeerId: string | null;
   readonly audioLevels: Readonly<Record<string, number>>;
   readonly consumerScores: Readonly<Record<string, ConsumerScore>>;
+  readonly networkQuality: NetworkQualitySnapshot;
   readonly recording: MeetingRecordingState;
   readonly messages: readonly ChatMessage[];
+  readonly typingPeers: Readonly<Record<string, TypingPeerEntry>>;
   readonly uploads: Readonly<Record<string, FileUploadEntry>>;
   readonly error: MeetingErrorState | null;
   readonly encryptionActive: boolean;
@@ -165,10 +177,12 @@ export function createInitialMeetState(): MeetClientState {
     activeSpeakerPeerId: null,
     audioLevels: {},
     consumerScores: {},
+    networkQuality: createInitialNetworkQuality(),
     recording: {
       status: 'idle',
     },
     messages: [],
+    typingPeers: {},
     uploads: {},
     error: null,
     encryptionActive: false,

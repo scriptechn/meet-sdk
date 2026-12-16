@@ -1,7 +1,9 @@
-import { useEffect, useRef, type ErrorInfo, type ReactNode } from 'react';
+import { useContext, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
 import {
+  MeetingInternalContext,
   PluginComponentRenderer,
   PluginErrorBoundary,
+  useNetworkQuality,
   type MeetingPluginContext,
   type PluginErrorFallback,
   type PluginErrorFallbackProps,
@@ -21,7 +23,7 @@ import {
   useMobileMeetTheme,
   type MobileMeetLabels,
 } from '../theme.js';
-import { ActionButton, Badge, PluginGlyph, SheetFrame, formatBadge } from '../ui.js';
+import { ActionButton, Badge, PluginGlyph, SheetFrame, SwitchTrack, formatBadge } from '../ui.js';
 
 export type MobilePanelPresentation = 'bottom-sheet' | 'full-drawer';
 
@@ -268,9 +270,77 @@ function ToolRow({
   );
 }
 
+function DataSaverSwitchRow({
+  lowDataMode,
+  ctx,
+}: {
+  readonly lowDataMode: boolean;
+  readonly ctx: MeetingPluginContext;
+}): ReactNode {
+  const styles = useStyles();
+  const { tokens, labels } = useMobileMeetTheme();
+  const [pending, setPending] = useState(false);
+
+  const handleToggle = () => {
+    if (pending) return;
+    setPending(true);
+    void ctx.commands
+      .setLowDataMode(!lowDataMode)
+      .catch(() => undefined)
+      .finally(() => setPending(false));
+  };
+
+  return (
+    <Pressable
+      disabled={pending}
+      onPress={handleToggle}
+      testID="mobile-overflow-low-data-toggle"
+      accessibilityRole="switch"
+      accessibilityLabel={labels.lowDataMode}
+      accessibilityHint={labels.lowDataModeHint}
+      accessibilityState={{ checked: lowDataMode, busy: pending }}
+      style={({ pressed }) => [
+        styles.toolRow,
+        pressed && styles.toolRowPressed,
+        pending && styles.toolRowDisabled,
+      ]}
+    >
+      <View style={[styles.toolGlyph, lowDataMode && styles.toolGlyphWarn]}>
+        <MeetIcon
+          name="signal"
+          size={20}
+          color={lowDataMode ? tokens.colors.warningText : tokens.colors.text}
+        />
+      </View>
+      <View style={styles.toolCopy}>
+        <Text style={styles.toolLabel} numberOfLines={1}>
+          {labels.lowDataMode}
+        </Text>
+        <Text style={styles.toolSublabel} numberOfLines={2}>
+          {labels.lowDataModeHint}
+        </Text>
+      </View>
+      <SwitchTrack on={lowDataMode} />
+    </Pressable>
+  );
+}
+
+function ReactiveDataSaverRow({ ctx }: { readonly ctx: MeetingPluginContext }): ReactNode {
+  const { lowDataMode } = useNetworkQuality();
+  return <DataSaverSwitchRow lowDataMode={lowDataMode} ctx={ctx} />;
+}
+
+function DataSaverOverflowRow({ ctx }: { readonly ctx: MeetingPluginContext }): ReactNode {
+  const internal = useContext(MeetingInternalContext);
+  if (internal) {
+    return <ReactiveDataSaverRow ctx={ctx} />;
+  }
+  return <DataSaverSwitchRow lowDataMode={Boolean(ctx.state.networkQuality?.lowDataMode)} ctx={ctx} />;
+}
+
 /**
  * Sheet listing `overflow` toolbar actions (Chat, People, Recording and host plugins), any
- * panels without a toolbar button of their own, and a shortcut to audio settings.
+ * panels without a toolbar button of their own, Data Saver toggle, and a shortcut to audio settings.
  */
 export function MobileOverflowSheet({
   visible,
@@ -344,6 +414,8 @@ export function MobileOverflowSheet({
           );
         })}
 
+        <DataSaverOverflowRow ctx={ctx} />
+
         <ToolRow
           label={labels.audioSettings}
           glyph={<MeetIcon name="speaker" size={20} color={colors.text} />}
@@ -407,5 +479,8 @@ const useStyles = createThemedStyles(({ colors, radii, typography }) => ({
     justifyContent: 'center',
   },
   toolGlyphActive: { backgroundColor: colors.accentSoft },
+  toolGlyphWarn: { backgroundColor: colors.warningSoft },
+  toolCopy: { flex: 1, gap: 2 },
   toolLabel: { ...typography.headline, fontWeight: '500', color: colors.text, flex: 1 },
+  toolSublabel: { ...typography.caption, color: colors.textMuted },
 }));

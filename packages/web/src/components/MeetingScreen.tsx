@@ -16,6 +16,7 @@ import {
   MeetingProvider,
   PluginGuardRejectedError,
   PluginSlot,
+  useActiveSpeaker,
   useLocalMedia,
   useMeeting,
   useParticipants,
@@ -37,6 +38,7 @@ import type { DeviceKind } from './DeviceMenu.js';
 import { HeaderBar } from './HeaderBar.js';
 import { AlertTriangleIcon, XIcon } from './Icons.js';
 import { MeetUiContext, useMeetUi, useMeetUiValue, type MeetUiOptions } from './MeetUi.js';
+import { LowDataModeBanner } from './NetworkQualityBadge.js';
 import { WebPluginErrorFallback } from './PluginErrorFallback.js';
 import { PreJoinScreen, type MediaChoices } from './PreJoinScreen.js';
 import { RemoteAudio } from './RemoteAudio.js';
@@ -224,6 +226,12 @@ function MeetingScreenInner({
     if (pinnedKey && !tiles.some((tile) => tile.key === pinnedKey)) {
       setPinnedKey(null);
     }
+  }, [pinnedKey, tiles]);
+
+  const pinnedPeerId = useMemo(() => {
+    if (!pinnedKey) return null;
+    const pinnedTile = tiles.find((tile) => tile.key === pinnedKey);
+    return pinnedTile && !pinnedTile.isLocal ? pinnedTile.peerId : null;
   }, [pinnedKey, tiles]);
 
   const handleLayoutModeChange = useCallback((nextMode: StageLayoutMode) => {
@@ -456,6 +464,11 @@ function MeetingScreenInner({
     'call',
     <>
       {/* Remote audio lives outside the tiles so layout changes never interrupt it */}
+      <PreferredVideoPeerSync
+        client={client}
+        localPeerId={me?.peerId ?? null}
+        pinnedPeerId={pinnedPeerId}
+      />
       <div className="meet-sr-only" aria-hidden="true">
         {remoteAudio.map((entry) => (
           <RemoteAudio
@@ -505,6 +518,7 @@ function MeetingScreenInner({
               <span>{labels.reconnectingBanner}</span>
             </div>
           )}
+          <LowDataModeBanner />
           {actionError && (
             <div className="meet-banner meet-banner--danger" role="alert">
               <AlertTriangleIcon size={18} />
@@ -564,6 +578,37 @@ function MeetingScreenInner({
       />
     </>,
   );
+}
+
+/**
+ * Isolated leaf effect syncing mediasoup consumer video priority with the pinned peer
+ * or active remote speaker without causing stage re-renders.
+ */
+function PreferredVideoPeerSync({
+  client,
+  localPeerId,
+  pinnedPeerId,
+}: {
+  readonly client: MeetClient;
+  readonly localPeerId: string | null;
+  readonly pinnedPeerId: string | null;
+}): ReactNode {
+  const activeSpeakerPeerId = useActiveSpeaker();
+  const activeRemoteSpeaker =
+    activeSpeakerPeerId && activeSpeakerPeerId !== localPeerId ? activeSpeakerPeerId : null;
+  const preferredPeerId = pinnedPeerId ?? activeRemoteSpeaker;
+
+  useEffect(() => {
+    void client.setPreferredVideoPeer(preferredPeerId).catch(() => {});
+  }, [client, preferredPeerId]);
+
+  useEffect(() => {
+    return () => {
+      void client.setPreferredVideoPeer(null).catch(() => {});
+    };
+  }, [client]);
+
+  return null;
 }
 
 /** Measures the stage here so resizing re-renders the dock only. */
