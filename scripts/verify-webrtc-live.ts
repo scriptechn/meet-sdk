@@ -10,16 +10,30 @@
  *   bun run scripts/verify-webrtc-live.ts https://meet.example.com
  */
 import { spawn } from 'bun';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const baseUrl = (process.argv[2] ?? 'http://127.0.0.1:3001').replace(/\/+$/, '');
-const chromeBin =
-  process.env.CHROME_BIN ||
-  (process.platform === 'darwin'
-    ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-    : 'google-chrome');
+
+function resolveChromeBinary(): string {
+  if (process.env.CHROME_BIN) return process.env.CHROME_BIN;
+  if (process.platform === 'darwin') {
+    return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  }
+  const candidates = [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return 'google-chrome';
+}
+
+const chromeBin = resolveChromeBinary();
 
 interface PeerHandle {
   readonly label: string;
@@ -31,10 +45,15 @@ interface PeerHandle {
 
 async function openChromePeer(port: number, label: string): Promise<{ proc: ReturnType<typeof spawn>; dir: string; peer: PeerHandle }> {
   const dir = mkdtempSync(join(tmpdir(), `meet-e2e-${label}-`));
+  const linuxSandboxFlags =
+    process.platform === 'linux' || process.env.CI
+      ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+      : [];
   const proc = spawn(
     [
       chromeBin,
       '--headless=new',
+      ...linuxSandboxFlags,
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${dir}`,
       '--use-fake-ui-for-media-stream',

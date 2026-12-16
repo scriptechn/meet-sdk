@@ -145,6 +145,8 @@ export class MeetingServer {
   private readonly driverUnsubscribers: Array<() => void> = [];
   private readonly notifiedTranscripts = new Set<string>();
   private readonly lastActiveSpeakerByRoom = new Map<string, string | null>();
+  private staleSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private staleSweepRunning = false;
 
   private closing = false;
 
@@ -201,6 +203,16 @@ export class MeetingServer {
         void this.handleTranscriptReady(doc);
       });
       this.driverUnsubscribers.push(unsub);
+    }
+
+    const sweepIntervalMs = options.staleParticipantSweepIntervalMs ?? 30_000;
+    if (sweepIntervalMs > 0) {
+      this.staleSweepTimer = setInterval(() => {
+        void this.sweepStaleParticipants();
+      }, sweepIntervalMs);
+      if (typeof this.staleSweepTimer.unref === 'function') {
+        this.staleSweepTimer.unref();
+      }
     }
   }
 
@@ -325,6 +337,11 @@ export class MeetingServer {
   async close(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
+
+    if (this.staleSweepTimer) {
+      clearInterval(this.staleSweepTimer);
+      this.staleSweepTimer = null;
+    }
 
     for (const timer of this.disconnectTimers.values()) {
       clearTimeout(timer);
@@ -3391,6 +3408,27 @@ export class MeetingServer {
 
   // --- Media Worker Failover ---
 
+  private async sweepStaleParticipants(): Promise<void> {
+    if (this.closing || this.staleSweepRunning) return;
+    this.staleSweepRunning = true;
+    try {
+      const activeRoomIds = Array.from(this.roomLocalConnections.keys());
+      for (const roomId of activeRoomIds) {
+        if (this.closing) break;
+        try {
+          await this.withRoomLifecycleLock(roomId, async () => {
+            if (this.closing) return;
+            await this.pruneStaleParticipantsLocked(roomId, '', Date.now());
+          });
+        } catch {
+          // Best-effort sweep per room; never disrupt active calls
+        }
+      }
+    } finally {
+      this.staleSweepRunning = false;
+    }
+  }
+
   /**
    * Sweeps ghost participants left behind in Redis if a prior API pod crashed or restarted
    * before its in-memory disconnect timer fired. Only removes peers that have no live local
@@ -3402,7 +3440,9 @@ export class MeetingServer {
     excludePeerId: string,
     now: number,
   ): Promise<number> {
-    const staleThresholdMs = Math.max(90_000, (this.options.disconnectGraceMs ?? 60_000) * 2);
+    const staleThresholdMs =
+      this.options.staleSessionThresholdMs ??
+      Math.max(90_000, (this.options.disconnectGraceMs ?? 60_000) * 2);
     const participants = await this.stateStore.listParticipants(roomId);
     if (participants.length === 0) return 0;
 

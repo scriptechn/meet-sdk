@@ -53,6 +53,26 @@ jobs:
       - name: Build apps
         run: bun run --filter './apps/*' --if-present build
 
+      - name: Real 2-peer Chrome WebRTC frame-decode E2E gate
+        env:
+          NODE_ENV: development
+          MEDIA_MODE: embedded
+          ALLOW_DEMO_TOKEN_ENDPOINT: "true"
+          SERVE_WEB_DIST_DIR: ${{ github.workspace }}/apps/example-web/dist
+          PORT: "3001"
+          HOST: 127.0.0.1
+        run: |
+          bun run --cwd apps/example-nestjs-api src/main.ts &
+          API_PID=$!
+          trap "kill $API_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3001/api/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          bun run scripts/verify-webrtc-live.ts http://127.0.0.1:3001
+
       - name: Live Redis multi-pod + remote MediaWorker integration test
         env:
           REDIS_TEST_URL: redis://127.0.0.1:6379

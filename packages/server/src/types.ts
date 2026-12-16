@@ -164,6 +164,10 @@ export interface MeetingServerOptions {
   maxConnectionsPerIp?: number;
   heartbeatIntervalMs?: number;
   disconnectGraceMs?: number;
+  /** Interval in ms for proactive background sweeping of ghost participants on active rooms (default: 30_000; 0 disables). */
+  staleParticipantSweepIntervalMs?: number;
+  /** Override threshold in ms after which a participant with no heartbeat/local socket is pruned as stale (default: max(90_000, disconnectGraceMs * 2)). */
+  staleSessionThresholdMs?: number;
   logger?: MeetingServerLogger;
 }
 

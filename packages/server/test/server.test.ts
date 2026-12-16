@@ -2256,4 +2256,83 @@ describe('MeetingServer (@scriptechn/meet-server)', () => {
       await closeHttpServer(httpServer);
     }
   });
+
+  test('13. background ghost-participant sweeper removes crashed-pod peers mid-call and broadcasts peer.left', async () => {
+    const stateStore = new MemoryRoomStateStore();
+    const media = new MockMediaDriver();
+
+    const server = new MeetingServer({
+      media,
+      stateStore,
+      staleParticipantSweepIntervalMs: 30,
+      staleSessionThresholdMs: 50,
+      ice: { getIceServers: async () => [] },
+      auth: {
+        async authorizeJoin() {
+          return {
+            participantId: 'user-doc-live',
+            displayName: 'Dr. Live',
+            role: 'doctor',
+            permissions: ['media:audio', 'media:video', 'chat:send'],
+          };
+        },
+      },
+    });
+
+    const { server: httpServer, port } = await startHttpServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    const ws = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    try {
+      await ws.rpc<RoomStateSnapshot>('session.join', {
+        roomId: 'visit-midcall-sweep',
+        token: 'tok',
+      });
+
+      // Simulate another peer on a different pod whose pod hard-crashed mid-call
+      const staleAt = Date.now() - 2_000;
+      await stateStore.upsertParticipant('visit-midcall-sweep', {
+        peerId: 'peer-crashed-pod',
+        participantId: 'user-crashed',
+        displayName: 'Crashed Pod Peer',
+        role: 'patient',
+        permissions: ['media:audio', 'media:video'],
+        joinedAt: staleAt,
+      });
+      await stateStore.setSession({
+        sessionId: 'sess-crashed-pod',
+        roomId: 'visit-midcall-sweep',
+        peerId: 'peer-crashed-pod',
+        participantId: 'user-crashed',
+        status: 'joined',
+        participant: {
+          peerId: 'peer-crashed-pod',
+          participantId: 'user-crashed',
+          displayName: 'Crashed Pod Peer',
+          role: 'patient',
+          permissions: ['media:audio', 'media:video'],
+          joinedAt: staleAt,
+        },
+        podId: 'dead-pod-9',
+        connectionId: 'dead-conn-9',
+        connected: true,
+        createdAt: staleAt,
+        lastSeenAt: staleAt,
+      });
+
+      const leftEvt = await ws.waitForEvent(
+        'peer.left',
+        (d) => (d as { peerId?: string }).peerId === 'peer-crashed-pod',
+        2_000,
+      );
+      expect(leftEvt.data).toMatchObject({ peerId: 'peer-crashed-pod', reason: 'timeout' });
+      expect((await stateStore.listParticipants('visit-midcall-sweep')).map((p) => p.peerId)).not.toContain(
+        'peer-crashed-pod',
+      );
+      expect(await stateStore.getSession('sess-crashed-pod')).toBeNull();
+    } finally {
+      await ws.close();
+      await server.close();
+      await closeHttpServer(httpServer);
+    }
+  });
 });
