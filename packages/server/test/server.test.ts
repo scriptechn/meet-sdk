@@ -2103,4 +2103,67 @@ describe('MeetingServer (@scriptechn/meet-server)', () => {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }
   });
+
+  test('11. auto-recovers stale room in state store pointing to a dead media worker after restart', async () => {
+    const stateStore = new MemoryRoomStateStore();
+    await stateStore.setRoom({
+      roomId: 'visit-stale-101',
+      mediaNodeId: 'media-dead-old',
+      routerId: 'router-dead-old',
+      locked: false,
+      closed: false,
+      createdAt: Date.now() - 60_000,
+      updatedAt: Date.now() - 60_000,
+    });
+
+    const media = new MockMediaDriver();
+    const origGetCaps = media.getRouterRtpCapabilities.bind(media);
+    media.getRouterRtpCapabilities = (async (params?: { nodeId: string; routerId: string }) => {
+      if (params?.nodeId === 'media-dead-old') {
+        throw Object.assign(new Error('dead worker'), { code: 'MEDIA_WORKER_TIMEOUT' });
+      }
+      return origGetCaps();
+    }) as typeof media.getRouterRtpCapabilities;
+
+    const server = new MeetingServer({
+      media,
+      stateStore,
+      ice: { getIceServers: async () => [] },
+      auth: {
+        async authorizeJoin() {
+          return {
+            participantId: 'doc-1',
+            displayName: 'Dr. Recovery',
+            role: 'doctor',
+            permissions: ['media:audio', 'media:video', 'chat:send'],
+          };
+        },
+      },
+    });
+
+    const { server: httpServer, port } = await startHttpServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    const ws = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    try {
+      const join = await ws.rpc<RoomStateSnapshot>('session.join', {
+        roomId: 'visit-stale-101',
+        token: 'tok',
+      });
+      expect(join.status).toBe('joined');
+
+      const caps = await ws.rpc<{ rtpCapabilities: Record<string, unknown> }>(
+        'media.getRouterRtpCapabilities',
+        {},
+      );
+      expect(caps.rtpCapabilities).toBeDefined();
+
+      const updatedRoom = await stateStore.getRoom('visit-stale-101');
+      expect(updatedRoom?.mediaNodeId).toBe('media-node-1');
+      expect(updatedRoom?.routerId).not.toBe('router-dead-old');
+    } finally {
+      await ws.close();
+      await server.close();
+      await closeHttpServer(httpServer);
+    }
+  });
 });

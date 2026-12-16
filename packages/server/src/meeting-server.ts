@@ -1541,6 +1541,9 @@ export class MeetingServer {
         if (existing.closed) {
           throw new MeetProtocolError('ROOM_CLOSED', 'Room has been closed');
         }
+        if (await this.shouldRecoverRoomMediaOnJoin(existing)) {
+          await this.recoverRoomRouterLocked(existing, authorized.region);
+        }
       } else {
         let created: { nodeId: string; routerId: string; rtpCapabilities: Record<string, unknown> };
         try {
@@ -2054,11 +2057,31 @@ export class MeetingServer {
     conn: ClientConnection,
   ): Promise<{ rtpCapabilities: Record<string, unknown> }> {
     const room = await this.getActiveRoom(conn.roomId!);
-    const rtpCapabilities = await this.options.media.getRouterRtpCapabilities({
-      nodeId: room.mediaNodeId,
-      routerId: room.routerId,
-    });
-    return { rtpCapabilities };
+    try {
+      const rtpCapabilities = await this.options.media.getRouterRtpCapabilities({
+        nodeId: room.mediaNodeId,
+        routerId: room.routerId,
+      });
+      return { rtpCapabilities };
+    } catch (err) {
+      if (!this.isRecoverableMediaRouterError(err)) {
+        throw err;
+      }
+      const recoveredCaps = await this.withRoomLifecycleLock(room.roomId, async () => {
+        const fresh = await this.stateStore.getRoom(room.roomId);
+        if (!fresh || fresh.closed) {
+          throw new MeetProtocolError('ROOM_CLOSED', 'Room has been closed');
+        }
+        if (fresh.mediaNodeId === room.mediaNodeId && fresh.routerId === room.routerId) {
+          return this.recoverRoomRouterLocked(fresh);
+        }
+        return this.options.media.getRouterRtpCapabilities({
+          nodeId: fresh.mediaNodeId,
+          routerId: fresh.routerId,
+        });
+      });
+      return { rtpCapabilities: recoveredCaps };
+    }
   }
 
   private async handleSetRtpCapabilities(
@@ -3366,6 +3389,156 @@ export class MeetingServer {
   }
 
   // --- Media Worker Failover ---
+
+  private isRecoverableMediaRouterError(err: unknown): boolean {
+    return (
+      err instanceof MeetProtocolError &&
+      (err.code === 'MEDIA_WORKER_TIMEOUT' ||
+        err.code === 'MEDIA_WORKER_UNAVAILABLE' ||
+        err.code === 'MEDIA_WORKER_ERROR')
+    );
+  }
+
+  private async shouldRecoverRoomMediaOnJoin(room: RoomRecord): Promise<boolean> {
+    if (room.mediaUnavailable) {
+      return true;
+    }
+    let healthyNodes: Array<{ nodeId: string }>;
+    try {
+      healthyNodes = await this.options.media.listHealthyNodes();
+    } catch {
+      return false;
+    }
+    if (healthyNodes.length === 0 || healthyNodes.some((n) => n.nodeId === room.mediaNodeId)) {
+      return false;
+    }
+
+    const participants = await this.stateStore.listParticipants(room.roomId);
+    if (participants.length === 0) {
+      return true;
+    }
+
+    // Node is absent from healthy list while participants exist: distinguish a live draining node
+    // (responds in ms) from a dead/restarted worker (times out).
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const alive = await Promise.race([
+        this.options.media
+          .getRouterRtpCapabilities({ nodeId: room.mediaNodeId, routerId: room.routerId })
+          .then(() => true)
+          .catch(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), 1_500);
+          if (typeof timer.unref === 'function') {
+            timer.unref();
+          }
+        }),
+      ]);
+      return !alive;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Re-allocates a room's mediasoup router onto a healthy media worker and clears stale
+   * transports/producers/consumers belonging to the dead node. Must be called under room lock.
+   */
+  private async recoverRoomRouterLocked(
+    room: RoomRecord,
+    region?: string,
+  ): Promise<Record<string, unknown>> {
+    const oldNodeId = room.mediaNodeId;
+    const oldRouterId = room.routerId;
+    const roomId = room.roomId;
+
+    void this.options.media.closeRouter({ nodeId: oldNodeId, routerId: oldRouterId }).catch(() => {});
+
+    let next: { nodeId: string; routerId: string; rtpCapabilities: Record<string, unknown> };
+    try {
+      next = await this.options.media.createRouter({ roomId, region });
+    } catch (err) {
+      if (err instanceof MeetProtocolError) throw err;
+      throw new MeetProtocolError(
+        'MEDIA_WORKER_UNAVAILABLE',
+        err instanceof Error ? err.message : 'Failed to recover media router',
+      );
+    }
+
+    room.mediaNodeId = next.nodeId;
+    room.routerId = next.routerId;
+    room.mediaUnavailable = false;
+    room.updatedAt = Date.now();
+    await this.stateStore.setRoom(room);
+
+    const [transports, producers, consumers, recording] = await Promise.all([
+      this.stateStore.listTransports(roomId),
+      this.stateStore.listProducers(roomId),
+      this.stateStore.listConsumers(roomId),
+      this.stateStore.getRecording(roomId),
+    ]);
+
+    const staleTransportIds = transports
+      .filter((t) => t.mediaNodeId === oldNodeId)
+      .map((t) => t.transportId);
+    const staleProducerIds = producers
+      .filter((p) => p.mediaNodeId === oldNodeId)
+      .map((p) => p.producerId);
+    const staleConsumerIds = consumers
+      .filter((c) => c.mediaNodeId === oldNodeId)
+      .map((c) => c.consumerId);
+
+    if (
+      staleTransportIds.length > 0 ||
+      staleProducerIds.length > 0 ||
+      staleConsumerIds.length > 0
+    ) {
+      if (this.stateStore.deleteMediaObjectsBatch) {
+        await this.stateStore.deleteMediaObjectsBatch(roomId, {
+          transportIds: staleTransportIds,
+          producerIds: staleProducerIds,
+          consumerIds: staleConsumerIds,
+        });
+      } else {
+        await Promise.all([
+          ...staleTransportIds.map((id) => this.stateStore.deleteTransport(roomId, id)),
+          ...staleProducerIds.map((id) => this.stateStore.deleteProducer(roomId, id)),
+          ...staleConsumerIds.map((id) => this.stateStore.deleteConsumer(roomId, id)),
+        ]);
+      }
+    }
+
+    if (recording && recording.mediaNodeId === oldNodeId && ACTIVE_RECORDING_STATUSES.has(recording.status)) {
+      recording.status = 'failed';
+      recording.updatedAt = Date.now();
+      await this.stateStore.setRecording(recording);
+      await this.stateStore.publishRoomEvent(roomId, {
+        roomId,
+        event: 'recording.statusChanged',
+        data: {
+          recordingId: recording.recordingId,
+          status: 'failed',
+          stopReason: 'media_node_lost',
+        },
+      });
+    }
+
+    if (staleTransportIds.length > 0 || staleProducerIds.length > 0 || staleConsumerIds.length > 0) {
+      await this.stateStore.publishRoomEvent(roomId, {
+        roomId,
+        event: 'media.workerFailover',
+        data: {
+          oldNodeId,
+          newNodeId: next.nodeId,
+          newRouterId: next.routerId,
+          routerRtpCapabilities: next.rtpCapabilities,
+          producers: [],
+        },
+      });
+    }
+
+    return next.rtpCapabilities;
+  }
 
   private async handleMediaNodeLost(nodeId: string): Promise<void> {
     if (this.closing) return;
