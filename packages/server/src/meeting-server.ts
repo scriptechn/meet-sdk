@@ -1541,6 +1541,7 @@ export class MeetingServer {
         if (existing.closed) {
           throw new MeetProtocolError('ROOM_CLOSED', 'Room has been closed');
         }
+        await this.pruneStaleParticipantsLocked(existing.roomId, peerId, now);
         if (await this.shouldRecoverRoomMediaOnJoin(existing)) {
           await this.recoverRoomRouterLocked(existing, authorized.region);
         }
@@ -3389,6 +3390,96 @@ export class MeetingServer {
   }
 
   // --- Media Worker Failover ---
+
+  /**
+   * Sweeps ghost participants left behind in Redis if a prior API pod crashed or restarted
+   * before its in-memory disconnect timer fired. Only removes peers that have no live local
+   * socket on this pod AND whose session record is missing or stale beyond the heartbeat window.
+   * Must be called under the room lifecycle lock.
+   */
+  private async pruneStaleParticipantsLocked(
+    roomId: string,
+    excludePeerId: string,
+    now: number,
+  ): Promise<number> {
+    const staleThresholdMs = Math.max(90_000, (this.options.disconnectGraceMs ?? 60_000) * 2);
+    const participants = await this.stateStore.listParticipants(roomId);
+    if (participants.length === 0) return 0;
+
+    const liveLocalPeers = new Set<string>();
+    const localIds = this.roomLocalConnections.get(roomId);
+    if (localIds) {
+      for (const connId of localIds) {
+        const c = this.connections.get(connId);
+        if (c && !c.closed && c.peerId) {
+          liveLocalPeers.add(c.peerId);
+        }
+      }
+    }
+
+    const stalePeers: Array<{ peerId: string; sessionId: string | null }> = [];
+    for (const p of participants) {
+      if (p.peerId === excludePeerId || liveLocalPeers.has(p.peerId)) continue;
+      const sessId = await this.stateStore.getPeerSessionId(roomId, p.peerId);
+      const sess = sessId ? await this.stateStore.getSession(sessId) : null;
+      if (!sess || now - sess.lastSeenAt > staleThresholdMs) {
+        stalePeers.push({ peerId: p.peerId, sessionId: sessId });
+      }
+    }
+
+    if (stalePeers.length === 0) return 0;
+
+    const [transports, producers, consumers] = await Promise.all([
+      this.stateStore.listTransports(roomId),
+      this.stateStore.listProducers(roomId),
+      this.stateStore.listConsumers(roomId),
+    ]);
+
+    const stalePeerIds = new Set(stalePeers.map((s) => s.peerId));
+    const staleTransportIds = transports
+      .filter((t) => stalePeerIds.has(t.peerId))
+      .map((t) => t.transportId);
+    const staleProducerIds = producers
+      .filter((p) => stalePeerIds.has(p.peerId))
+      .map((p) => p.producerId);
+    const staleConsumerIds = consumers
+      .filter((c) => stalePeerIds.has(c.peerId))
+      .map((c) => c.consumerId);
+
+    if (
+      staleTransportIds.length > 0 ||
+      staleProducerIds.length > 0 ||
+      staleConsumerIds.length > 0
+    ) {
+      if (this.stateStore.deleteMediaObjectsBatch) {
+        await this.stateStore.deleteMediaObjectsBatch(roomId, {
+          transportIds: staleTransportIds,
+          producerIds: staleProducerIds,
+          consumerIds: staleConsumerIds,
+        });
+      } else {
+        await Promise.all([
+          ...staleTransportIds.map((id) => this.stateStore.deleteTransport(roomId, id)),
+          ...staleProducerIds.map((id) => this.stateStore.deleteProducer(roomId, id)),
+          ...staleConsumerIds.map((id) => this.stateStore.deleteConsumer(roomId, id)),
+        ]);
+      }
+    }
+
+    for (const { peerId, sessionId } of stalePeers) {
+      await this.stateStore.removeParticipant(roomId, peerId);
+      if (sessionId) {
+        await this.stateStore.deleteSession(sessionId);
+      }
+      await this.stateStore.publishRoomEvent(roomId, {
+        roomId,
+        event: 'peer.left',
+        data: { peerId, reason: 'timeout' },
+      });
+    }
+
+    return stalePeers.length;
+  }
 
   private isRecoverableMediaRouterError(err: unknown): boolean {
     return (

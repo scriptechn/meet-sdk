@@ -2166,4 +2166,94 @@ describe('MeetingServer (@scriptechn/meet-server)', () => {
       await closeHttpServer(httpServer);
     }
   });
+
+  test('12. auto-prunes stale ghost participants left in Redis after an API pod restart', async () => {
+    const stateStore = new MemoryRoomStateStore();
+    const media = new MockMediaDriver();
+    const oldTs = Date.now() - 180_000; // 3 minutes stale (no heartbeat)
+
+    const created = await media.createRouter({ roomId: 'visit-ghost-room' });
+    await stateStore.setRoom({
+      roomId: 'visit-ghost-room',
+      mediaNodeId: created.nodeId,
+      routerId: created.routerId,
+      locked: false,
+      closed: false,
+      createdAt: oldTs,
+      updatedAt: oldTs,
+    });
+    await stateStore.upsertParticipant('visit-ghost-room', {
+      peerId: 'peer-ghost-1',
+      participantId: 'user-ghost-1',
+      displayName: 'Ghost Doctor',
+      role: 'doctor',
+      permissions: ['media:audio', 'media:video'],
+      joinedAt: oldTs,
+    });
+    await stateStore.setSession({
+      sessionId: 'sess-ghost-1',
+      roomId: 'visit-ghost-room',
+      peerId: 'peer-ghost-1',
+      participantId: 'user-ghost-1',
+      status: 'joined',
+      participant: {
+        peerId: 'peer-ghost-1',
+        participantId: 'user-ghost-1',
+        displayName: 'Ghost Doctor',
+        role: 'doctor',
+        permissions: ['media:audio', 'media:video'],
+        joinedAt: oldTs,
+      },
+      podId: 'dead-pod-1',
+      connectionId: 'dead-conn-1',
+      connected: true,
+      createdAt: oldTs,
+      lastSeenAt: oldTs,
+    });
+    await stateStore.setProducer({
+      producerId: 'prod-ghost-1',
+      roomId: 'visit-ghost-room',
+      peerId: 'peer-ghost-1',
+      transportId: 'tr-ghost-1',
+      mediaNodeId: created.nodeId,
+      kind: 'video',
+      source: 'webcam',
+      paused: false,
+      createdAt: oldTs,
+    });
+
+    const server = new MeetingServer({
+      media,
+      stateStore,
+      ice: { getIceServers: async () => [] },
+      auth: {
+        async authorizeJoin() {
+          return {
+            participantId: 'user-live-1',
+            displayName: 'Live Patient',
+            role: 'patient',
+            permissions: ['media:audio', 'media:video', 'chat:send'],
+          };
+        },
+      },
+    });
+
+    const { server: httpServer, port } = await startHttpServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    const ws = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    try {
+      const join = await ws.rpc<RoomStateSnapshot>('session.join', {
+        roomId: 'visit-ghost-room',
+        token: 'tok',
+      });
+      // Ghost participant + ghost producer were auto-pruned before snapshot!
+      expect(join.participants.map((p) => p.displayName)).toEqual(['Live Patient']);
+      expect(join.producers).toHaveLength(0);
+      expect(await stateStore.getSession('sess-ghost-1')).toBeNull();
+    } finally {
+      await ws.close();
+      await server.close();
+      await closeHttpServer(httpServer);
+    }
+  });
 });

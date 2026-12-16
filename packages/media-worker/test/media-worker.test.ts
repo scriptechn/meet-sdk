@@ -1006,8 +1006,12 @@ describe('Weak-network media-plane optimizations (codecs.ts + engine.ts)', () =>
       ptime: 20,
     });
 
-    // Video codecs: VP9 profile-id 0 + H264 42e01f & 640032 + VP8 + VP9 profile-id 2
+    // Video codecs: H264 Constrained Baseline FIRST (rock-solid hardware 3-rid simulcast on Android/iOS/Web),
+    // VP8 SECOND, H264 High THIRD, VP9 profile-id 0 & 2 AFTER (never hijacking default 3-rid simulcast!)
     const videoCodecs = codecs.filter((c) => c.kind === 'video');
+    expect(videoCodecs[0]?.mimeType).toBe('video/H264');
+    expect(videoCodecs[0]?.parameters?.['profile-level-id']).toBe('42e01f');
+    expect(videoCodecs[1]?.mimeType).toBe('video/VP8');
     expect(videoCodecs.some((c) => c.mimeType === 'video/VP9' && c.parameters?.['profile-id'] === 0)).toBe(true);
     expect(videoCodecs.some((c) => c.mimeType === 'video/VP9' && c.parameters?.['profile-id'] === 2)).toBe(true);
     expect(
