@@ -47,13 +47,15 @@ async function openChromePeer(port: number, label: string): Promise<{ proc: Retu
   const dir = mkdtempSync(join(tmpdir(), `meet-e2e-${label}-`));
   const linuxSandboxFlags =
     process.platform === 'linux' || process.env.CI
-      ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+      ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu']
       : [];
   const proc = spawn(
     [
       chromeBin,
       '--headless=new',
       ...linuxSandboxFlags,
+      '--no-first-run',
+      '--no-default-browser-check',
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${dir}`,
       '--use-fake-ui-for-media-stream',
@@ -61,17 +63,38 @@ async function openChromePeer(port: number, label: string): Promise<{ proc: Retu
       '--autoplay-policy=no-user-gesture-required',
       'about:blank',
     ],
-    { stdout: 'ignore', stderr: 'ignore' },
+    { stdout: 'ignore', stderr: 'pipe' },
   );
 
+  let stderrBuf = '';
+  const stderrReader = proc.stderr
+    ? (async () => {
+        try {
+          const reader = proc.stderr.getReader();
+          const dec = new TextDecoder();
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (stderrBuf.length < 4000) stderrBuf += dec.decode(value, { stream: true });
+          }
+        } catch {
+          // ignore on process kill
+        }
+      })()
+    : null;
+
   let wsUrl = '';
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < 150; i++) {
     try {
       const pages = (await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json())) as Array<{
+        type?: string;
         webSocketDebuggerUrl?: string;
       }>;
-      if (pages[0]?.webSocketDebuggerUrl) {
-        wsUrl = pages[0].webSocketDebuggerUrl;
+      const target =
+        pages.find((p) => p.type === 'page' && p.webSocketDebuggerUrl) ??
+        pages.find((p) => p.webSocketDebuggerUrl);
+      if (target?.webSocketDebuggerUrl) {
+        wsUrl = target.webSocketDebuggerUrl;
         break;
       }
     } catch {
@@ -81,8 +104,11 @@ async function openChromePeer(port: number, label: string): Promise<{ proc: Retu
   }
   if (!wsUrl) {
     proc.kill();
+    await stderrReader?.catch(() => {});
     rmSync(dir, { recursive: true, force: true });
-    throw new Error(`Chrome CDP failed to start on port ${port}`);
+    throw new Error(
+      `Chrome CDP failed to start on port ${port} (bin=${chromeBin}, exit=${proc.exitCode ?? 'running'}): ${stderrBuf.trim().slice(0, 1000)}`,
+    );
   }
 
   const ws = new WebSocket(wsUrl);
