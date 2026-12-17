@@ -110,8 +110,9 @@ export interface MobileMeetingScreenProps {
   /** Called whenever the user toggles between Gallery and Speaker layout. */
   readonly onLayoutModeChange?: (mode: MobileStageLayoutMode) => void;
   /**
-   * Insets from `react-native-safe-area-context`'s `useSafeAreaInsets()`. Recommended on
-   * Android 15+ edge-to-edge. Without it, iOS `SafeAreaView` and the Android status bar height apply.
+   * Insets from `react-native-safe-area-context`'s `useSafeAreaInsets()` (or Unistyles `rt.insets`).
+   * Applied as padding on a plain `View` (never React Native's deprecated `SafeAreaView`) so
+   * React Native 0.88+ and `react-native-unistyles@3.9.1` render with zero deprecation warnings.
    */
   readonly safeAreaInsets?: MobileSafeAreaInsets;
   /**

@@ -1,6 +1,8 @@
 # `@scriptechn/meet-sdk` — Telemedicine Integration & Production Guide
 
-> **Audience:** Engineers integrating `@scriptechn/meet-sdk` into an existing Telemedicine platform (Web + Mobile + NestJS / Node backend).
+> **Audience:** Engineers integrating `@scriptechn/meet-sdk` into an existing Telemedicine platform (Web + Mobile + Node 20/22/24/26 LTS / NestJS 10–12 backend).
+>
+> All 12 `@scriptechn/meet-*` packages ship **precompiled ESM JavaScript (`dist/*.js`) + TypeScript declarations (`dist/*.d.ts`)** to npm — zero Bun requirement and zero TypeScript loader needed in Node.js consumers.
 >
 > This guide summarizes **everything built across the SDK**, how the pieces fit together, how to plug it into your existing app (auth, appointments, EHR, prescriptions, mobile CallKit), and how to deploy & scale it in production.
 
@@ -10,8 +12,8 @@
 
 We built a **stateless, white-label, telemedicine-grade video conferencing SDK** split across two public repositories:
 
-1. **`scriptechn/meet-sdk`** — The full meeting platform (12 packages + 3 reference apps + production Docker stack)
-2. **`scriptechn/react-native-nitro-webrtc`** — React Native 0.88+ SwiftPM WebRTC + DeepFilterNet3 native AI noise suppression engine
+1. **`scriptechn/meet-sdk`** — The full meeting platform (12 compiled npm packages + 3 reference apps + production Docker stack + versioned GHCR `meet-media-worker` image)
+2. **`scriptechn/react-native-nitro-webrtc`** — React Native 0.85+ / 0.88.2+ (Expo 58, stable `react-native-nitro-modules@0.37.2`) WebRTC + DeepFilterNet3 native AI noise suppression engine
 
 ### Key Architectural Guarantees
 - **Zero database inside the SDK:** Only ephemeral room state lives in Redis. Appointments, users, audit logs, durable chat, prescriptions, and clinical notes stay in **your** database via typed callbacks.
@@ -30,29 +32,30 @@ We built a **stateless, white-label, telemedicine-grade video conferencing SDK**
 | **Voice & Active Speaker** | Real mediasoup `AudioLevelObserver` → Redis Pub/Sub → `useAudioLevel(peerId)` (0 re-renders on video tiles), active speaker ring + live 3-bar voice meters on Web & Mobile |
 | **Noise Suppression** | **Web:** In-browser 48 kHz `@shiguredo/rnnoise-wasm` `AudioWorklet` toggle in Pre-Join (with live mic meter) & mid-call mic menu. **Mobile:** Native C++/Rust **DeepFilterNet3** via `@scriptechn/react-native-nitro-webrtc-noise-suppression` |
 | **Layouts & Rich Chat** | Auto / Gallery / Speaker views + Pin/Unpin tile on Web & Mobile, built-in Arabic label packs (`arabicMeetLabels` / `arabicMobileMeetLabels` + full RTL), waiting room / lobby admission, moderation, WhatsApp/Telegram-grade encrypted chat (inline raster image rendering + full-screen zoom lightbox, inline audio/video playback, attachment staging + captions + `Cmd/Ctrl+V` screenshot paste, quoted replies `replyTo`, ephemeral typing indicators `chat.typing`, safe auto-linked URLs, `dir="auto"`, and S3 presigned PUT → `HEAD` verified uploads) |
-| **Mobile & CallKit** | React Native 0.88+ SwiftPM + Expo CNG config plugin, standalone `@scriptechn/meet-react-native-callkit` for iOS CallKit + PushKit (with killed-app cancellation fix `CancelledCallLedger` & `AudioSessionHandoff` to `NitroWebRTCSPI`) + Android Core Telecom & ForegroundService |
+| **Mobile & CallKit** | React Native 0.85+ / 0.88.2+ (Expo 58) with stable `react-native-nitro-modules@0.37.2` + `react-native-unistyles@3.9.1` compatibility (plain `View` + `safeAreaInsets`, zero deprecated `SafeAreaView` warnings), Expo CNG config plugin, standalone CocoaPods-compatible `@scriptechn/meet-react-native-callkit` for iOS CallKit + PushKit (with killed-app cancellation fix `CancelledCallLedger` & `AudioSessionHandoff`) + Android Core Telecom & ForegroundService |
 | **Recording, STT & SOAP** | Server-enforced recording consent, `Video + Audio` or fast `Audio Only` (`audioOnly: true`) recording modes via `scriptechn/mediasoup-recorder:1`, immediate playback as soon as composition finishes (decoupled from transcription), zero-diarization-error per-track STT (`ElevenLabsScribeSttProvider` `scribe_v2` built in + OpenAI / Groq / Azure OpenAI / Deepgram / Self-Hosted Whisper / custom `SttProvider`), multilingual auto-detect (Arabic + English + RTL display), post-call SOAP synthesis + optional LLM refinement |
 
 ---
 
 ## 2. Package Map (What to Install Where)
 
-### Backend (NestJS or any Node/Bun server)
-- `@scriptechn/meet-protocol` — Shared types, Zod schemas, permission names, error codes
+### Backend (Node 20/22/24/26 LTS — NestJS 10 / 11 / 12 or any Node/Bun server)
+Install directly from npm (`npm install`, `pnpm add`, `yarn add`, or `bun add`) — every package ships compiled ESM `dist/*.js` + `dist/*.d.ts`:
+- `@scriptechn/meet-protocol` — Shared types, Zod schemas, permission names, error codes, WebCrypto ECDH/AES-256-GCM envelope crypto
 - `@scriptechn/meet-server` — Framework-agnostic `MeetingServer` (use directly for Express/Fastify/Hono)
-- `@scriptechn/meet-nestjs` — NestJS `MeetingModule.forRootAsync(...)` wrapper around `MeetingServer`
-- `@scriptechn/meet-media-worker` — Embedded driver (dev) + standalone C++ mediasoup worker node & Redis RPC driver (prod)
+- `@scriptechn/meet-nestjs` — NestJS (`^10 || ^11 || ^12`, verified on NestJS `12.7.2` + Node `26` LTS) `MeetingModule.forRootAsync(...)` wrapper around `MeetingServer`
+- `@scriptechn/meet-media-worker` — Embedded driver (dev), standalone Node/Bun CLI (`meet-media-worker`), and versioned container image `ghcr.io/scriptechn/meet-media-worker:<version>` (prod)
 - `@scriptechn/meet-storage-s3` — S3-compatible adapter (AWS S3, Cloudflare R2, SeaweedFS, MinIO, SSE-KMS)
-- `@scriptechn/meet-egress-recorder` — `mediasoup-recorder:1` egress driver
+- `@scriptechn/meet-egress-recorder` — `ghcr.io/scriptechn/mediasoup-recorder:1` egress driver
 - `@scriptechn/meet-egress-transcription` — Post-call per-track STT pipeline
 
-### Web Frontend (React 19 / Vite / Next.js)
-- `@scriptechn/meet-web` — Drop-in `<MeetingScreen />`, `<PreJoinScreen />`, themes, hooks, RNNoise WASM adapter, built-in Chat/Participants/Recording plugins (re-exports `@scriptechn/meet-react-core` and `@scriptechn/meet-client-core`)
+### Web Frontend (React 18 / 19 / Vite / Next.js)
+- `@scriptechn/meet-web` — Drop-in `<MeetingScreen />`, `<PreJoinScreen />`, `@scriptechn/meet-web/styles.css`, themes, hooks, RNNoise WASM adapter, built-in Chat/Participants/Recording plugins (re-exports `@scriptechn/meet-react-core` and `@scriptechn/meet-client-core`)
 
-### Mobile App (React Native 0.88+ / Expo CNG)
-- `@scriptechn/meet-react-native` — Drop-in `<MobileMeetingScreen />`, themes, Nitro WebRTC adapter, `react-native-webrtc` fallback adapter, Expo config plugin
-- `@scriptechn/meet-react-native-callkit` — Native iOS CallKit/PushKit + Android Core Telecom incoming/outgoing calls + Expo config plugin
-- `@scriptechn/react-native-nitro-webrtc` + `-view` + `-web-compat` + `-noise-suppression` — Native WebRTC & DeepFilterNet3 (from `scriptechn/react-native-nitro-webrtc`)
+### Mobile App (Expo 58 / React Native 0.85+ / 0.88.2+ — Nitro `0.37.2` + Unistyles `3.9.1`)
+- `@scriptechn/meet-react-native` — Drop-in `<MobileMeetingScreen />` (renders with plain `View` + `safeAreaInsets` for zero RN 0.88 `SafeAreaView` warnings and full `react-native-unistyles@3.9.1` compatibility), themes, Nitro WebRTC adapter, `react-native-webrtc` fallback adapter, Expo CNG config plugin
+- `@scriptechn/meet-react-native-callkit` — CocoaPods-compatible native iOS CallKit/PushKit + Android Core Telecom incoming/outgoing calls + Expo CNG config plugin
+- `@scriptechn/react-native-nitro-webrtc` + `-view` + `-web-compat` + `-noise-suppression` (`>=0.1.0 <1.0.0`, powered by stable `react-native-nitro-modules@0.37.2`) — Native WebRTC & DeepFilterNet3 (from `scriptechn/react-native-nitro-webrtc`)
 
 ---
 
@@ -272,7 +275,9 @@ export const vitalsPlugin: MeetingPlugin = {
 
 ---
 
-### Step 3 — Mobile App Integration (React Native 0.88+ / Expo)
+### Step 3 — Mobile App Integration (Expo 58 / React Native 0.88.2+ / Nitro `0.37.2` + Unistyles `3.9.1`)
+
+> **Safe-Area & Unistyles Compatibility:** `<MobileMeetingScreen />` renders safe-area spacing with plain `View` + `safeAreaInsets` padding (never React Native's deprecated `SafeAreaView`), so it works cleanly alongside `react-native-unistyles@3.9.1` and `react-native-safe-area-context` with zero RN 0.88 deprecation warnings. Pass `safeAreaInsets={useSafeAreaInsets()}` (or Unistyles `rt.insets`).
 
 1. **Expo Config Plugin (`app.json` / `app.config.ts`):**
    ```json
@@ -364,10 +369,16 @@ Zero-code env config in `deploy/.env`:
 
 ### Recommended Production Topologies
 
+#### Prebuilt Versioned GHCR Container Images
+Instead of building the C++ mediasoup SFU worker inside your application deployment pipeline, pull the version-tagged GHCR images directly alongside your NestJS backend:
+
+- **SFU Media Worker:** `ghcr.io/scriptechn/meet-media-worker:<version>` (e.g. `ghcr.io/scriptechn/meet-media-worker:0.1.0`, or set `MEDIA_WORKER_IMAGE_TAG=0.1.0` in `deploy/.env`)
+- **Recording & Track Egress:** `ghcr.io/scriptechn/mediasoup-recorder:1`
+
 | Stage | Capacity | Recommended Setup |
 | --- | --- | --- |
-| **Launch Prod** | Up to ~50–100 concurrent 1:1 calls | 1x API + Redis VM (2–4 vCPU), 1x Dedicated SFU + coturn VM (4–8 vCPU, `MEDIA_MODE=remote`), 1x Dedicated Composer VM (4 vCPU, `RECORDER_ROLE=composer`) or `audioOnly` recordings, Managed S3 (AWS S3 / Azure / R2), Cloud STT (ElevenLabs / OpenAI / Groq / Azure OpenAI) |
-| **Growth** | 100–1,000 concurrent calls | Horizontally scaled stateless API pods behind ALB/Nginx, Managed HA Redis, Pool of 8-vCPU Mediasoup SFU VMs (~120–200 concurrent 1:1 calls per 8-vCPU box, auto-balanced via Redis heartbeats + `SIGTERM` drain), dedicated `capture` + autoscaled `composer` recorder workers, dedicated `coturn` on `:443/tcp` |
+| **Launch Prod** | Up to ~50–100 concurrent 1:1 calls | 1x Node 26 / NestJS 12 API + Redis VM (2–4 vCPU), 1x Dedicated SFU (`ghcr.io/scriptechn/meet-media-worker:<version>`) + coturn VM (4–8 vCPU, `MEDIA_MODE=remote`), 1x Dedicated Composer VM (`ghcr.io/scriptechn/mediasoup-recorder:1`, `RECORDER_ROLE=composer`) or `audioOnly` recordings, Managed S3 (AWS S3 / Azure / R2), Cloud STT (ElevenLabs / OpenAI / Groq / Azure OpenAI) |
+| **Growth** | 100–1,000 concurrent calls | Horizontally scaled stateless API pods behind ALB/Nginx, Managed HA Redis, Pool of 8-vCPU Mediasoup SFU VMs (`ghcr.io/scriptechn/meet-media-worker:<version>`, ~120–200 concurrent 1:1 calls per 8-vCPU box, auto-balanced via Redis heartbeats + `SIGTERM` drain), dedicated `capture` + autoscaled `composer` `ghcr.io/scriptechn/mediasoup-recorder:1` workers, dedicated `coturn` on `:443/tcp` |
 | **Multi-Region** | Global / MENA + EU + US | Deploy SFU worker pools with `REGION=uaenorth`, `REGION=eu-central`, etc., and route rooms to the patient/clinic's nearest region |
 
 ### Production Security Checklist

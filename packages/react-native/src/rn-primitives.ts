@@ -390,7 +390,9 @@ export function getDefaultRNPrimitives(): RNPrimitives {
         ScrollView: rn.ScrollView ?? FALLBACK_RN_PRIMITIVES.ScrollView,
         TextInput: rn.TextInput ?? FALLBACK_RN_PRIMITIVES.TextInput,
         Modal: rn.Modal ?? FALLBACK_RN_PRIMITIVES.Modal,
-        SafeAreaView: rn.SafeAreaView ?? rn.View,
+        // Never access `rn.SafeAreaView` (deprecated in React Native 0.88+ and incompatible
+        // with react-native-unistyles@3.9.1's Metro wrapper); alias cleanly to `rn.View`.
+        SafeAreaView: rn.View,
         ActivityIndicator: rn.ActivityIndicator ?? FALLBACK_RN_PRIMITIVES.ActivityIndicator,
         Image: rn.Image ?? FALLBACK_RN_PRIMITIVES.Image,
         Linking: rn.Linking,

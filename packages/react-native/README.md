@@ -1,0 +1,17 @@
+# @scriptechn/meet-react-native
+
+Drop-in React Native Meeting UI with pluggable slots, Nitro WebRTC + DeepFilterNet3 noise suppression adapter, and CallKit integration.
+
+## Install
+
+```bash
+npm install @scriptechn/meet-react-native
+```
+
+## Documentation
+
+See the [Scriptech Meet SDK repository](https://github.com/scriptechn/meet-sdk) and the [Telemedicine Integration Guide](https://github.com/scriptechn/meet-sdk/blob/main/docs/TELEMEDICINE_INTEGRATION_GUIDE.md) for full usage and deployment instructions.
+
+## License
+
+MIT

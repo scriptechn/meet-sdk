@@ -15,7 +15,6 @@ import { MeetIcon } from '../icons.js';
 import { Pulse } from '../motion.js';
 import {
   Pressable,
-  SafeAreaView,
   ScrollView,
   Text,
   View,
@@ -40,9 +39,10 @@ export interface MobileSafeAreaInsets {
 }
 
 /**
- * Pads for notches and system bars. Uses explicit insets when the host supplies them (from
- * `react-native-safe-area-context`), otherwise React Native's iOS `SafeAreaView` and the
- * Android status bar height.
+ * Pads for notches and system bars using a plain `View` + `safeAreaInsets` padding so
+ * React Native 0.88+ and `react-native-unistyles@3.9.1` render with zero deprecated
+ * `SafeAreaView` warnings. Supply explicit `insets` from `react-native-safe-area-context`
+ * or Unistyles `rt.insets`; otherwise falls back to platform status-bar/home-indicator defaults.
  */
 export function SafeFrame({
   insets,
@@ -70,12 +70,16 @@ export function SafeFrame({
           paddingTop: edges.includes('top') ? (StatusBar?.currentHeight ?? 0) : 0,
           paddingBottom: edges.includes('bottom') ? 16 : 0,
         }
-      : null;
-  const Frame = padding ? View : SafeAreaView;
+      : Platform?.OS === 'ios'
+        ? {
+            paddingTop: edges.includes('top') ? 44 : 0,
+            paddingBottom: edges.includes('bottom') ? 20 : 0,
+          }
+        : null;
   return (
-    <Frame style={[style, padding]} testID={testID} pointerEvents="box-none">
+    <View style={[style, padding]} testID={testID} pointerEvents="box-none">
       {children}
-    </Frame>
+    </View>
   );
 }
 

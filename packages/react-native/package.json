@@ -2,14 +2,42 @@
   "name": "@scriptechn/meet-react-native",
   "version": "0.1.0",
   "description": "Drop-in React Native Meeting UI with pluggable slots, Nitro WebRTC + DeepFilterNet3 noise suppression adapter, and CallKit integration.",
+  "author": "Script Technical Solutions",
   "license": "MIT",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "react-native": "./dist/index.js",
   "exports": {
-    ".": "./src/index.ts",
-    "./app.plugin.js": "./app.plugin.js"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./app.plugin.js": "./app.plugin.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "app.plugin.js",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/scriptechn/meet-sdk.git",
+    "directory": "packages/react-native"
+  },
+  "homepage": "https://github.com/scriptechn/meet-sdk/tree/main/packages/react-native#readme",
+  "bugs": {
+    "url": "https://github.com/scriptechn/meet-sdk/issues"
   },
   "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"require('node:fs').writeFileSync('dist/package.json', JSON.stringify({ type: 'module' }, null, 2) + '\\n')\"",
+    "prepublishOnly": "bun run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test test/"
   },
@@ -20,19 +48,29 @@
   },
   "peerDependencies": {
     "react": "^18.3.0 || ^19.0.0",
-    "react-native": ">=0.76.0",
+    "react-native": ">=0.85.0",
     "@scriptechn/meet-react-native-callkit": "*",
-    "@scriptechn/react-native-nitro-webrtc": "*",
-    "@scriptechn/react-native-nitro-webrtc-view": "*",
-    "@scriptechn/react-native-nitro-webrtc-web-compat": "*",
-    "@scriptechn/react-native-nitro-webrtc-noise-suppression": "*"
+    "@scriptechn/react-native-nitro-webrtc": ">=0.1.0 <1.0.0",
+    "@scriptechn/react-native-nitro-webrtc-view": ">=0.1.0 <1.0.0",
+    "@scriptechn/react-native-nitro-webrtc-web-compat": ">=0.1.0 <1.0.0",
+    "@scriptechn/react-native-nitro-webrtc-noise-suppression": ">=0.1.0 <1.0.0"
   },
   "peerDependenciesMeta": {
-    "@scriptechn/meet-react-native-callkit": { "optional": true },
-    "@scriptechn/react-native-nitro-webrtc": { "optional": true },
-    "@scriptechn/react-native-nitro-webrtc-view": { "optional": true },
-    "@scriptechn/react-native-nitro-webrtc-web-compat": { "optional": true },
-    "@scriptechn/react-native-nitro-webrtc-noise-suppression": { "optional": true }
+    "@scriptechn/meet-react-native-callkit": {
+      "optional": true
+    },
+    "@scriptechn/react-native-nitro-webrtc": {
+      "optional": true
+    },
+    "@scriptechn/react-native-nitro-webrtc-view": {
+      "optional": true
+    },
+    "@scriptechn/react-native-nitro-webrtc-web-compat": {
+      "optional": true
+    },
+    "@scriptechn/react-native-nitro-webrtc-noise-suppression": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/react": "^19.1.0",

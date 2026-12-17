@@ -1,4 +1,6 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { startMediaWorker } from './worker-node.js';
 import type { MediaWorkerLogger, MediaWorkerNode } from './types.js';
 
@@ -100,7 +102,17 @@ export async function runMediaWorkerCli(
   return node;
 }
 
-if (import.meta.main) {
+function isDirectCliExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(entry);
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectCliExecution()) {
   runMediaWorkerCli().catch((err) => {
     process.stderr.write(
       `${JSON.stringify({

@@ -2,15 +2,46 @@
   "name": "@scriptechn/meet-media-worker",
   "version": "0.1.0",
   "description": "Mediasoup SFU worker runtime supporting both embedded in-process mode and remote Redis-RPC pool mode with graceful drain.",
+  "author": "Script Technical Solutions",
   "license": "MIT",
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
-  "exports": { ".": "./src/index.ts" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
-    "meet-media-worker": "./src/cli.ts"
+    "meet-media-worker": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/scriptechn/meet-sdk.git",
+    "directory": "packages/media-worker"
+  },
+  "homepage": "https://github.com/scriptechn/meet-sdk/tree/main/packages/media-worker#readme",
+  "bugs": {
+    "url": "https://github.com/scriptechn/meet-sdk/issues"
   },
   "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
+    "prepublishOnly": "bun run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test test/"
   },

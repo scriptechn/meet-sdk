@@ -198,6 +198,7 @@ services:
       - meet_net
 
   media-worker:
+    image: ghcr.io/scriptechn/meet-media-worker:${MEDIA_WORKER_IMAGE_TAG:-latest}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.media-worker

@@ -293,8 +293,7 @@ CallKit is the only component that activates the audio session. This package kee
 
 `callKit.getAudioEngine()` reports which one is in use.
 
-If your app uses CocoaPods and Nitro's SPI is only available through SwiftPM, path 3 already works. Register
-the SPI yourself to keep Nitro's own `HybridAudioSession` bookkeeping as well:
+If your app uses CocoaPods (including stable `react-native-nitro-modules@0.37.2` + `@scriptechn/react-native-nitro-webrtc` on Expo 58 / React Native 0.88.2+), `MeetCallKit.podspec` links cleanly with zero extra WebRTC Pod dependencies and path 3's runtime `RTCAudioSession` handoff works out of the box. You can optionally register `NitroWebRTCSPI` yourself when it is directly importable to keep Nitro's own `HybridAudioSession` bookkeeping in sync as well:
 
 ```swift
 import MeetCallKit

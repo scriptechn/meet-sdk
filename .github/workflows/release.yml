@@ -1,0 +1,177 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run only (skip npm publish and GHCR image push)"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Build, Test & Node 26 Verification
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Compute release metadata
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            DRY_RUN="${{ inputs.dry_run }}"
+            VERSION="$(node -p "require('./package.json').version")"
+          else
+            DRY_RUN="false"
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          echo "Release version=$VERSION prerelease=$IS_PRERELEASE dry_run=$DRY_RUN"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build all 12 packages
+        run: bun run build
+
+      - name: Typecheck packages
+        run: bun run typecheck
+
+      - name: Test packages
+        run: bun run test
+
+      - name: Typecheck, test, and build apps
+        run: |
+          bun run --filter './apps/*' --if-present typecheck
+          bun run --filter './apps/*' --if-present test
+          bun run --filter './apps/*' --if-present build
+
+      - name: Verify packed tarballs on clean Node 26 + NestJS 12 consumer
+        run: node scripts/verify-node-packages.mjs
+
+  publish-npm:
+    name: Publish @scriptechn/meet-* Packages to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build all 12 packages
+        run: bun run build
+
+      - name: Dry-run npm publish
+        if: needs.verify.outputs.dry_run == 'true'
+        run: node scripts/publish-npm.mjs --dry-run --skip-build
+
+      - name: Publish all 12 packages in topological order
+        if: needs.verify.outputs.dry_run != 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          EXTRA_ARGS=""
+          if [[ "${{ needs.verify.outputs.is_prerelease }}" == "true" ]]; then
+            EXTRA_ARGS="--tag next"
+          fi
+          node scripts/publish-npm.mjs --publish --skip-build $EXTRA_ARGS
+
+  publish-media-worker-image:
+    name: Build & Push ghcr.io/scriptechn/meet-media-worker
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: needs.verify.outputs.dry_run != 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute GHCR image tags
+        id: tags
+        run: |
+          VERSION="${{ needs.verify.outputs.version }}"
+          TAGS="ghcr.io/scriptechn/meet-media-worker:${VERSION}"
+          if [[ "${{ needs.verify.outputs.is_prerelease }}" != "true" && "${{ needs.verify.outputs.dry_run }}" != "true" ]]; then
+            TAGS="${TAGS},ghcr.io/scriptechn/meet-media-worker:latest"
+          fi
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+          echo "Computed tags: $TAGS"
+
+      - name: Build and push meet-media-worker container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.media-worker
+          push: ${{ needs.verify.outputs.dry_run != 'true' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/scriptechn/meet-sdk
+            org.opencontainers.image.version=${{ needs.verify.outputs.version }}
+            org.opencontainers.image.licenses=MIT

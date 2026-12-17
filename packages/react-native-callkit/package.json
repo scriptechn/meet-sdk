@@ -2,17 +2,22 @@
   "name": "@scriptechn/meet-react-native-callkit",
   "version": "0.1.0",
   "description": "CallKit (iOS) and Core Telecom (Android) integration for Scriptech Meet telemedicine apps: scheduled-visit and ringing-call flows, VoIP push with native cancellation, and engine-agnostic WebRTC audio-session handoff.",
+  "author": "Script Technical Solutions",
   "license": "MIT",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
-  "react-native": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "react-native": "./dist/index.js",
   "exports": {
-    ".": "./src/index.ts",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
     "./app.plugin.js": "./app.plugin.js",
     "./package.json": "./package.json"
   },
   "files": [
-    "src",
+    "dist",
     "ios",
     "android/build.gradle",
     "android/consumer-rules.pro",
@@ -20,6 +25,7 @@
     "app.plugin.js",
     "expo-module.config.json",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "keywords": [
@@ -32,7 +38,21 @@
     "telemedicine",
     "webrtc"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/scriptechn/meet-sdk.git",
+    "directory": "packages/react-native-callkit"
+  },
+  "homepage": "https://github.com/scriptechn/meet-sdk/tree/main/packages/react-native-callkit#readme",
+  "bugs": {
+    "url": "https://github.com/scriptechn/meet-sdk/issues"
+  },
   "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"require('node:fs').writeFileSync('dist/package.json', JSON.stringify({ type: 'module' }, null, 2) + '\\n')\"",
+    "prepublishOnly": "bun run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test test/"
   },

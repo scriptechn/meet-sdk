@@ -2,11 +2,12 @@
 # @scriptechn/meet-media-worker — Production Mediasoup SFU Media Worker
 #
 # Installs native build toolchain (python3, make, g++) so `mediasoup` fetches
-# or compiles its real C++ `mediasoup-worker` binary cleanly, then ships a lean
-# runtime image that handles SIGTERM graceful draining via `src/cli.ts`.
+# or compiles its real C++ `mediasoup-worker` binary cleanly, builds compiled
+# ESM `dist/` for `protocol` and `media-worker`, then ships a lean runtime image
+# that handles SIGTERM graceful draining via compiled `dist/cli.js`.
 #
 # Build from repository root:
-#   docker build -f deploy/Dockerfile.media-worker -t meet-sdk-media-worker:latest .
+#   docker build -f deploy/Dockerfile.media-worker -t ghcr.io/scriptechn/meet-media-worker:latest .
 # ==============================================================================
 
 FROM oven/bun:1-debian AS builder
@@ -28,6 +29,7 @@ WORKDIR /app
 
 # Copy workspace manifests for cached lockfile installation
 COPY package.json bun.lock tsconfig.base.json ./
+COPY scripts/build-packages.mjs ./scripts/build-packages.mjs
 COPY packages/protocol/package.json ./packages/protocol/package.json
 COPY packages/storage-s3/package.json ./packages/storage-s3/package.json
 COPY packages/media-worker/package.json ./packages/media-worker/package.json
@@ -64,11 +66,13 @@ RUN bun -e "\
   console.log('Verified native C++ mediasoup-worker binary:', ms.workerBin); \
 "
 
-# Copy only the source files needed by the media worker runtime
+# Copy source trees + build tsconfigs needed by the media worker runtime and compile dist/
 COPY packages/protocol/src ./packages/protocol/src
-COPY packages/protocol/tsconfig.json ./packages/protocol/tsconfig.json
+COPY packages/protocol/tsconfig.json packages/protocol/tsconfig.build.json ./packages/protocol/
 COPY packages/media-worker/src ./packages/media-worker/src
-COPY packages/media-worker/tsconfig.json ./packages/media-worker/tsconfig.json
+COPY packages/media-worker/tsconfig.json packages/media-worker/tsconfig.build.json ./packages/media-worker/
+
+RUN bun scripts/build-packages.mjs --packages=protocol,media-worker
 
 # ------------------------------------------------------------------------------
 # Lean Production Runtime Stage (no compiler toolchain in final image)
@@ -89,10 +93,11 @@ ENV NODE_ENV=production \
     DRAIN_TIMEOUT_MS=55000
 
 COPY --from=builder --chown=bun:bun /app/package.json ./package.json
-COPY --from=builder --chown=bun:bun /app/tsconfig.base.json ./tsconfig.base.json
 COPY --from=builder --chown=bun:bun /app/node_modules ./node_modules
-COPY --from=builder --chown=bun:bun /app/packages/protocol ./packages/protocol
-COPY --from=builder --chown=bun:bun /app/packages/media-worker ./packages/media-worker
+COPY --from=builder --chown=bun:bun /app/packages/protocol/package.json ./packages/protocol/package.json
+COPY --from=builder --chown=bun:bun /app/packages/protocol/dist ./packages/protocol/dist
+COPY --from=builder --chown=bun:bun /app/packages/media-worker/package.json ./packages/media-worker/package.json
+COPY --from=builder --chown=bun:bun /app/packages/media-worker/dist ./packages/media-worker/dist
 
 EXPOSE 40000-40500/udp
 EXPOSE 40000-40500/tcp
@@ -103,4 +108,4 @@ USER bun
 # waits for active calls to finish (up to DRAIN_TIMEOUT_MS), and exits cleanly.
 STOPSIGNAL SIGTERM
 
-CMD ["bun", "run", "packages/media-worker/src/cli.ts"]
+CMD ["bun", "run", "packages/media-worker/dist/cli.js"]

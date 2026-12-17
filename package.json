@@ -11,13 +11,15 @@
     "mediasoup"
   ],
   "scripts": {
+    "build": "node scripts/build-packages.mjs",
     "typecheck": "bun run --filter './packages/*' --if-present typecheck",
     "test": "bun run --filter './packages/*' --if-present test",
-    "build": "bun run --filter './packages/*' --if-present build"
+    "verify:node": "node scripts/verify-node-packages.mjs",
+    "publish:dry-run": "node scripts/publish-npm.mjs --dry-run"
   },
   "devDependencies": {
     "@types/bun": "^1.3.0",
-    "@types/node": "^22.10.0",
-    "typescript": "^5.8.2"
+    "@types/node": "^26.6.12",
+    "typescript": "^5.9.3"
   }
 }

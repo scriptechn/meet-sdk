@@ -3,8 +3,9 @@
 #
 # Multi-stage production build:
 #   1. Installs workspace dependencies via Bun (`--frozen-lockfile`)
-#   2. Builds the React/Vite Telemedicine Web UI (`apps/example-web/dist`)
-#   3. Runs stateless `@scriptechn/example-nestjs-api` (`MEDIA_MODE=remote`)
+#   2. Builds all 12 workspace packages (`dist/*.js` + `dist/*.d.ts` + `styles.css`)
+#   3. Builds the React/Vite Telemedicine Web UI (`apps/example-web/dist`)
+#   4. Runs stateless `@scriptechn/example-nestjs-api` (`MEDIA_MODE=remote`)
 #      serving `/` (Web UI), `/api/*` (REST API), and `/meet-ws` (WebSocket)
 #
 # Build from repository root:
@@ -17,6 +18,7 @@ WORKDIR /app
 
 # Copy workspace manifests first for optimal Docker dependency layer caching
 COPY package.json bun.lock tsconfig.base.json ./
+COPY scripts/build-packages.mjs ./scripts/build-packages.mjs
 COPY packages/protocol/package.json ./packages/protocol/package.json
 COPY packages/storage-s3/package.json ./packages/storage-s3/package.json
 COPY packages/media-worker/package.json ./packages/media-worker/package.json
@@ -35,27 +37,30 @@ COPY apps/example-mobile/package.json ./apps/example-mobile/package.json
 
 RUN bun install --frozen-lockfile --ignore-scripts
 
-# Copy source trees ONLY (never host node_modules)
+# Copy source trees and build tsconfigs ONLY (never host node_modules)
 COPY packages/protocol/src ./packages/protocol/src
-COPY packages/protocol/tsconfig.json ./packages/protocol/tsconfig.json
+COPY packages/protocol/tsconfig.json packages/protocol/tsconfig.build.json ./packages/protocol/
 COPY packages/storage-s3/src ./packages/storage-s3/src
-COPY packages/storage-s3/tsconfig.json ./packages/storage-s3/tsconfig.json
+COPY packages/storage-s3/tsconfig.json packages/storage-s3/tsconfig.build.json ./packages/storage-s3/
 COPY packages/media-worker/src ./packages/media-worker/src
-COPY packages/media-worker/tsconfig.json ./packages/media-worker/tsconfig.json
+COPY packages/media-worker/tsconfig.json packages/media-worker/tsconfig.build.json ./packages/media-worker/
 COPY packages/egress-recorder/src ./packages/egress-recorder/src
-COPY packages/egress-recorder/tsconfig.json ./packages/egress-recorder/tsconfig.json
+COPY packages/egress-recorder/tsconfig.json packages/egress-recorder/tsconfig.build.json ./packages/egress-recorder/
 COPY packages/egress-transcription/src ./packages/egress-transcription/src
-COPY packages/egress-transcription/tsconfig.json ./packages/egress-transcription/tsconfig.json
+COPY packages/egress-transcription/tsconfig.json packages/egress-transcription/tsconfig.build.json ./packages/egress-transcription/
 COPY packages/server/src ./packages/server/src
-COPY packages/server/tsconfig.json ./packages/server/tsconfig.json
+COPY packages/server/tsconfig.json packages/server/tsconfig.build.json ./packages/server/
 COPY packages/nestjs/src ./packages/nestjs/src
-COPY packages/nestjs/tsconfig.json ./packages/nestjs/tsconfig.json
+COPY packages/nestjs/tsconfig.json packages/nestjs/tsconfig.build.json ./packages/nestjs/
 COPY packages/client-core/src ./packages/client-core/src
-COPY packages/client-core/tsconfig.json ./packages/client-core/tsconfig.json
+COPY packages/client-core/tsconfig.json packages/client-core/tsconfig.build.json ./packages/client-core/
 COPY packages/react-core/src ./packages/react-core/src
-COPY packages/react-core/tsconfig.json ./packages/react-core/tsconfig.json
+COPY packages/react-core/tsconfig.json packages/react-core/tsconfig.build.json ./packages/react-core/
 COPY packages/web/src ./packages/web/src
-COPY packages/web/tsconfig.json ./packages/web/tsconfig.json
+COPY packages/web/tsconfig.json packages/web/tsconfig.build.json ./packages/web/
+
+# Build compiled ESM dist/ + .d.ts for all API & Web workspace packages in topological order
+RUN bun scripts/build-packages.mjs --packages=protocol,storage-s3,media-worker,egress-recorder,egress-transcription,client-core,server,react-core,nestjs,web
 
 COPY apps/example-web/index.html ./apps/example-web/index.html
 COPY apps/example-web/vite.config.ts ./apps/example-web/vite.config.ts

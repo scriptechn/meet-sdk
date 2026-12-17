@@ -2,15 +2,44 @@
   "name": "@scriptechn/meet-web",
   "version": "0.1.0",
   "description": "Drop-in Web Meeting UI with pluggable slots, built-in Chat + S3 Files, Participants, Recording Consent, and automatic viewport simulcast layer control.",
+  "author": "Script Technical Solutions",
   "license": "MIT",
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./styles.css": "./src/styles.css"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./styles.css": "./dist/styles.css",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/scriptechn/meet-sdk.git",
+    "directory": "packages/web"
+  },
+  "homepage": "https://github.com/scriptechn/meet-sdk/tree/main/packages/web#readme",
+  "bugs": {
+    "url": "https://github.com/scriptechn/meet-sdk/issues"
   },
   "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"require('node:fs').copyFileSync('src/styles.css', 'dist/styles.css')\"",
+    "prepublishOnly": "bun run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test test/"
   },
