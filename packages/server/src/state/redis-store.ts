@@ -137,6 +137,10 @@ export class RedisRoomStateStore implements RoomStateStore {
     return this.k(`room:${roomId}:recording`);
   }
 
+  private recordingRoomKey(recordingId: string): string {
+    return this.k(`recording:${recordingId}:room`);
+  }
+
   private roomEventsChannel(roomId: string): string {
     return this.k(`room:${roomId}:events`);
   }
@@ -540,16 +544,18 @@ export class RedisRoomStateStore implements RoomStateStore {
     record: RoomRecordingRecord,
     ttlSeconds = DEFAULT_ROOM_TTL_SECONDS,
   ): Promise<void> {
-    await this.redis.set(
-      this.recordingKey(record.roomId),
-      JSON.stringify(record),
-      'EX',
-      ttlSeconds,
-    );
+    const pipeline = this.redis.pipeline();
+    pipeline.set(this.recordingKey(record.roomId), JSON.stringify(record), 'EX', ttlSeconds);
+    pipeline.set(this.recordingRoomKey(record.recordingId), record.roomId, 'EX', ttlSeconds);
+    await pipeline.exec();
   }
 
   async deleteRecording(roomId: string): Promise<void> {
     await this.redis.del(this.recordingKey(roomId));
+  }
+
+  async getRecordingRoomId(recordingId: string): Promise<string | null> {
+    return this.redis.get(this.recordingRoomKey(recordingId));
   }
 
   // --- Cross-pod Pub/Sub ---

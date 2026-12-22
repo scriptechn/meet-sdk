@@ -4,6 +4,7 @@ import type {
   MediaKind,
   MediaPlaneDriver,
 } from '@scriptechn/meet-protocol';
+import type { VideoCodecName } from './codecs.js';
 
 export interface MediaWorkerLogger {
   debug?(message: string, meta?: Record<string, unknown>): void;
@@ -193,6 +194,12 @@ export interface MediaWorkerEngineConfig {
   rtcMaxPort?: number;
   numWorkers?: number;
   useWebRtcServer?: boolean;
+  /**
+   * Optional ordered allowlist of video codec families (`'h264' | 'vp8' | 'vp9'`) to expose
+   * on created routers while always preserving `audio/opus` and `urn:3gpp:video-orientation`.
+   * Ignored when explicit `mediaCodecs` are supplied.
+   */
+  videoCodecs?: readonly VideoCodecName[];
   mediaCodecs?: mediasoupTypes.RouterRtpCodecCapability[];
   initialAvailableOutgoingBitrate?: number;
   maxIncomingBitrate?: number;

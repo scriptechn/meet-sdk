@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-server",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Stateless Redis-backed embeddable meeting control plane with default-deny authorization, encrypted chat + S3 uploads, and multi-sink egress.",
   "author": "Script Technical Solutions",
   "license": "MIT",

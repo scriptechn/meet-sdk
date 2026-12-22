@@ -12,6 +12,7 @@ import {
   MeetClient,
   createInitialMeetState,
   type MeetClientState,
+  type MediaDeviceLike,
   type MediaStreamLike,
   type SignalingConnectionState,
   type SignalingTransport,
@@ -943,6 +944,235 @@ describe('MeetingScreen SSR smoke tests & PluginErrorBoundary isolation', () => 
     expect(tileHtml).toContain('Dr. Sarah Chen (You)');
     expect(tileHtml).toContain('Microphone muted');
     expect(tileHtml).toContain('data-network-score="8"');
+
+    await client.destroy();
+  });
+
+  test('MS-07: MeetingScreen transitions cleanly from lobby to connected with active host audio + video streams', async () => {
+    const doctor = makeParticipant({
+      peerId: 'peer-doctor',
+      displayName: 'Dr. Sarah Chen',
+      role: 'doctor',
+      permissions: [...ALL_PERMISSIONS],
+    });
+    const patient = makeParticipant({
+      peerId: 'peer-patient',
+      displayName: 'Alex Rivera',
+      role: 'patient',
+    });
+
+    const eventListeners = new Set<(event: string, data: unknown) => void>();
+    const requestLog: Array<{ action: ClientAction; data: unknown }> = [];
+    let transportSeq = 0;
+    let consumerSeq = 0;
+
+    const transport: SignalingTransport = {
+      state: 'connected',
+      async connect() {},
+      async request<T = unknown>(action: ClientAction, data: unknown = {}): Promise<T> {
+        requestLog.push({ action, data });
+        if (action === 'session.join') {
+          return {
+            roomId: 'visit-lobby-web',
+            sessionId: 'sess-web-1',
+            peerId: patient.peerId,
+            status: 'lobby',
+            locked: false,
+            me: patient,
+            participants: [],
+            lobbyPeers: [],
+            producers: [],
+            iceServers: [],
+            recording: { status: 'idle' },
+          } as T;
+        }
+        if (action === 'media.getRouterRtpCapabilities') {
+          await new Promise((r) => setTimeout(r, 5));
+          return { rtpCapabilities: { codecs: [] } } as T;
+        }
+        if (action === 'media.createTransport') {
+          const dir = (data as { direction: string }).direction;
+          return {
+            id: `tr_${dir}_${++transportSeq}`,
+            iceParameters: {},
+            iceCandidates: [],
+            dtlsParameters: {},
+          } as T;
+        }
+        if (action === 'media.consume') {
+          const pid = String((data as { producerId: string }).producerId);
+          return {
+            id: `cons_${++consumerSeq}`,
+            producerId: pid,
+            kind: pid.includes('audio') ? 'audio' : 'video',
+            rtpParameters: { codecs: [] },
+            type: 'simple',
+            producerPaused: false,
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      onEvent(handler) {
+        const fn = handler as unknown as (event: string, data: unknown) => void;
+        eventListeners.add(fn);
+        return () => eventListeners.delete(fn);
+      },
+      onStateChange() {
+        return () => {};
+      },
+      close() {},
+    };
+
+    const emitEvent = (event: string, data: unknown) => {
+      for (const fn of [...eventListeners]) fn(event, data);
+    };
+
+    const client = new MeetClient({
+      transport,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+      mediaAdapter: {
+        createDevice(): MediaDeviceLike {
+          return {
+            loaded: true,
+            handlerName: 'Stub',
+            rtpCapabilities: { codecs: [] },
+            canProduce: () => true,
+            async load() {},
+            createSendTransport(opts) {
+              return {
+                id: String(opts.id),
+                direction: 'send',
+                closed: false,
+                connectionState: 'connected',
+                on() {},
+                off() {},
+                async produce() {
+                  throw new Error('unused');
+                },
+                async consume() {
+                  throw new Error('unused');
+                },
+                async restartIce() {},
+                close() {},
+              };
+            },
+            createRecvTransport(opts) {
+              return {
+                id: String(opts.id),
+                direction: 'recv',
+                closed: false,
+                connectionState: 'connected',
+                on() {},
+                off() {},
+                async produce() {
+                  throw new Error('unused');
+                },
+                async consume(params: Record<string, unknown>) {
+                  const kind = params.kind as 'audio' | 'video';
+                  return {
+                    id: String(params.id),
+                    producerId: String(params.producerId),
+                    kind,
+                    track: {
+                      id: `trk-${String(params.id)}`,
+                      kind,
+                      enabled: true,
+                      stop() {},
+                    },
+                    paused: false,
+                    closed: false,
+                    appData: (params.appData as Record<string, unknown> | undefined) ?? {},
+                    pause() {},
+                    resume() {},
+                    close() {},
+                    on() {},
+                  };
+                },
+                async restartIce() {},
+                close() {},
+              };
+            },
+          };
+        },
+        async getUserMedia() {
+          return makeFakeStream('local');
+        },
+        createMediaStream(tracks) {
+          return {
+            id: `stream-${tracks[0]?.id ?? 'empty'}`,
+            getTracks: () => [...tracks],
+            getAudioTracks: () => tracks.filter((t) => t.kind === 'audio'),
+            getVideoTracks: () => tracks.filter((t) => t.kind === 'video'),
+          };
+        },
+      },
+    });
+
+    await client.join({ roomId: 'visit-lobby-web', token: 'tok-pat' });
+    const lobbyHtml = renderToStaticMarkup(
+      <MeetingScreen client={client} title="Cardiology Visit" />,
+    );
+    expect(lobbyHtml).toContain('data-meeting-state="lobby"');
+    expect(lobbyHtml).not.toContain('<audio');
+
+    const admittedSnapshot = {
+      roomId: 'visit-lobby-web',
+      sessionId: 'sess-web-1',
+      peerId: patient.peerId,
+      status: 'joined' as const,
+      locked: false,
+      me: patient,
+      participants: [doctor, patient],
+      lobbyPeers: [],
+      producers: [
+        {
+          producerId: 'prod-doc-audio',
+          peerId: doctor.peerId,
+          kind: 'audio' as const,
+          source: 'mic' as const,
+          paused: false,
+        },
+        {
+          producerId: 'prod-doc-video',
+          peerId: doctor.peerId,
+          kind: 'video' as const,
+          source: 'webcam' as const,
+          paused: false,
+        },
+      ],
+      iceServers: [],
+      recording: { status: 'idle' as const },
+    };
+
+    // Deliver BOTH lobby.peerAdmitted + room.state back-to-back on the same tick
+    emitEvent('lobby.peerAdmitted', {
+      peerId: patient.peerId,
+      byPeerId: doctor.peerId,
+      snapshot: admittedSnapshot,
+    });
+    emitEvent('room.state', admittedSnapshot);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(
+      requestLog.filter((r) => r.action === 'media.getRouterRtpCapabilities'),
+    ).toHaveLength(1);
+    expect(requestLog.filter((r) => r.action === 'media.createTransport')).toHaveLength(2);
+
+    const connectedHtml = renderToStaticMarkup(
+      <MeetingScreen client={client} title="Cardiology Visit" />,
+    );
+    expect(connectedHtml).toContain('data-meeting-state="connected"');
+    expect(connectedHtml).toContain('Dr. Sarah Chen');
+    // RemoteAudio element mounted for clinician audio & VideoTile renders <video> for clinician webcam
+    expect(connectedHtml).toContain('<audio');
+    expect(connectedHtml).toContain('<video');
+    expect(client.getSnapshot().remoteStreamsByPeer[doctor.peerId]?.audio?.producerId).toBe(
+      'prod-doc-audio',
+    );
+    expect(client.getSnapshot().remoteStreamsByPeer[doctor.peerId]?.video?.producerId).toBe(
+      'prod-doc-video',
+    );
 
     await client.destroy();
   });

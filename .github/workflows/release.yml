@@ -162,15 +162,93 @@ jobs:
           echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
           echo "Computed tags: $TAGS"
 
-      - name: Build and push meet-media-worker container image
+      - name: Build meet-media-worker image for startup smoke-check
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/Dockerfile.media-worker
-          push: ${{ needs.verify.outputs.dry_run != 'true' }}
-          tags: ${{ steps.tags.outputs.tags }}
+          load: true
+          push: false
+          tags: meet-media-worker:release-smoke
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/scriptechn/meet-sdk
+            org.opencontainers.image.version=${{ needs.verify.outputs.version }}
+            org.opencontainers.image.licenses=MIT
+
+      - name: Smoke-check meet-media-worker startup, heartbeat, and SIGTERM drain against Valkey
+        run: |
+          set -euo pipefail
+          SMOKE_NET="meet-rel-smoke-$$"
+          VALKEY_NAME="meet-rel-valkey-$$"
+          WORKER_NAME="meet-rel-worker-$$"
+          cleanup() {
+            docker rm -f "$WORKER_NAME" "$VALKEY_NAME" >/dev/null 2>&1 || true
+            docker network rm "$SMOKE_NET" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker network create "$SMOKE_NET" >/dev/null
+          docker run -d --name "$VALKEY_NAME" --network "$SMOKE_NET" valkey/valkey:8-alpine >/dev/null
+
+          for i in $(seq 1 20); do
+            if docker exec "$VALKEY_NAME" valkey-cli ping 2>/dev/null | grep -q PONG; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          docker run -d --name "$WORKER_NAME" --network "$SMOKE_NET" \
+            -e REDIS_URL="redis://${VALKEY_NAME}:6379" \
+            -e ANNOUNCED_IP="127.0.0.1" \
+            -e LISTEN_IP="0.0.0.0" \
+            -e NUM_WORKERS="1" \
+            -e NODE_ID="release-smoke-worker" \
+            -e DRAIN_TIMEOUT_MS="5000" \
+            meet-media-worker:release-smoke >/dev/null
+
+          HEARTBEAT=""
+          for i in $(seq 1 40); do
+            if [ "$(docker inspect -f '{{.State.Running}}' "$WORKER_NAME" 2>/dev/null || echo false)" != "true" ]; then
+              echo "Worker container exited prematurely:"
+              docker logs "$WORKER_NAME"
+              exit 1
+            fi
+            HEARTBEAT="$(docker exec "$VALKEY_NAME" valkey-cli GET meet:media-nodes:release-smoke-worker 2>/dev/null || true)"
+            if [ -n "$HEARTBEAT" ]; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          echo "Worker logs:"
+          docker logs "$WORKER_NAME"
+          if [ -z "$HEARTBEAT" ]; then
+            echo "ERROR: Media worker never registered heartbeat key meet:media-nodes:release-smoke-worker"
+            exit 1
+          fi
+          echo "Registered heartbeat: $HEARTBEAT"
+          echo "$HEARTBEAT" | grep -q '"nodeId":"release-smoke-worker"'
+          echo "$HEARTBEAT" | grep -q '"status":"ready"'
+          echo "$HEARTBEAT" | grep -q '"workerCount":1'
+
+          docker kill --signal=SIGTERM "$WORKER_NAME" >/dev/null
+          EXIT_CODE="$(docker wait "$WORKER_NAME")"
+          echo "Worker SIGTERM exit code: $EXIT_CODE"
+          test "$EXIT_CODE" -eq 0
+          REMAINING="$(docker exec "$VALKEY_NAME" valkey-cli GET meet:media-nodes:release-smoke-worker 2>/dev/null || true)"
+          test -z "$REMAINING"
+
+      - name: Push verified meet-media-worker container image to GHCR
+        if: needs.verify.outputs.dry_run != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.media-worker
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
           labels: |
             org.opencontainers.image.source=https://github.com/scriptechn/meet-sdk
             org.opencontainers.image.version=${{ needs.verify.outputs.version }}

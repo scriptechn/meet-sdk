@@ -17,6 +17,9 @@ import {
   createRemoteMediaDriver,
   mediaNodeKey,
   normalizeAudioVolume,
+  parseVideoCodecNames,
+  resolveMediaCodecs,
+  runMediaWorkerCli,
   startMediaWorker,
   type AudioLevelObserverLike,
   type ConsumerLike,
@@ -1137,5 +1140,78 @@ describe('Weak-network media-plane optimizations (codecs.ts + engine.ts)', () =>
       { transportId: sendTr2.id, bitrate: 1_200_000 },
     ]);
     await customDriver.close();
+  });
+});
+
+describe('MS-06: Configurable media-worker video codecs (MEDIA_VIDEO_CODECS / videoCodecs)', () => {
+  test('resolveMediaCodecs preserves default order when omitted and supports vp8, vp8+h264, case-insensitivity, and deduplication', () => {
+    // 1. Default matches cloneDefaultMediaCodecs()
+    expect(resolveMediaCodecs(undefined)).toEqual(cloneDefaultMediaCodecs());
+
+    // 2. Single codec: vp8 -> Opus + VP8 only
+    const vp8Only = resolveMediaCodecs('vp8');
+    expect(vp8Only.map((c) => c.mimeType)).toEqual(['audio/opus', 'video/VP8']);
+
+    // 3. Ordered preference: vp8,h264 -> Opus, VP8, H264 Baseline, H264 High
+    const vp8H264 = resolveMediaCodecs('vp8,h264');
+    expect(vp8H264.map((c) => c.mimeType)).toEqual([
+      'audio/opus',
+      'video/VP8',
+      'video/H264',
+      'video/H264',
+    ]);
+    expect(vp8H264[2]?.parameters?.['profile-level-id']).toBe('42e01f');
+    expect(vp8H264[3]?.parameters?.['profile-level-id']).toBe('640032');
+
+    // 4. Case-insensitivity, whitespace trimming, and deduplication
+    const mixed = resolveMediaCodecs(' VP9 , h264 , vp9 , VP8 ');
+    expect(parseVideoCodecNames(' VP9 , h264 , vp9 , VP8 ')).toEqual(['vp9', 'h264', 'vp8']);
+    expect(mixed.map((c) => c.mimeType)).toEqual([
+      'audio/opus',
+      'video/VP9',
+      'video/VP9',
+      'video/H264',
+      'video/H264',
+      'video/VP8',
+    ]);
+
+    // 5. Rejects empty and unknown codec names cleanly
+    expect(() => resolveMediaCodecs('')).toThrow(/at least one supported video codec/i);
+    expect(() => resolveMediaCodecs('   ,  ')).toThrow(/at least one supported video codec/i);
+    expect(() => resolveMediaCodecs([])).toThrow(/at least one supported video codec/i);
+    expect(() => resolveMediaCodecs('av1')).toThrow(/Unsupported video codec "av1"/i);
+    expect(() => resolveMediaCodecs('vp8,hevc')).toThrow(/Unsupported video codec "hevc"/i);
+  });
+
+  test('MediaWorkerEngine applies videoCodecs while preserving audio/opus and urn:3gpp:video-orientation, and CLI rejects invalid MEDIA_VIDEO_CODECS', async () => {
+    const mock = createMockMediasoupFactory();
+    const driver = createEmbeddedMediaDriver({
+      nodeId: 'embedded-vp8',
+      numWorkers: 1,
+      videoCodecs: ['vp8', 'h264'],
+      engineFactory: mock.factory,
+    });
+
+    const { rtpCapabilities } = await driver.createRouter({ roomId: 'room-vp8' });
+    const codecs = rtpCapabilities.codecs as Array<{ mimeType: string }>;
+    expect(codecs.map((c) => c.mimeType)).toEqual([
+      'audio/opus',
+      'video/VP8',
+      'video/H264',
+      'video/H264',
+    ]);
+
+    const headerExts = rtpCapabilities.headerExtensions as Array<{ uri: string }>;
+    expect(headerExts.some((h) => h.uri === VIDEO_ORIENTATION_HEADER_EXTENSION_URI)).toBe(true);
+
+    await driver.close();
+
+    // CLI rejects unknown MEDIA_VIDEO_CODECS cleanly before connecting to Redis
+    await expect(
+      runMediaWorkerCli({
+        REDIS_URL: 'redis://127.0.0.1:6379',
+        MEDIA_VIDEO_CODECS: 'vp8,unknowncodec',
+      }),
+    ).rejects.toThrow(/Unsupported video codec "unknowncodec"/i);
   });
 });

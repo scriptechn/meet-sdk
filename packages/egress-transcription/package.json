@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-egress-transcription",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Per-participant Opus track transcription plugin with pluggable STT providers (ElevenLabs Scribe, Whisper, Deepgram, custom).",
   "author": "Script Technical Solutions",
   "license": "MIT",

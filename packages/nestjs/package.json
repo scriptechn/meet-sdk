@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-nestjs",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "First-class NestJS dynamic module integration for @scriptechn/meet-server.",
   "author": "Script Technical Solutions",
   "license": "MIT",

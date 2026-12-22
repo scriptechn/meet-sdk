@@ -224,6 +224,8 @@ function MobileMeetingScreenInner({
   const [actionError, setActionError] = useState<string | null>(null);
   const [topHeight, onTopLayout] = useHeight(72);
   const [bottomHeight, onBottomLayout] = useHeight(90);
+  /** Media to switch on once the host admits the mobile participant from the lobby. */
+  const pendingLobbyMediaRef = useRef<{ audio: boolean; video: boolean } | null>(null);
 
   const connectionState = meeting.connectionState;
 
@@ -385,8 +387,28 @@ function MobileMeetingScreenInner({
       const options = joinOptions && { ...joinOptions, audio: micOn, video: camOn };
       if (onJoin) await onJoin(options);
       else if (options) await meeting.join(options);
+      if (meeting.client.getSnapshot().connectionState === 'lobby' && (micOn || camOn)) {
+        pendingLobbyMediaRef.current = { audio: micOn, video: camOn };
+      }
     });
   const handleRejoin = () => (onRejoin ? runJoin(onRejoin) : handleJoin());
+
+  const enableLocalMic = localMedia.enableMic;
+  const enableLocalCam = localMedia.enableCam;
+  useEffect(() => {
+    if (connectionState === 'ended') pendingLobbyMediaRef.current = null;
+    const queued = pendingLobbyMediaRef.current;
+    if (connectionState !== 'connected' || !queued) return;
+    pendingLobbyMediaRef.current = null;
+    void (async () => {
+      try {
+        if (queued.audio) await enableLocalMic();
+        if (queued.video) await enableLocalCam();
+      } catch (err) {
+        setActionError(describeError(err, labels.mediaActionFailed));
+      }
+    })();
+  }, [connectionState, enableLocalMic, enableLocalCam, labels.mediaActionFailed]);
 
   const participantsPanelId = registry.panels.find(
     (panel) => (panel as LocalizedByLabel).labelKey === 'participantsTitle',

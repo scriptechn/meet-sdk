@@ -102,6 +102,7 @@ export class MemoryRoomStateStore implements RoomStateStore {
   private readonly verifiedFiles = new Map<string, Map<string, Expiring<VerifiedFileRecord>>>();
   private readonly chatMessages = new Map<string, Expiring<ChatMessage[]>>();
   private readonly recordings = new Map<string, Expiring<RoomRecordingRecord>>();
+  private readonly recordingRooms = new Map<string, Expiring<string>>();
 
   constructor(options?: MemoryRoomStateStoreOptions) {
     this.eventBus = options?.eventBus ?? new MemoryEventBus();
@@ -587,14 +588,29 @@ export class MemoryRoomStateStore implements RoomStateStore {
     record: RoomRecordingRecord,
     ttlSeconds = DEFAULT_ROOM_TTL_SECONDS,
   ): Promise<void> {
+    const expiresAt = this.expiryFromSeconds(ttlSeconds);
     this.recordings.set(record.roomId, {
       value: clone(record),
-      expiresAt: this.expiryFromSeconds(ttlSeconds),
+      expiresAt,
+    });
+    this.recordingRooms.set(record.recordingId, {
+      value: record.roomId,
+      expiresAt,
     });
   }
 
   async deleteRecording(roomId: string): Promise<void> {
     this.recordings.delete(roomId);
+  }
+
+  async getRecordingRoomId(recordingId: string): Promise<string | null> {
+    const entry = this.recordingRooms.get(recordingId);
+    if (!entry) return null;
+    if (this.isExpired(entry.expiresAt)) {
+      this.recordingRooms.delete(recordingId);
+      return null;
+    }
+    return entry.value;
   }
 
   // --- Cross-pod Pub/Sub ---

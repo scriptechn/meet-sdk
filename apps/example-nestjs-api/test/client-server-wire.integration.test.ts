@@ -103,12 +103,31 @@ function createStubClientMediaAdapter(): MediaEngineAdapter {
         },
       };
     },
-    async getUserMedia() {
+    async getUserMedia(constraints: MediaStreamConstraints = {}) {
+      const tracks: any[] = [];
+      if (constraints.audio) {
+        tracks.push({
+          id: `local-audio-${Math.random().toString(36).slice(2, 7)}`,
+          kind: 'audio',
+          enabled: true,
+          readyState: 'live',
+          stop() {},
+        });
+      }
+      if (constraints.video) {
+        tracks.push({
+          id: `local-video-${Math.random().toString(36).slice(2, 7)}`,
+          kind: 'video',
+          enabled: true,
+          readyState: 'live',
+          stop() {},
+        });
+      }
       return {
         id: 'local-stream',
-        getTracks: () => [],
-        getAudioTracks: () => [],
-        getVideoTracks: () => [],
+        getTracks: () => tracks,
+        getAudioTracks: () => tracks.filter((t) => t.kind === 'audio'),
+        getVideoTracks: () => tracks.filter((t) => t.kind === 'video'),
       };
     },
     createMediaStream(tracks) {
@@ -180,10 +199,12 @@ describe('Real MeetClient <-> Real MeetingServer Wire Compatibility (H1 + H2)', 
     });
 
     try {
-      // 1. Doctor joins real MeetingServer
-      await doctor.join({ roomId: 'wire-e2e', token: 'doc' });
+      // 1. Doctor joins real MeetingServer AND starts audio + video BEFORE admitting lobby patient!
+      await doctor.join({ roomId: 'wire-e2e', token: 'doc', audio: true, video: true });
       expect(doctor.getSnapshot().connectionState).toBe('connected');
       expect(doctor.getSnapshot().encryptionActive).toBe(true);
+      expect(doctor.getSnapshot().micMuted).toBe(false);
+      expect(doctor.getSnapshot().camOff).toBe(false);
 
       // 2. Patient enters lobby -> Doctor MUST see patient in lobbyPeers via real lobby.peerWaiting! (H1)
       await patient.join({ roomId: 'wire-e2e', token: 'pat-lobby' });
@@ -194,13 +215,20 @@ describe('Real MeetClient <-> Real MeetingServer Wire Compatibility (H1 + H2)', 
       expect(waitingPeers.length).toBe(1);
       expect(waitingPeers[0]!.displayName).toBe('Patient Lobby');
 
-      // 3. Doctor admits patient -> Patient transitions to connected, Doctor sees Patient in participants! (H1 + H2)
+      // 3. Doctor admits patient -> Patient receives BOTH lobby.peerAdmitted + room.state over real WS,
+      //    transitions to connected, AND consumes BOTH Doctor audio and Doctor video (MS-07)!
       await doctor.admitLobbyPeer(waitingPeers[0]!.peerId);
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 150));
 
       expect(patient.getSnapshot().connectionState).toBe('connected');
       expect(Object.keys(doctor.getSnapshot().participants).length).toBe(2);
       expect(Object.keys(patient.getSnapshot().participants).length).toBe(2);
+
+      const doctorPeerId = doctor.getSnapshot().me!.peerId;
+      const doctorStreamsOnPatient = patient.getSnapshot().remoteStreamsByPeer[doctorPeerId];
+      expect(doctorStreamsOnPatient?.audio).toBeDefined();
+      expect(doctorStreamsOnPatient?.video).toBeDefined();
+      expect(Object.keys(patient.getSnapshot().remoteStreams)).toHaveLength(2);
 
       // 4. Doctor sends real ECDH+AES-256-GCM encrypted chat -> Patient receives & decrypts automatically!
       await doctor.sendChatMessage({ text: 'Welcome from the lobby!' });

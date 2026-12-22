@@ -31,9 +31,13 @@ interface ActiveVisit {
 }
 
 async function openVisit(request: VisitRequest): Promise<ActiveVisit> {
+  const lobbyParam =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('lobby') === '1';
   const session = await requestVisitToken(request.apiBaseUrl, request.visitId, {
     role: request.role,
     displayName: request.displayName,
+    ...(lobbyParam && request.role === 'patient' ? { lobby: true } : {}),
   });
   const client = new MeetClient({
     url: resolveWsUrl(request.apiBaseUrl, session.wsPath),

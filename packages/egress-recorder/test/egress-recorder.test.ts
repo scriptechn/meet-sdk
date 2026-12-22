@@ -7,8 +7,10 @@ import {
   LEGACY_RECORDING_EVENTS_CHANNEL,
   buildRecorderRtpCapabilities,
   createRecorderEgressDriver,
+  extractRoomIdFromPrefix,
   mapToRecorderStopReason,
   mapToRecorderTrackKind,
+  normalizeRecordingArtifact,
   type RecorderRedisCommandClientLike,
   type RecorderRedisSubClientLike,
   type RecorderSocketFactory,
@@ -674,5 +676,100 @@ describe('RecorderEgressDriver (mediasoup-recorder:1 protocol)', () => {
 
     await egress.close();
     expect(sockB.disconnected).toBe(true);
+  });
+
+  test('MS-06: failed recording Redis event (compose_failed) preserves roomId (via prefix/scopeId even on a different pod), recordingId, status=failed, and failReason', async () => {
+    expect(extractRoomIdFromPrefix('recordings/room-telemed-7/rec-901', 'rec-901')).toBe(
+      'room-telemed-7',
+    );
+    expect(extractRoomIdFromPrefix('meet/room-telemed-8/recordings/rec-902', 'rec-902')).toBe(
+      'room-telemed-8',
+    );
+    expect(extractRoomIdFromPrefix('clinic/recordings/room-telemed-9/rec-903', 'rec-903')).toBe(
+      'room-telemed-9',
+    );
+
+    // Direct normalization of mediasoup-recorder compose_failed payload without knownRecordingMeta
+    const directFailed = normalizeRecordingArtifact({
+      recordingId: 'rec-fail-direct',
+      status: 'failed',
+      reason: 'compose_failed',
+      prefix: 'recordings/room-direct/rec-fail-direct',
+    });
+    expect(directFailed).toMatchObject({
+      recordingId: 'rec-fail-direct',
+      roomId: 'room-direct',
+      status: 'failed',
+      failReason: 'compose_failed',
+    });
+
+    // ScopeId + failDetail combination
+    const withDetail = normalizeRecordingArtifact({
+      recordingId: 'rec-fail-detail',
+      scopeId: 'room-scoped',
+      status: 'failed',
+      reason: 'compose_failed',
+      failDetail: 'ffmpeg exited with code 1',
+    });
+    expect(withDetail).toMatchObject({
+      recordingId: 'rec-fail-detail',
+      roomId: 'room-scoped',
+      status: 'failed',
+      failReason: 'compose_failed: ffmpeg exited with code 1',
+    });
+
+    // Simulate a DIFFERENT API pod (no knownRecordingMeta!) receiving 0:recording-events compose_failed from Redis
+    const subHandlers = new Set<(ch: string, msg: string) => void>();
+    const redisSub: RecorderRedisSubClientLike = {
+      async subscribe() {},
+      async unsubscribe() {},
+      on(_evt, listener) {
+        subHandlers.add(listener);
+      },
+      off(_evt, listener) {
+        subHandlers.delete(listener);
+      },
+    };
+    const redisCmd: RecorderRedisCommandClientLike = {
+      async hgetall() {
+        return {};
+      },
+    };
+
+    const podBDriver = createRecorderEgressDriver({
+      clientId: 'pod-b',
+      secret: 'secret',
+      redis: redisCmd,
+      subRedis: redisSub,
+    });
+
+    const received: RecordingArtifact[] = [];
+    const unsub = podBDriver.onArtifactEvent((a) => received.push(a));
+
+    for (const h of subHandlers) {
+      h(
+        DEFAULT_RECORDING_EVENTS_CHANNEL,
+        JSON.stringify({
+          recordingId: 'rec-pod-b-fail',
+          status: 'failed',
+          reason: 'compose_failed',
+          prefix: 'recordings/room-cross-pod/rec-pod-b-fail',
+          at: 1_789_420_999_000,
+        }),
+      );
+    }
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      recordingId: 'rec-pod-b-fail',
+      roomId: 'room-cross-pod',
+      status: 'failed',
+      failReason: 'compose_failed',
+      prefix: 'recordings/room-cross-pod/rec-pod-b-fail',
+      completedAt: 1_789_420_999_000,
+    });
+
+    unsub();
+    await podBDriver.close();
   });
 });

@@ -282,7 +282,7 @@ export function resolveWsUrl(apiBaseUrl: string, wsPath = '/meet-ws'): string {
 export async function requestVisitToken(
   apiBaseUrl: string,
   visitId: string,
-  params: { role: TelemedRole; displayName?: string },
+  params: { role: TelemedRole; displayName?: string; lobby?: boolean },
 ): Promise<VisitTokenResponse> {
   const base = normalizeBase(apiBaseUrl);
   const res = await fetch(`${base}/api/visits/${encodeURIComponent(visitId)}/token`, {

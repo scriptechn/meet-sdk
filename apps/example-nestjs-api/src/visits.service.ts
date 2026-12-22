@@ -267,6 +267,7 @@ export class VisitsService implements MeetingAuthProvider {
       displayName?: string;
       participantId?: string;
       ttlSeconds?: number;
+      lobby?: boolean;
     },
   ): MintedVisitToken {
     const visit = this.getOrCreateVisit(visitId);
@@ -283,6 +284,7 @@ export class VisitsService implements MeetingAuthProvider {
       participantId,
       displayName,
       role: params.role,
+      ...(params.lobby && params.role === 'patient' ? { lobby: true } : {}),
       iat: nowSec,
       exp: nowSec + ttl,
     };
@@ -323,7 +325,7 @@ export class VisitsService implements MeetingAuthProvider {
     const permissions =
       payload.role === 'doctor' ? [...DOCTOR_PERMISSIONS] : [...PATIENT_PERMISSIONS];
 
-    return {
+    const authorizedParticipant = {
       participantId: payload.participantId,
       displayName: payload.displayName,
       role: payload.role,
@@ -338,6 +340,15 @@ export class VisitsService implements MeetingAuthProvider {
         department: visit.department,
       },
     };
+
+    if (payload.lobby && !ctx.isResume) {
+      return {
+        lobby: true,
+        participant: authorizedParticipant,
+      };
+    }
+
+    return authorizedParticipant;
   }
 
   verifyVisitToken(token: string): VisitTokenPayload | null {

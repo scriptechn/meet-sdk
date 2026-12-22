@@ -116,3 +116,88 @@ jobs:
 
       - name: Dry-run topological npm publish
         run: node scripts/publish-npm.mjs --dry-run --skip-build
+
+  media-worker-docker-smoke:
+    name: Build & Startup Smoke-Check meet-media-worker Image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build meet-media-worker container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.media-worker
+          load: true
+          push: false
+          tags: meet-media-worker:ci-smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify meet-media-worker boots against Valkey, registers heartbeat, and drains on SIGTERM
+        run: |
+          set -euo pipefail
+          SMOKE_NET="meet-ci-smoke-$$"
+          VALKEY_NAME="meet-ci-valkey-$$"
+          WORKER_NAME="meet-ci-worker-$$"
+          cleanup() {
+            docker rm -f "$WORKER_NAME" "$VALKEY_NAME" >/dev/null 2>&1 || true
+            docker network rm "$SMOKE_NET" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker network create "$SMOKE_NET" >/dev/null
+          docker run -d --name "$VALKEY_NAME" --network "$SMOKE_NET" valkey/valkey:8-alpine >/dev/null
+
+          for i in $(seq 1 20); do
+            if docker exec "$VALKEY_NAME" valkey-cli ping 2>/dev/null | grep -q PONG; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          docker run -d --name "$WORKER_NAME" --network "$SMOKE_NET" \
+            -e REDIS_URL="redis://${VALKEY_NAME}:6379" \
+            -e ANNOUNCED_IP="127.0.0.1" \
+            -e LISTEN_IP="0.0.0.0" \
+            -e NUM_WORKERS="1" \
+            -e NODE_ID="ci-smoke-worker" \
+            -e DRAIN_TIMEOUT_MS="5000" \
+            meet-media-worker:ci-smoke >/dev/null
+
+          HEARTBEAT=""
+          for i in $(seq 1 40); do
+            if [ "$(docker inspect -f '{{.State.Running}}' "$WORKER_NAME" 2>/dev/null || echo false)" != "true" ]; then
+              echo "Worker container exited prematurely:"
+              docker logs "$WORKER_NAME"
+              exit 1
+            fi
+            HEARTBEAT="$(docker exec "$VALKEY_NAME" valkey-cli GET meet:media-nodes:ci-smoke-worker 2>/dev/null || true)"
+            if [ -n "$HEARTBEAT" ]; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          echo "Worker logs:"
+          docker logs "$WORKER_NAME"
+          if [ -z "$HEARTBEAT" ]; then
+            echo "ERROR: Media worker never registered heartbeat key meet:media-nodes:ci-smoke-worker"
+            exit 1
+          fi
+          echo "Registered heartbeat: $HEARTBEAT"
+          echo "$HEARTBEAT" | grep -q '"nodeId":"ci-smoke-worker"'
+          echo "$HEARTBEAT" | grep -q '"status":"ready"'
+          echo "$HEARTBEAT" | grep -q '"workerCount":1'
+
+          docker kill --signal=SIGTERM "$WORKER_NAME" >/dev/null
+          EXIT_CODE="$(docker wait "$WORKER_NAME")"
+          echo "Worker SIGTERM exit code: $EXIT_CODE"
+          test "$EXIT_CODE" -eq 0
+          REMAINING="$(docker exec "$VALKEY_NAME" valkey-cli GET meet:media-nodes:ci-smoke-worker 2>/dev/null || true)"
+          test -z "$REMAINING"

@@ -3233,6 +3233,7 @@ export class MeetingServer {
         },
       });
     } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Failed to start recording';
       record.status = 'failed';
       record.updatedAt = Date.now();
       await this.stateStore.setRecording(record);
@@ -3240,10 +3241,28 @@ export class MeetingServer {
         roomId: record.roomId,
         event: 'recording.statusChanged',
         data: {
+          roomId: record.roomId,
           recordingId: record.recordingId,
           status: 'failed',
+          failReason: errorMessage,
+          error: errorMessage,
         },
       });
+      if (this.options.events?.onRecordingFailed) {
+        void Promise.resolve(
+          this.options.events.onRecordingFailed({
+            recordingId: record.recordingId,
+            roomId: record.roomId,
+            status: 'failed',
+            prefix: `${prefixBase}/${record.roomId}/recordings/${record.recordingId}`,
+            artifacts: [],
+            failReason: errorMessage,
+            error: errorMessage,
+            startedAt: record.startedAt,
+            completedAt: record.updatedAt,
+          }),
+        ).catch(() => {});
+      }
       throw err instanceof MeetProtocolError
         ? err
         : new MeetProtocolError('INTERNAL_ERROR', 'Failed to start recording');
@@ -3301,6 +3320,7 @@ export class MeetingServer {
         await this.dispatchRecorderCommand(record, 'stop', { reason: 'user' });
       } catch (err) {
         // Recover cleanly on stop failure so recording is never blocked for 24h (H11)
+        const errorMessage = err instanceof Error ? err.message : 'recorder_lost';
         record.status = 'failed';
         record.updatedAt = Date.now();
         await this.stateStore.setRecording(record);
@@ -3308,11 +3328,30 @@ export class MeetingServer {
           roomId,
           event: 'recording.statusChanged',
           data: {
+            roomId,
             recordingId: record.recordingId,
             status: 'failed',
             stopReason: 'recorder_lost',
+            failReason: errorMessage,
+            error: errorMessage,
           },
         });
+        if (this.options.events?.onRecordingFailed) {
+          void Promise.resolve(
+            this.options.events.onRecordingFailed({
+              recordingId: record.recordingId,
+              roomId,
+              status: 'failed',
+              prefix: '',
+              artifacts: [],
+              stopReason: 'recorder_lost',
+              failReason: errorMessage,
+              error: errorMessage,
+              startedAt: record.startedAt,
+              completedAt: record.updatedAt,
+            }),
+          ).catch(() => {});
+        }
         throw err instanceof MeetProtocolError
           ? err
           : new MeetProtocolError('INTERNAL_ERROR', 'Failed to stop recording');
@@ -3321,13 +3360,25 @@ export class MeetingServer {
     });
   }
 
-  private async handleRecordingArtifact(artifact: RecordingArtifact): Promise<void> {
+  private async handleRecordingArtifact(rawArtifact: RecordingArtifact): Promise<void> {
     if (this.closing) return;
 
     // Cluster-wide deduplication so only ONE pod processes each (recordingId, status) artifact (H5)
-    const dedupKey = `artifact:${artifact.recordingId}:${artifact.status}`;
+    const dedupKey = `artifact:${rawArtifact.recordingId}:${rawArtifact.status}`;
     const claimed = await this.stateStore.acquireLock(dedupKey, this.podId, 60_000);
     if (!claimed) return;
+
+    let resolvedRoomId = rawArtifact.roomId?.trim();
+    if ((!resolvedRoomId || resolvedRoomId === 'unknown') && this.stateStore.getRecordingRoomId) {
+      const mappedRoomId = await this.stateStore.getRecordingRoomId(rawArtifact.recordingId);
+      if (mappedRoomId) {
+        resolvedRoomId = mappedRoomId;
+      }
+    }
+    const artifact: RecordingArtifact =
+      resolvedRoomId && resolvedRoomId !== rawArtifact.roomId
+        ? { ...rawArtifact, roomId: resolvedRoomId }
+        : rawArtifact;
 
     const current = await this.stateStore.getRecording(artifact.roomId);
     if (current && current.recordingId === artifact.recordingId) {
@@ -3336,15 +3387,34 @@ export class MeetingServer {
       await this.stateStore.setRecording(current);
     }
 
+    const errorMessage =
+      artifact.status === 'failed'
+        ? (artifact.failReason ?? artifact.stopReason ?? 'recording_failed')
+        : artifact.failReason;
+
     await this.stateStore.publishRoomEvent(artifact.roomId, {
       roomId: artifact.roomId,
       event: 'recording.statusChanged',
       data: {
+        roomId: artifact.roomId,
         recordingId: artifact.recordingId,
         status: artifact.status,
         ...(artifact.stopReason ? { stopReason: artifact.stopReason } : {}),
+        ...(errorMessage ? { failReason: errorMessage, error: errorMessage } : {}),
       },
     });
+
+    if (artifact.status === 'failed') {
+      if (this.options.events?.onRecordingFailed) {
+        const failedArtifact: RecordingArtifact & { readonly error: string } = {
+          ...artifact,
+          failReason: errorMessage ?? 'recording_failed',
+          error: errorMessage ?? 'recording_failed',
+        };
+        void Promise.resolve(this.options.events.onRecordingFailed(failedArtifact)).catch(() => {});
+      }
+      return;
+    }
 
     if (artifact.status === 'ready') {
       if (this.options.events?.onRecordingReady) {

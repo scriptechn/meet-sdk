@@ -399,6 +399,9 @@ export class MeetClient {
   private device: MediaDeviceLike | null = null;
   private sendTransport: MediaTransportLike | null = null;
   private recvTransport: MediaTransportLike | null = null;
+  private mediaEpoch = 0;
+  private mediaInitPromise: Promise<void> | null = null;
+  private readonly pendingInitProducers = new Map<string, ProducerSummary>();
 
   private readonly producersBySource = new Map<MediaSource, MediaProducerLike>();
   private readonly consumersById = new Map<string, TrackedConsumer>();
@@ -1474,35 +1477,111 @@ export class MeetClient {
     }));
   }
 
-  private async initializeMedia(
-    initialProducers: readonly ProducerSummary[],
-    routerCapsOverride?: RtpCapabilities,
-  ): Promise<void> {
-    const routerRtpCapabilities =
-      routerCapsOverride ??
-      extractRtpCapabilities(await this.transport.request('media.getRouterRtpCapabilities', {}));
+  private enqueuePendingProducers(producers: readonly ProducerSummary[]): void {
+    const myPeerId = this.store.getSnapshot().me?.peerId;
+    for (const producer of producers) {
+      if (!producer?.producerId || producer.peerId === myPeerId) continue;
+      if (this.consumerIdByProducerId.has(producer.producerId)) continue;
+      this.pendingInitProducers.set(producer.producerId, producer);
+    }
+  }
 
-    const device = (await this.mediaAdapter.createDevice()) as MediaDeviceLike;
-    await device.load({ routerRtpCapabilities });
-    this.device = device;
-
-    await this.transport.request('media.setRtpCapabilities', {
-      rtpCapabilities: device.rtpCapabilities,
-    });
-
-    await this.createTransports(device);
-
-    if (this.autoConsume) {
+  private async flushPendingProducers(expectedEpoch = this.mediaEpoch): Promise<void> {
+    if (!this.autoConsume) {
+      this.pendingInitProducers.clear();
+      return;
+    }
+    while (
+      !this.destroyed &&
+      expectedEpoch === this.mediaEpoch &&
+      this.device &&
+      this.recvTransport &&
+      !this.recvTransport.closed &&
+      this.pendingInitProducers.size > 0
+    ) {
+      const batch = Array.from(this.pendingInitProducers.values());
+      this.pendingInitProducers.clear();
       const myPeerId = this.store.getSnapshot().me?.peerId;
       await Promise.all(
-        initialProducers
-          .filter((p) => p.peerId !== myPeerId)
+        batch
+          .filter((p) => p.peerId !== myPeerId && !this.consumerIdByProducerId.has(p.producerId))
           .map((p) => this.consumeProducer(p).catch(() => undefined)),
       );
     }
   }
 
-  private async createTransports(device: MediaDeviceLike): Promise<void> {
+  private async initializeMedia(
+    initialProducers: readonly ProducerSummary[],
+    routerCapsOverride?: RtpCapabilities,
+  ): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+
+    if (this.autoConsume) {
+      this.enqueuePendingProducers(initialProducers);
+    }
+
+    // Single-flight guard: if media initialization is already in progress (e.g. server sends
+    // `lobby.peerAdmitted` and `room.state` back-to-back on the same tick), coalesce onto the
+    // active promise instead of issuing duplicate router/transport RPCs and clobbering consumers.
+    if (this.mediaInitPromise) {
+      await this.mediaInitPromise;
+      await this.flushPendingProducers();
+      return;
+    }
+
+    // Already initialized with healthy open transports: never recreate transports; only reconcile
+    // any unconsumed producers.
+    if (
+      this.device &&
+      this.sendTransport &&
+      !this.sendTransport.closed &&
+      this.recvTransport &&
+      !this.recvTransport.closed
+    ) {
+      await this.flushPendingProducers();
+      return;
+    }
+
+    const epoch = this.mediaEpoch;
+    const initTask = (async () => {
+      const isStale = () => this.destroyed || epoch !== this.mediaEpoch;
+
+      const routerRtpCapabilities =
+        routerCapsOverride ??
+        extractRtpCapabilities(await this.transport.request('media.getRouterRtpCapabilities', {}));
+      if (isStale()) return;
+
+      const device = (await this.mediaAdapter.createDevice()) as MediaDeviceLike;
+      if (isStale()) return;
+
+      await device.load({ routerRtpCapabilities });
+      if (isStale()) return;
+
+      await this.transport.request('media.setRtpCapabilities', {
+        rtpCapabilities: device.rtpCapabilities,
+      });
+      if (isStale()) return;
+
+      await this.createTransports(device, epoch);
+      if (isStale()) return;
+
+      this.device = device;
+      await this.flushPendingProducers(epoch);
+    })();
+
+    this.mediaInitPromise = initTask;
+    try {
+      await initTask;
+    } finally {
+      if (this.mediaInitPromise === initTask) {
+        this.mediaInitPromise = null;
+      }
+    }
+  }
+
+  private async createTransports(device: MediaDeviceLike, expectedEpoch: number): Promise<void> {
     const [sendInfo, recvInfo] = await Promise.all([
       this.transport.request<CreatedTransportInfo>('media.createTransport', {
         direction: 'send',
@@ -1513,6 +1592,10 @@ export class MeetClient {
         ...(this.forceTcp ? { forceTcp: true } : {}),
       }),
     ]);
+
+    if (this.destroyed || expectedEpoch !== this.mediaEpoch) {
+      return;
+    }
 
     const iceServers = this.iceServers.map((s) => ({ ...s })) as RTCIceServer[];
 
@@ -1533,6 +1616,20 @@ export class MeetClient {
       sctpParameters: recvInfo.sctpParameters as never,
       iceServers,
     });
+
+    if (this.destroyed || expectedEpoch !== this.mediaEpoch) {
+      try {
+        if (!sendTransport.closed) sendTransport.close();
+      } catch {
+        // Ignore close errors
+      }
+      try {
+        if (!recvTransport.closed) recvTransport.close();
+      } catch {
+        // Ignore close errors
+      }
+      return;
+    }
 
     this.bindTransportEvents(sendTransport, true);
     this.bindTransportEvents(recvTransport, false);
@@ -1994,6 +2091,11 @@ export class MeetClient {
   }
 
   private teardownMedia(stopLocalTracks: boolean): void {
+    // Invalidate any in-flight initializeMedia() so stale transports are cleanly disposed
+    this.mediaEpoch += 1;
+    this.mediaInitPromise = null;
+    this.pendingInitProducers.clear();
+
     for (const timer of this.disconnectIceTimers.values()) {
       clearTimeout(timer);
     }
@@ -2355,12 +2457,23 @@ export class MeetClient {
           const prevConnState = this.store.getSnapshot().connectionState;
           this.applyRoomSnapshot(snapshot);
           const iceServers = this.iceServers.map((s) => ({ ...s })) as RTCIceServer[];
-          if (snapshot.status === 'joined' && (!this.sendTransport || !this.recvTransport)) {
-            // Admitted from lobby or fresh state sync -> initialize media & consume existing producers (H2)
+          if (
+            snapshot.status === 'joined' &&
+            (!this.sendTransport || !this.recvTransport || this.mediaInitPromise !== null)
+          ) {
+            // Admitted from lobby or fresh state sync -> single-flight initialize media & consume existing producers (H2 / MS-07)
             await this.initializeMedia(snapshot.producers ?? []);
+            if (
+              this.destroyed ||
+              !this.sendTransport ||
+              !this.recvTransport ||
+              this.store.getSnapshot().connectionState === 'ended'
+            ) {
+              return;
+            }
             this.attachNetworkObserver();
             this.networkAdaptation.start();
-            if (prevConnState === 'lobby') {
+            if (prevConnState === 'lobby' || this.store.getSnapshot().connectionState === 'lobby') {
               this.store.setState({ connectionState: 'connected' });
             }
           } else {
@@ -2403,6 +2516,11 @@ export class MeetClient {
       case 'peer.left': {
         const peerId = String(payload.peerId ?? '');
         if (peerId) {
+          for (const [producerId, pending] of this.pendingInitProducers.entries()) {
+            if (pending.peerId === peerId) {
+              this.pendingInitProducers.delete(producerId);
+            }
+          }
           for (const [producerId, pendingPeerId] of this.pendingConsumePeerByProducerId.entries()) {
             if (pendingPeerId === peerId) {
               this.abortedConsumeProducers.add(producerId);
@@ -2469,21 +2587,34 @@ export class MeetClient {
 
       case 'lobby.peerAdmitted': {
         const myPeerId = this.store.getSnapshot().me?.peerId;
-        const admittedPeerId = (payload.peerId as string | undefined) ?? (payload.snapshot as RoomStateSnapshot | undefined)?.peerId;
+        const admittedPeerId =
+          (payload.peerId as string | undefined) ??
+          (payload.snapshot as RoomStateSnapshot | undefined)?.peerId;
         if (
           this.store.getSnapshot().connectionState === 'lobby' &&
           (!admittedPeerId || admittedPeerId === myPeerId)
         ) {
-          const snapshot = (payload.snapshot ?? (payload.roomId ? payload : null)) as RoomStateSnapshot | null;
+          const snapshot = (payload.snapshot ??
+            (payload.roomId ? payload : null)) as RoomStateSnapshot | null;
           if (snapshot?.roomId && snapshot.me) {
             this.applyRoomSnapshot(snapshot);
             await this.initializeMedia(snapshot.producers ?? []);
           } else {
             await this.initializeMedia([]);
           }
+          if (
+            this.destroyed ||
+            !this.sendTransport ||
+            !this.recvTransport ||
+            this.store.getSnapshot().connectionState === 'ended'
+          ) {
+            return;
+          }
           this.attachNetworkObserver();
           this.networkAdaptation.start();
-          this.store.setState({ connectionState: 'connected' });
+          if (this.store.getSnapshot().connectionState === 'lobby') {
+            this.store.setState({ connectionState: 'connected' });
+          }
         } else if (admittedPeerId) {
           const participant = payload.participant as ParticipantSnapshot | undefined;
           this.store.setState((prev) => {
@@ -2535,7 +2666,20 @@ export class MeetClient {
         const summary = payload as unknown as ProducerSummary;
         const myPeerId = this.store.getSnapshot().me?.peerId;
         if (this.autoConsume && summary?.producerId && summary.peerId !== myPeerId) {
-          await this.consumeProducer(summary).catch(() => undefined);
+          if (
+            this.mediaInitPromise !== null ||
+            !this.recvTransport ||
+            this.recvTransport.closed ||
+            !this.device
+          ) {
+            this.pendingInitProducers.set(summary.producerId, summary);
+            if (this.mediaInitPromise) {
+              await this.mediaInitPromise.catch(() => undefined);
+              await this.flushPendingProducers();
+            }
+          } else {
+            await this.consumeProducer(summary).catch(() => undefined);
+          }
         }
         this.emitClientEvent(event, data);
         return;
@@ -2543,6 +2687,9 @@ export class MeetClient {
 
       case 'media.producerClosed': {
         const producerId = String(payload.producerId ?? '');
+        if (producerId) {
+          this.pendingInitProducers.delete(producerId);
+        }
         if (producerId && this.pendingConsumeByProducerId.has(producerId)) {
           this.abortedConsumeProducers.add(producerId);
         }
@@ -2556,6 +2703,10 @@ export class MeetClient {
 
       case 'media.producerPaused': {
         const producerId = String(payload.producerId ?? '');
+        const pending = this.pendingInitProducers.get(producerId);
+        if (pending) {
+          this.pendingInitProducers.set(producerId, { ...pending, paused: true });
+        }
         const consumerId = this.consumerIdByProducerId.get(producerId);
         if (consumerId) {
           this.patchRemoteStream(consumerId, { producerPaused: true });
@@ -2566,6 +2717,10 @@ export class MeetClient {
 
       case 'media.producerResumed': {
         const producerId = String(payload.producerId ?? '');
+        const pending = this.pendingInitProducers.get(producerId);
+        if (pending) {
+          this.pendingInitProducers.set(producerId, { ...pending, paused: false });
+        }
         const consumerId = this.consumerIdByProducerId.get(producerId);
         if (consumerId) {
           this.patchRemoteStream(consumerId, { producerPaused: false });
@@ -2829,7 +2984,7 @@ export class MeetClient {
                 ? (payload.consent as RecordingConsentState | undefined)
                 : prev.recording.consent,
             stopReason: payload.stopReason as RecordingStopReason | undefined,
-            failReason: payload.failReason as string | undefined,
+            failReason: (payload.failReason ?? payload.error) as string | undefined,
           },
         }));
         this.emitClientEvent(event, data);

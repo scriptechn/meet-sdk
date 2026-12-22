@@ -3481,4 +3481,162 @@ describe('Adaptive media, network quality & audioOnly recording', () => {
     renderer.unmount();
     await client.destroy();
   });
+
+  test('MS-07: MobileMeetingScreen transitions cleanly from lobby to connected with host audio + video flowing', async () => {
+    const doctor = makeDoctor('peer-doc-lobby');
+    const patient = makePatient('peer-pat-lobby');
+
+    const eventListeners = new Set<(event: string, data: unknown) => void>();
+    const requestLog: Array<{ action: ClientAction; data: unknown }> = [];
+    let trSeq = 0;
+    let consSeq = 0;
+
+    const transport: SignalingTransport = {
+      state: 'connected',
+      async connect() {},
+      async request<T = unknown>(action: ClientAction, data: unknown = {}): Promise<T> {
+        requestLog.push({ action, data });
+        if (action === 'session.join') {
+          return {
+            roomId: 'visit-rn-lobby',
+            sessionId: 'sess-rn-1',
+            peerId: patient.peerId,
+            status: 'lobby',
+            locked: false,
+            me: patient,
+            participants: [],
+            lobbyPeers: [],
+            producers: [],
+            iceServers: [],
+            recording: { status: 'idle' },
+          } as T;
+        }
+        if (action === 'media.getRouterRtpCapabilities') {
+          await tick(10);
+          return { rtpCapabilities: { codecs: [] } } as T;
+        }
+        if (action === 'media.createTransport') {
+          return {
+            id: `tr_${(data as { direction: string }).direction}_${++trSeq}`,
+            iceParameters: {},
+            iceCandidates: [],
+            dtlsParameters: {},
+          } as T;
+        }
+        if (action === 'media.consume') {
+          const pid = String((data as { producerId: string }).producerId);
+          return {
+            id: `cons_${++consSeq}`,
+            producerId: pid,
+            kind: pid.includes('audio') ? 'audio' : 'video',
+            rtpParameters: { codecs: [] },
+            type: 'simple',
+            producerPaused: false,
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      onEvent(handler) {
+        const fn = handler as unknown as (event: string, data: unknown) => void;
+        eventListeners.add(fn);
+        return () => eventListeners.delete(fn);
+      },
+      onStateChange() {
+        return () => {};
+      },
+      close() {},
+    };
+
+    const emitEvent = (event: string, data: unknown) => {
+      for (const fn of [...eventListeners]) fn(event, data);
+    };
+
+    const { factory } = createFakeDevice([]);
+    const mediaAdapter = createNitroWebRTCMediaAdapter({
+      registerWebRTCGlobals: () => {},
+      createDevice: factory,
+      mediaDevices: {
+        async getUserMedia() {
+          return createFakeStream([createFakeTrack('audio'), createFakeTrack('video')]);
+        },
+      },
+    });
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    await client.join({ roomId: 'visit-rn-lobby', token: 'tok-pat' });
+    expect(client.getSnapshot().connectionState).toBe('lobby');
+
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen client={client} title="Cardiology Visit" />,
+    );
+    expect(findByTestId(renderer.getTree(), 'mobile-meeting-screen-lobby')).not.toBeNull();
+
+    const admittedSnapshot = {
+      roomId: 'visit-rn-lobby',
+      sessionId: 'sess-rn-1',
+      peerId: patient.peerId,
+      status: 'joined' as const,
+      locked: false,
+      me: patient,
+      participants: [doctor, patient],
+      lobbyPeers: [],
+      producers: [
+        {
+          producerId: 'prod-doc-audio',
+          peerId: doctor.peerId,
+          kind: 'audio' as const,
+          source: 'mic' as const,
+          paused: false,
+        },
+        {
+          producerId: 'prod-doc-video',
+          peerId: doctor.peerId,
+          kind: 'video' as const,
+          source: 'webcam' as const,
+          paused: false,
+        },
+      ],
+      iceServers: [],
+      recording: { status: 'idle' as const },
+    };
+
+    // Deliver BOTH lobby.peerAdmitted + room.state back-to-back on the exact same tick
+    emitEvent('lobby.peerAdmitted', {
+      peerId: patient.peerId,
+      byPeerId: doctor.peerId,
+      snapshot: admittedSnapshot,
+    });
+    emitEvent('room.state', admittedSnapshot);
+    await tick(35);
+
+    expect(
+      requestLog.filter((r) => r.action === 'media.getRouterRtpCapabilities'),
+    ).toHaveLength(1);
+    expect(
+      requestLog.filter((r) => r.action === 'media.createTransport'),
+    ).toHaveLength(2);
+    expect(client.getSnapshot().connectionState).toBe('connected');
+    expect(client.getSnapshot().remoteStreamsByPeer[doctor.peerId]?.audio?.producerId).toBe(
+      'prod-doc-audio',
+    );
+    expect(client.getSnapshot().remoteStreamsByPeer[doctor.peerId]?.video?.producerId).toBe(
+      'prod-doc-video',
+    );
+
+    // UI transitioned from lobby to active stage displaying host's tile with live video + audio
+    expect(findByTestId(renderer.getTree(), 'mobile-meeting-screen-lobby')).toBeNull();
+    expect(findByTestId(renderer.getTree(), 'mobile-meeting-screen')).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), `mobile-video-tile-${doctor.peerId}`)).not.toBeNull();
+    expect(findByTestId(renderer.getTree(), `tile-avatar-${doctor.peerId}`)).toBeNull();
+    expect(findByTestId(renderer.getTree(), `tile-muted-${doctor.peerId}`)).toBeNull();
+
+    renderer.unmount();
+    await client.destroy();
+  });
 });

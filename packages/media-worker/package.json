@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-media-worker",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Mediasoup SFU worker runtime supporting both embedded in-process mode and remote Redis-RPC pool mode with graceful drain.",
   "author": "Script Technical Solutions",
   "license": "MIT",

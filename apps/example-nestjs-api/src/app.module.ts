@@ -323,6 +323,9 @@ class MediaPlaneModule implements OnModuleDestroy {
             onRecordingReady: (artifact) => {
               visitsService.onRecordingComplete(artifact, { expectingTranscription: true });
             },
+            onRecordingFailed: (artifact) => {
+              visitsService.onRecordingFailed(artifact);
+            },
             onTranscriptReady: async (transcript) => {
               await visitsService.handleTranscriptReady(transcript);
             },

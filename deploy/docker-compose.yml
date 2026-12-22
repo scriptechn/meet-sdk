@@ -215,6 +215,7 @@ services:
       RTC_MAX_PORT: ${RTC_MAX_PORT:-40500}
       REGION: ${MEDIA_REGION:-default}
       NUM_WORKERS: ${MEDIASOUP_WORKERS:-2}
+      MEDIA_VIDEO_CODECS: ${MEDIA_VIDEO_CODECS:-}
       DRAIN_TIMEOUT_MS: 55000
     depends_on:
       redis:

@@ -119,6 +119,9 @@ export interface MeetingEventsConfig {
     decision: 'accepted' | 'declined';
   }) => Promise<void> | void;
   onRecordingReady?: (artifact: RecordingArtifact) => Promise<void> | void;
+  onRecordingFailed?: (
+    artifact: RecordingArtifact & { readonly error: string },
+  ) => Promise<void> | void;
   onTranscriptReady?: (transcript: TranscriptDocument) => Promise<void> | void;
   onAuditEvent?: (event: AuditEvent) => Promise<void> | void;
 }

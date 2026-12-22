@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { parseVideoCodecNames } from './codecs.js';
 import { startMediaWorker } from './worker-node.js';
 import type { MediaWorkerLogger, MediaWorkerNode } from './types.js';
 
@@ -57,6 +58,8 @@ export async function runMediaWorkerCli(
   const numWorkers = env.NUM_WORKERS ? parseOptionalInt(env.NUM_WORKERS, 1) : undefined;
   const nodeId = env.NODE_ID?.trim() || undefined;
   const drainTimeoutMs = parseOptionalInt(env.DRAIN_TIMEOUT_MS, 300_000);
+  const rawVideoCodecs = env.MEDIA_VIDEO_CODECS?.trim();
+  const videoCodecs = rawVideoCodecs ? parseVideoCodecNames(rawVideoCodecs) : undefined;
 
   const node = await startMediaWorker({
     redisUrl,
@@ -67,6 +70,7 @@ export async function runMediaWorkerCli(
     rtcMinPort,
     rtcMaxPort,
     numWorkers,
+    ...(videoCodecs ? { videoCodecs } : {}),
     logger,
   });
 

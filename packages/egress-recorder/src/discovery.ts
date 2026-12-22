@@ -181,6 +181,35 @@ function findArtifactKey(artifacts: string[], suffix: string): string | undefine
 }
 
 /**
+ * Extracts `roomId` from standard recording key prefixes when a Redis recording event
+ * omits explicit `roomId` / `scopeId` (e.g. on a pod that did not start the recording):
+ * - `recordings/<roomId>/<recordingId>`
+ * - `<base>/recordings/<roomId>/<recordingId>`
+ * - `<base>/<roomId>/recordings/<recordingId>`
+ * - `<roomId>/recordings/<recordingId>`
+ */
+export function extractRoomIdFromPrefix(prefix: string, recordingId: string): string | undefined {
+  const cleanPrefix = prefix.replace(/^\/+|\/+$/g, '');
+  if (!cleanPrefix || !recordingId) return undefined;
+  const segments = cleanPrefix.split('/').filter(Boolean);
+  const len = segments.length;
+  if (len < 3) return undefined;
+
+  const last = segments[len - 1];
+  if (last !== recordingId) return undefined;
+
+  // Format: [..., roomId, 'recordings', recordingId]
+  if (segments[len - 2] === 'recordings' && segments[len - 3] && segments[len - 3] !== 'recordings') {
+    return segments[len - 3];
+  }
+  // Format: [..., 'recordings', roomId, recordingId]
+  if (segments[len - 3] === 'recordings' && segments[len - 2] && segments[len - 2] !== 'recordings') {
+    return segments[len - 2];
+  }
+  return undefined;
+}
+
+/**
  * Normalizes raw `<db>:recording-events` Redis messages or Socket.IO `captureEnded` notifications
  * from `scriptechn/mediasoup-recorder:1` into a strict `RecordingArtifact` matching
  * `@scriptechn/meet-protocol`.
@@ -197,21 +226,40 @@ export function normalizeRecordingArtifact(
   const recordingId = String(raw.recordingId ?? raw.recording_id ?? fallback?.recordingId ?? '').trim();
   if (!recordingId) return null;
 
-  const roomId = String(raw.roomId ?? raw.room_id ?? fallback?.roomId ?? '').trim() || 'unknown';
   const prefix = String(raw.prefix ?? fallback?.prefix ?? '').replace(/^\/+|\/+$/g, '');
+  const rawMetadata =
+    raw.metadata && typeof raw.metadata === 'object'
+      ? (raw.metadata as Record<string, unknown>)
+      : undefined;
+  const explicitRoomId = String(
+    raw.roomId ??
+      raw.room_id ??
+      raw.scopeId ??
+      raw.scope_id ??
+      rawMetadata?.roomId ??
+      rawMetadata?.room_id ??
+      fallback?.roomId ??
+      '',
+  ).trim();
+  const roomId =
+    (explicitRoomId && explicitRoomId !== 'unknown' ? explicitRoomId : undefined) ??
+    extractRoomIdFromPrefix(prefix, recordingId) ??
+    'unknown';
+
   const rawArtifacts = Array.isArray(raw.artifacts)
     ? raw.artifacts.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
     : [];
   const artifacts = rawArtifacts.map((a) => resolveKeyUnderPrefix(prefix, a.trim()));
 
-  const baseFailReason =
+  const explicitFailReason =
     typeof raw.failReason === 'string' && raw.failReason.trim()
       ? raw.failReason.trim()
       : typeof raw.fail_reason === 'string' && raw.fail_reason.trim()
         ? raw.fail_reason.trim()
-        : typeof raw.error === 'string' && raw.error.trim()
-          ? raw.error.trim()
-          : undefined;
+        : undefined;
+
+  const rawError =
+    typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim() : undefined;
 
   const failDetail =
     typeof raw.failDetail === 'string' && raw.failDetail.trim()
@@ -220,13 +268,28 @@ export function normalizeRecordingArtifact(
         ? raw.fail_detail.trim()
         : undefined;
 
+  const rawReason =
+    typeof raw.reason === 'string' && raw.reason.trim() ? raw.reason.trim() : undefined;
+
+  const status = normalizeStatus(
+    raw.status ?? raw.event ?? raw.state,
+    Boolean(explicitFailReason || rawError || failDetail),
+  );
+  const stopReason = normalizeStopReason(raw.stopReason ?? raw.stop_reason ?? rawReason);
+
+  let baseFailReason = explicitFailReason;
+  if (!baseFailReason) {
+    if (status === 'failed' && rawReason && rawError && rawError !== rawReason) {
+      baseFailReason = rawError.includes(rawReason) ? rawError : `${rawReason}: ${rawError}`;
+    } else {
+      baseFailReason = rawError ?? (status === 'failed' ? rawReason : undefined);
+    }
+  }
+
   const failReason =
-    baseFailReason && failDetail
+    baseFailReason && failDetail && !baseFailReason.includes(failDetail)
       ? `${baseFailReason}: ${failDetail}`
       : (baseFailReason ?? failDetail);
-
-  const status = normalizeStatus(raw.status ?? raw.event ?? raw.state, Boolean(failReason));
-  const stopReason = normalizeStopReason(raw.stopReason ?? raw.stop_reason ?? raw.reason);
 
   const startedAtRaw = Number(raw.startedAt ?? raw.started_at ?? fallback?.startedAt ?? Date.now());
   const startedAt = Number.isFinite(startedAtRaw) ? Math.round(startedAtRaw) : Date.now();

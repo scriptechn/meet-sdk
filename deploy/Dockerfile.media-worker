@@ -72,7 +72,8 @@ COPY packages/protocol/tsconfig.json packages/protocol/tsconfig.build.json ./pac
 COPY packages/media-worker/src ./packages/media-worker/src
 COPY packages/media-worker/tsconfig.json packages/media-worker/tsconfig.build.json ./packages/media-worker/
 
-RUN bun scripts/build-packages.mjs --packages=protocol,media-worker
+RUN bun scripts/build-packages.mjs --packages=protocol,media-worker \
+    && mkdir -p /app/packages/protocol/node_modules /app/packages/media-worker/node_modules
 
 # ------------------------------------------------------------------------------
 # Lean Production Runtime Stage (no compiler toolchain in final image)
@@ -95,14 +96,34 @@ ENV NODE_ENV=production \
 COPY --from=builder --chown=bun:bun /app/package.json ./package.json
 COPY --from=builder --chown=bun:bun /app/node_modules ./node_modules
 COPY --from=builder --chown=bun:bun /app/packages/protocol/package.json ./packages/protocol/package.json
+COPY --from=builder --chown=bun:bun /app/packages/protocol/node_modules ./packages/protocol/node_modules
 COPY --from=builder --chown=bun:bun /app/packages/protocol/dist ./packages/protocol/dist
 COPY --from=builder --chown=bun:bun /app/packages/media-worker/package.json ./packages/media-worker/package.json
+COPY --from=builder --chown=bun:bun /app/packages/media-worker/node_modules ./packages/media-worker/node_modules
 COPY --from=builder --chown=bun:bun /app/packages/media-worker/dist ./packages/media-worker/dist
 
 EXPOSE 40000-40500/udp
 EXPOSE 40000-40500/tcp
 
 USER bun
+
+# Fail the image build immediately if any workspace dependency symlink (ioredis,
+# mediasoup, zod, @scriptechn/meet-protocol) or native C++ mediasoup-worker binary
+# is missing from the final runtime stage.
+RUN bun -e "\
+  import { existsSync } from 'node:fs'; \
+  import { createRequire } from 'node:module'; \
+  const mod = await import('./packages/media-worker/dist/cli.js'); \
+  if (typeof mod.runMediaWorkerCli !== 'function') { \
+    throw new Error('Missing runMediaWorkerCli export in compiled media-worker CLI'); \
+  } \
+  const req = createRequire(process.cwd() + '/packages/media-worker/package.json'); \
+  const ms = req('mediasoup'); \
+  if (!ms.workerBin || !existsSync(ms.workerBin)) { \
+    throw new Error('Native mediasoup-worker binary missing in runtime stage: ' + String(ms.workerBin)); \
+  } \
+  console.log('Verified runtime media-worker imports & native binary:', ms.workerBin); \
+"
 
 # Graceful drain on deploy: marks node `draining` in Redis, stops accepting new rooms,
 # waits for active calls to finish (up to DRAIN_TIMEOUT_MS), and exits cleanly.

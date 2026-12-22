@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-react-native",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Drop-in React Native Meeting UI with pluggable slots, Nitro WebRTC + DeepFilterNet3 noise suppression adapter, and CallKit integration.",
   "author": "Script Technical Solutions",
   "license": "MIT",

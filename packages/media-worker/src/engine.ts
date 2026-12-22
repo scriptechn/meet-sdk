@@ -11,7 +11,7 @@ import {
   type MediaSource,
   type PlainTransportInfo,
 } from '@scriptechn/meet-protocol';
-import { cloneDefaultMediaCodecs } from './codecs.js';
+import { cloneDefaultMediaCodecs, resolveMediaCodecs } from './codecs.js';
 import { createMediasoupEngineFactory } from './mediasoup-factory.js';
 import type {
   AudioLevelObserverLike,
@@ -163,7 +163,9 @@ export class MediaWorkerEngine {
     this.useWebRtcServer = config.useWebRtcServer ?? true;
     this.mediaCodecs = config.mediaCodecs
       ? config.mediaCodecs.map((c) => ({ ...c, ...(c.parameters ? { parameters: { ...c.parameters } } : {}) }))
-      : cloneDefaultMediaCodecs();
+      : config.videoCodecs !== undefined
+        ? resolveMediaCodecs(config.videoCodecs)
+        : cloneDefaultMediaCodecs();
     this.initialAvailableOutgoingBitrate =
       config.initialAvailableOutgoingBitrate ?? DEFAULT_INITIAL_AVAILABLE_OUTGOING_BITRATE;
     this.maxIncomingBitrate = config.maxIncomingBitrate ?? DEFAULT_MAX_INCOMING_BITRATE;

@@ -57,6 +57,7 @@ export interface VisitTokenPayload {
   readonly participantId: string;
   readonly displayName: string;
   readonly role: TelemedRole;
+  readonly lobby?: boolean;
   readonly iat: number;
   readonly exp: number;
 }

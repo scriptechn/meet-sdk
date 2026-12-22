@@ -91,6 +91,8 @@ export interface RoomStateStore {
   getRecording(roomId: string): Promise<RoomRecordingRecord | null>;
   setRecording(record: RoomRecordingRecord, ttlSeconds?: number): Promise<void>;
   deleteRecording(roomId: string): Promise<void>;
+  /** Optional reverse lookup from recordingId -> roomId for cross-pod / post-room artifact events. */
+  getRecordingRoomId?(recordingId: string): Promise<string | null>;
 
   // Cross-pod Pub/Sub
   publishRoomEvent(roomId: string, envelope: RoomEventEnvelope): Promise<void>;

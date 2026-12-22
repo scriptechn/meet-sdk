@@ -2335,4 +2335,106 @@ describe('MeetingServer (@scriptechn/meet-server)', () => {
       await closeHttpServer(httpServer);
     }
   });
+
+  test('14. MS-06: failed recording artifact (compose_failed) resolves roomId cross-pod, broadcasts recording.statusChanged with error, and invokes events.onRecordingFailed', async () => {
+    const sharedStore = new MemoryRoomStateStore();
+    const media = new MockMediaDriver();
+    const recorderPodA = new MockRecorderDriver();
+    const recorderPodB = new MockRecorderDriver();
+
+    const failedEventsPodA: Array<RecordingArtifact & { error: string }> = [];
+    const failedEventsPodB: Array<RecordingArtifact & { error: string }> = [];
+
+    const podA = new MeetingServer({
+      podId: 'pod-a',
+      stateStore: sharedStore,
+      media,
+      recorder: recorderPodA,
+      auth: createTokenAuthorizer(),
+      ice: ICE_CONFIG,
+      events: {
+        onRecordingFailed: (artifact) => {
+          failedEventsPodA.push(artifact);
+        },
+      },
+    });
+    const podB = new MeetingServer({
+      podId: 'pod-b',
+      stateStore: sharedStore,
+      media,
+      recorder: recorderPodB,
+      auth: createTokenAuthorizer(),
+      ice: ICE_CONFIG,
+      events: {
+        onRecordingFailed: (artifact) => {
+          failedEventsPodB.push(artifact);
+        },
+      },
+    });
+
+    const { server: httpA, port: portA } = await startHttpServer();
+    podA.attach(httpA, { path: '/meet-ws' });
+    cleanups.push(async () => {
+      await podA.close();
+      await podB.close();
+      await closeHttpServer(httpA);
+    });
+
+    const doctorWs = await TestWsClient.connect(`ws://127.0.0.1:${portA}/meet-ws`);
+    cleanups.push(() => doctorWs.close());
+
+    await doctorWs.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'rec-fail-room',
+      token: 'tok_doctor',
+    });
+
+    const started = await doctorWs.rpc<{ recordingId: string; status: string }>('recording.start', {
+      requireConsent: false,
+    });
+    expect(started.status).toBe('recording');
+    expect(await sharedStore.getRecordingRoomId(started.recordingId)).toBe('rec-fail-room');
+
+    // Simulate compose_failed arriving on Pod B (different pod than the one that started recording!)
+    // with roomId='unknown' (as if mediasoup-recorder omitted roomId/prefix in Redis)
+    const statusEvtPromise = doctorWs.waitForEvent(
+      'recording.statusChanged',
+      (d) => (d as { status?: string }).status === 'failed',
+      2_000,
+    );
+
+    recorderPodB.emitArtifact({
+      recordingId: started.recordingId,
+      roomId: 'unknown',
+      status: 'failed',
+      prefix: '',
+      artifacts: [],
+      failReason: 'compose_failed',
+      startedAt: Date.now() - 5_000,
+      completedAt: Date.now(),
+    });
+
+    const statusEvt = await statusEvtPromise;
+    expect(statusEvt.data).toMatchObject({
+      roomId: 'rec-fail-room',
+      recordingId: started.recordingId,
+      status: 'failed',
+      failReason: 'compose_failed',
+      error: 'compose_failed',
+    });
+
+    // Wait a tick for async callback dispatch
+    await new Promise((r) => setTimeout(r, 20));
+    expect(failedEventsPodA).toHaveLength(0);
+    expect(failedEventsPodB).toHaveLength(1);
+    expect(failedEventsPodB[0]).toMatchObject({
+      roomId: 'rec-fail-room',
+      recordingId: started.recordingId,
+      status: 'failed',
+      failReason: 'compose_failed',
+      error: 'compose_failed',
+    });
+
+    const storedRec = await sharedStore.getRecording('rec-fail-room');
+    expect(storedRec?.status).toBe('failed');
+  });
 });

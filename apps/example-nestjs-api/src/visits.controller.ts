@@ -104,6 +104,7 @@ export class VisitsController {
     body: {
       role?: string;
       displayName?: string;
+      lobby?: boolean;
     },
   ) {
     if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_TOKEN_ENDPOINT !== 'true') {
@@ -118,6 +119,7 @@ export class VisitsController {
     const minted = this.visitsService.mintVisitToken(visitId, {
       role: role as TelemedRole,
       displayName: body.displayName,
+      ...(body.lobby === true && role === 'patient' ? { lobby: true } : {}),
     });
     const visit = this.visitsService.getOrCreateVisit(minted.visitId);
 

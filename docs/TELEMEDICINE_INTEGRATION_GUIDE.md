@@ -28,7 +28,7 @@ We built a **stateless, white-label, telemedicine-grade video conferencing SDK**
 
 | Area | Implemented Capabilities |
 | --- | --- |
-| **Core Video & Audio** | Mediasoup SFU with mono Opus FEC+DTX (36 kbps voice cap, RTP consumer priority `255` over video `128`), `VP9 profile-id: 0` + H.264 Baseline/High + VP8, `600 kbps` anti-bufferbloat start bitrate, tuned 3-layer simulcast (`180p/15fps/100k`, `360p/24fps/450k`, `720p/30fps/1.5M`, `L1T3`) with `maintain-framerate` & `contentHint`, real-time `getStats()` + score congestion controller (`good` / `constrained` / `poor`) that sheds `r2`/`r1` layers under congestion, viewport-adaptive layer switching + offscreen pause (`0 kbps`), optional Data Saver (`setLowDataMode`), auto ICE restart, and ephemeral HMAC `coturn` TURN/TURNS |
+| **Core Video & Audio** | Mediasoup SFU with mono Opus FEC+DTX (36 kbps voice cap, RTP consumer priority `255` over video `128`), H.264 Baseline (`42e01f`) + VP8 + H.264 High (`640032`) + VP9 (`profile-id: 0/2`) with optional `MEDIA_VIDEO_CODECS` / `videoCodecs` override, `600 kbps` anti-bufferbloat start bitrate, tuned 3-layer simulcast (`180p/15fps/100k`, `360p/24fps/450k`, `720p/30fps/1.5M`, `L1T3`) with `maintain-framerate` & `contentHint`, real-time `getStats()` + score congestion controller (`good` / `constrained` / `poor`) that sheds `r2`/`r1` layers under congestion, viewport-adaptive layer switching + offscreen pause (`0 kbps`), optional Data Saver (`setLowDataMode`), auto ICE restart, and ephemeral HMAC `coturn` TURN/TURNS |
 | **Voice & Active Speaker** | Real mediasoup `AudioLevelObserver` → Redis Pub/Sub → `useAudioLevel(peerId)` (0 re-renders on video tiles), active speaker ring + live 3-bar voice meters on Web & Mobile |
 | **Noise Suppression** | **Web:** In-browser 48 kHz `@shiguredo/rnnoise-wasm` `AudioWorklet` toggle in Pre-Join (with live mic meter) & mid-call mic menu. **Mobile:** Native C++/Rust **DeepFilterNet3** via `@scriptechn/react-native-nitro-webrtc-noise-suppression` |
 | **Layouts & Rich Chat** | Auto / Gallery / Speaker views + Pin/Unpin tile on Web & Mobile, built-in Arabic label packs (`arabicMeetLabels` / `arabicMobileMeetLabels` + full RTL), waiting room / lobby admission, moderation, WhatsApp/Telegram-grade encrypted chat (inline raster image rendering + full-screen zoom lightbox, inline audio/video playback, attachment staging + captions + `Cmd/Ctrl+V` screenshot paste, quoted replies `replyTo`, ephemeral typing indicators `chat.typing`, safe auto-linked URLs, `dir="auto"`, and S3 presigned PUT → `HEAD` verified uploads) |
@@ -176,9 +176,10 @@ import Redis from 'ioredis';
             loadHistory: (roomId, opts) => appointments.loadChatMessages(roomId, opts),
           },
 
-          // 4. Receive completed recordings & transcripts into YOUR EHR / SOAP pipeline
+          // 4. Receive completed or failed recordings & transcripts into YOUR EHR / SOAP pipeline
           events: {
-            onRecordingComplete: (artifact) => clinicalNotes.attachRecording(artifact),
+            onRecordingReady: (artifact) => clinicalNotes.attachRecording(artifact),
+            onRecordingFailed: (artifact) => clinicalNotes.markRecordingFailed(artifact),
             onTranscriptReady: (transcript) => clinicalNotes.generateSoapNote(transcript),
           },
         };
@@ -369,11 +370,12 @@ Zero-code env config in `deploy/.env`:
 
 ### Recommended Production Topologies
 
-#### Prebuilt Versioned GHCR Container Images
+#### Prebuilt Versioned GHCR Container Images (`v0.1.1`)
 Instead of building the C++ mediasoup SFU worker inside your application deployment pipeline, pull the version-tagged GHCR images directly alongside your NestJS backend:
 
-- **SFU Media Worker:** `ghcr.io/scriptechn/meet-media-worker:<version>` (e.g. `ghcr.io/scriptechn/meet-media-worker:0.1.0`, or set `MEDIA_WORKER_IMAGE_TAG=0.1.0` in `deploy/.env`)
-- **Recording & Track Egress:** `ghcr.io/scriptechn/mediasoup-recorder:1`
+- **SFU Media Worker:** `ghcr.io/scriptechn/meet-media-worker:<version>` (e.g. `ghcr.io/scriptechn/meet-media-worker:0.1.1`, or set `MEDIA_WORKER_IMAGE_TAG=0.1.1` in `deploy/.env`).
+  - Supports optional `MEDIA_VIDEO_CODECS` env var (e.g. `MEDIA_VIDEO_CODECS=vp8,h264` or `MEDIA_VIDEO_CODECS=vp8`) to override video codec preference/allowlist while preserving `audio/opus` and `urn:3gpp:video-orientation`. Leave unset for the default production order (H.264 Constrained Baseline `42e01f`, VP8, H.264 High `640032`, VP9).
+- **Recording & Track Egress:** `ghcr.io/scriptechn/mediasoup-recorder:1` (use `1.1.2+` for full H.264 + VP8 + VP9 recording & composition support alongside the default `meet-media-worker` codec list).
 
 | Stage | Capacity | Recommended Setup |
 | --- | --- | --- |

@@ -1288,4 +1288,221 @@ describe('Recording, Moderation & Lobby Actions', () => {
 
     await client.destroy();
   });
+
+  test('MS-07: admitted lobby patient receives clinician audio + video with single-flight media init even when lobby.peerAdmitted + room.state arrive on the same tick and a new producer arrives mid-init', async () => {
+    const transport = new MockSignalingTransport();
+    const media = new MockMediaHarness();
+
+    const clinician: ParticipantSnapshot = {
+      peerId: 'peer-clinician',
+      participantId: 'user-doc-1',
+      displayName: 'Dr. Ada',
+      role: 'doctor',
+      permissions: ['media:audio', 'media:video', 'media:screen', 'room:lobby'],
+      joinedAt: 1700000000000,
+    };
+    const patient: ParticipantSnapshot = {
+      peerId: 'peer-patient',
+      participantId: 'user-pat-1',
+      displayName: 'Patient Sam',
+      role: 'patient',
+      permissions: ['media:audio', 'media:video', 'chat:send'],
+      joinedAt: 1700000001000,
+    };
+
+    const lobbySnapshot: RoomStateSnapshot = {
+      roomId: 'room-lobby-race',
+      sessionId: 'sess-pat-1',
+      peerId: patient.peerId,
+      status: 'lobby',
+      locked: false,
+      me: patient,
+      participants: [],
+      lobbyPeers: [],
+      producers: [],
+      iceServers: SAMPLE_ICE_SERVERS,
+      recording: { status: 'idle' },
+    };
+
+    const activeHostProducers = [
+      {
+        producerId: 'prod_host_audio',
+        peerId: clinician.peerId,
+        kind: 'audio' as const,
+        source: 'mic' as const,
+        paused: false,
+      },
+      {
+        producerId: 'prod_host_video',
+        peerId: clinician.peerId,
+        kind: 'video' as const,
+        source: 'webcam' as const,
+        paused: false,
+      },
+    ];
+
+    const admittedSnapshot: RoomStateSnapshot = {
+      ...lobbySnapshot,
+      status: 'joined',
+      participants: [clinician, patient],
+      producers: activeHostProducers,
+    };
+
+    wireStandardMediaHandlers(transport, {
+      joinSnapshot: () => lobbySnapshot,
+    });
+
+    // Make media.getRouterRtpCapabilities async so lobby.peerAdmitted and room.state overlap while in-flight
+    let releaseCaps: (() => void) | null = null;
+    const capsEntered = new Promise<void>((resolve) => {
+      transport.onRequest('media.getRouterRtpCapabilities', async () => {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseCaps = r;
+        });
+        return {
+          rtpCapabilities: {
+            codecs: [
+              { mimeType: 'audio/opus', kind: 'audio', clockRate: 48000, channels: 2 },
+              { mimeType: 'video/VP8', kind: 'video', clockRate: 90000 },
+            ],
+          },
+        };
+      });
+    });
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    await client.join({ roomId: 'room-lobby-race', token: 'tok-pat' });
+    expect(client.getSnapshot().connectionState).toBe('lobby');
+    expect(media.sendTransports.length).toBe(0);
+    expect(media.recvTransports.length).toBe(0);
+
+    // Server emits BOTH lobby.peerAdmitted (with snapshot) AND room.state (with snapshot) on the exact same tick!
+    transport.emitEvent('lobby.peerAdmitted', {
+      peerId: patient.peerId,
+      byPeerId: clinician.peerId,
+      snapshot: admittedSnapshot,
+    });
+    transport.emitEvent('room.state', admittedSnapshot);
+
+    // Wait until the single in-flight getRouterRtpCapabilities RPC is suspended
+    await capsEntered;
+
+    // Meanwhile, clinician starts a screen share mid-init (must be queued, never dropped!)
+    transport.emitEvent('media.newProducer', {
+      producerId: 'prod_host_screen',
+      peerId: clinician.peerId,
+      kind: 'video',
+      source: 'screen',
+      paused: false,
+    });
+
+    // Release router caps and allow media init + consumption to finish
+    releaseCaps!();
+    await sleep(40);
+
+    const capsCalls = transport.requests.filter((r) => r.action === 'media.getRouterRtpCapabilities');
+    const setCapsCalls = transport.requests.filter((r) => r.action === 'media.setRtpCapabilities');
+    const createTransportCalls = transport.requests.filter(
+      (r) => r.action === 'media.createTransport',
+    );
+    const closeConsumerCalls = transport.requests.filter(
+      (r) => (r.action as string) === 'media.closeConsumer',
+    );
+
+    expect(capsCalls).toHaveLength(1);
+    expect(setCapsCalls).toHaveLength(1);
+    expect(createTransportCalls).toHaveLength(2);
+    expect(createTransportCalls.map((c) => (c.data as { direction: string }).direction).sort()).toEqual(
+      ['recv', 'send'],
+    );
+    expect(media.sendTransports).toHaveLength(1);
+    expect(media.recvTransports).toHaveLength(1);
+    expect(closeConsumerCalls).toHaveLength(0);
+
+    // Zero consumers closed; all 3 clinician tracks (audio + video + mid-init screen) are live in client state!
+    const consumed = media.recvTransports[0]!.consumed;
+    expect(consumed).toHaveLength(3);
+    expect(consumed.every((c) => !c.closed)).toBe(true);
+
+    const snap = client.getSnapshot();
+    expect(snap.connectionState).toBe('connected');
+    const clinicianStreams = snap.remoteStreamsByPeer[clinician.peerId];
+    expect(clinicianStreams?.audio?.producerId).toBe('prod_host_audio');
+    expect(clinicianStreams?.video?.producerId).toBe('prod_host_video');
+    expect(clinicianStreams?.screen?.producerId).toBe('prod_host_screen');
+    expect(Object.keys(snap.remoteStreams)).toHaveLength(3);
+
+    await client.destroy();
+  });
+
+  test('MS-07: leave() while lobby admission initializeMedia() is in-flight aborts cleanly without leaking transports or reverting to connected', async () => {
+    const transport = new MockSignalingTransport();
+    const media = new MockMediaHarness();
+
+    const lobbySnapshot = makeSnapshot({ status: 'lobby', participants: [], producers: [] });
+    const admittedSnapshot = makeSnapshot({
+      status: 'joined',
+      producers: [
+        {
+          producerId: 'prod_host_audio',
+          peerId: 'peer-remote',
+          kind: 'audio',
+          source: 'mic',
+          paused: false,
+        },
+      ],
+    });
+
+    wireStandardMediaHandlers(transport, { joinSnapshot: () => lobbySnapshot });
+
+    let releaseCaps: (() => void) | null = null;
+    const capsStarted = new Promise<void>((resolve) => {
+      transport.onRequest('media.getRouterRtpCapabilities', async () => {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseCaps = r;
+        });
+        return { rtpCapabilities: { codecs: [] } };
+      });
+    });
+
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    await client.join({ roomId: 'room-42', token: 'tok' });
+    expect(client.getSnapshot().connectionState).toBe('lobby');
+
+    transport.emitEvent('lobby.peerAdmitted', {
+      peerId: 'peer-me',
+      snapshot: admittedSnapshot,
+    });
+    transport.emitEvent('room.state', admittedSnapshot);
+    await capsStarted;
+
+    // Patient leaves while initializeMedia is still awaiting router caps
+    await client.leave('user_left');
+    expect(client.getSnapshot().connectionState).toBe('ended');
+
+    // Now the stale RPC resolves — client must stay ended and never create transports or consumers!
+    releaseCaps!();
+    await sleep(30);
+
+    expect(client.getSnapshot().connectionState).toBe('ended');
+    expect(media.sendTransports).toHaveLength(0);
+    expect(media.recvTransports).toHaveLength(0);
+    expect(Object.keys(client.getSnapshot().remoteStreams)).toHaveLength(0);
+
+    await client.destroy();
+  });
 });
