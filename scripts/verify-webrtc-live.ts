@@ -599,6 +599,17 @@ async function measureFlow(peer: PeerHandle, ms: number) {
   };
 }
 
+const usesUdp = `(async () => {
+  const pairs = [];
+  for (const pc of window.__meetTestPcs) {
+    const stats = await pc.getStats();
+    stats.forEach((s) => {
+      if (s.type === 'candidate-pair' && s.nominated) pairs.push(stats.get(s.localCandidateId)?.protocol);
+    });
+  }
+  return pairs.length > 0 && pairs.every((protocol) => protocol === 'udp');
+})()`;
+
 async function runWeakNetworkCheck() {
   console.log(`\n[Phase 4] Audio only on a weak network and back (MS-04) against ${baseUrl}...`);
   const doctor = await openChromePeer(9298, 'weak-doctor');
@@ -624,6 +635,12 @@ async function runWeakNetworkCheck() {
     const healthy = await measureFlow(patient.peer, 2000);
     console.log(`[Phase 4] Healthy: ${JSON.stringify(healthy)}`);
     if (!healthy.framesSent || !healthy.framesShown) throw new Error('No video before the test');
+    if (!(await patient.peer.evalJs<boolean>(usesUdp))) {
+      throw new Error(
+        "The call doesn't use UDP, and Chrome loses packets on nothing else. " +
+          'Start the server with MEDIASOUP_ANNOUNCED_IP set to an address of this machine other than 127.0.0.1',
+      );
+    }
 
     const started = Date.now();
     await network(35);
