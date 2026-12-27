@@ -21,6 +21,8 @@ import {
   RestartIcePayloadSchema,
   SessionJoinPayloadSchema,
   SessionResumePayloadSchema,
+  GetProducerLossPayloadSchema,
+  SetAudioOnlyPayloadSchema,
   SetConsumerPreferredLayersPayloadSchema,
   SetConsumerPriorityPayloadSchema,
   SetRtpCapabilitiesPayloadSchema,
@@ -67,6 +69,8 @@ export const ACTION_PAYLOAD_SCHEMAS: Record<ClientAction, z.ZodTypeAny> = {
   'media.setConsumerPreferredLayers': SetConsumerPreferredLayersPayloadSchema,
   'media.setConsumerPriority': SetConsumerPriorityPayloadSchema,
   'media.requestConsumerKeyFrame': ConsumerIdPayloadSchema,
+  'media.setAudioOnly': SetAudioOnlyPayloadSchema,
+  'media.getProducerLoss': GetProducerLossPayloadSchema,
 
   'chat.keyExchange': ChatKeyExchangePayloadSchema,
   'chat.requestUpload': ChatRequestUploadPayloadSchema,

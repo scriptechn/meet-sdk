@@ -34,6 +34,8 @@ export const ParticipantSnapshotSchema = z.object({
   joinedAt: z.number().int(),
   /** Non-sensitive host display metadata safe to broadcast to all room participants. Never put PHI/MRNs here. */
   publicMetadata: z.record(z.unknown()).optional(),
+  /** Set on a waiting-room entry whose connection dropped: they may come back, but can't be let in now. */
+  away: z.boolean().optional(),
 });
 export type ParticipantSnapshot = z.infer<typeof ParticipantSnapshotSchema>;
 
@@ -51,6 +53,8 @@ export const ChatReplyPreviewSchema = z.object({
   senderDisplayName: z.string().min(1).max(128),
   textPreview: z.string().max(240).optional(),
   attachmentCount: z.number().int().min(0).max(20).optional(),
+  /** File name, when the quoted message has exactly one attachment. */
+  attachmentName: z.string().min(1).max(255).optional(),
 });
 export type ChatReplyPreview = z.infer<typeof ChatReplyPreviewSchema>;
 
@@ -99,6 +103,7 @@ export const ServerEventNameSchema = z.enum([
   'lobby.peerWaiting',
   'lobby.peerAdmitted',
   'lobby.peerRejected',
+  'lobby.peerLeft',
   'room.lockChanged',
   'room.closed',
   'media.newProducer',
@@ -207,6 +212,25 @@ export const SetConsumerPriorityPayloadSchema = z.object({
   priority: z.number().int().min(1).max(255),
 });
 
+export const AudioOnlyReasonSchema = z.enum(['network', 'user']);
+/** `network`: the SDK switched by itself; `user`: the person or the host app asked for it. */
+export type AudioOnlyReason = z.infer<typeof AudioOnlyReasonSchema>;
+
+export const SetAudioOnlyPayloadSchema = z.object({
+  audioOnly: z.boolean(),
+  reason: AudioOnlyReasonSchema,
+});
+export type SetAudioOnlyPayload = z.infer<typeof SetAudioOnlyPayloadSchema>;
+
+export const GetProducerLossPayloadSchema = z.object({
+  producerIds: z.array(z.string().min(1).max(128)).min(1).max(32),
+});
+
+/** Percent of each producer's packets that don't reach the media server. Unknown ones are left out. */
+export interface ProducerLossResult {
+  readonly loss: Readonly<Record<string, number>>;
+}
+
 export const ChatKeyExchangePayloadSchema = z.object({
   clientPublicKey: z.string().min(1).max(256),
 });
@@ -287,6 +311,8 @@ export const RoomStateSnapshotSchema = z.object({
     status: RecordingStatusSchema,
     recordingId: z.string().optional(),
     consent: RecordingConsentStateSchema.optional(),
+    /** The server started it and only the room's end stops it: offer no stop control. */
+    automatic: z.boolean().optional(),
   }),
   serverPublicKey: z.string().optional(),
   encryptionKeyId: z.string().optional(),
@@ -310,6 +336,12 @@ export const LobbyPeerWaitingEventSchema = z.object({
   peer: ParticipantSnapshotSchema,
 });
 export type LobbyPeerWaitingEvent = z.infer<typeof LobbyPeerWaitingEventSchema>;
+
+export const LobbyPeerLeftEventSchema = z.object({
+  peerId: z.string(),
+  reason: z.string().optional(),
+});
+export type LobbyPeerLeftEvent = z.infer<typeof LobbyPeerLeftEventSchema>;
 
 export const LobbyPeerAdmittedEventSchema = z.object({
   peerId: z.string(),
@@ -371,6 +403,8 @@ export type MediaWorkerRpcAction =
   | 'closeProducer'
   | 'pauseProducer'
   | 'resumeProducer'
+  | 'getProducerLoss'
+  | 'getConsumerActivity'
   | 'consume'
   | 'closeConsumer'
   | 'pauseConsumer'

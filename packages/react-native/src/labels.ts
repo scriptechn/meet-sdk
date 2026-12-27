@@ -10,6 +10,7 @@ import type { AudioRouteKind } from '@scriptechn/meet-react-native-callkit';
 export interface MobileMeetLabels {
   // Common
   readonly close: string;
+  readonly cancel: string;
   readonly done: string;
   readonly retry: string;
   readonly you: string;
@@ -33,6 +34,10 @@ export interface MobileMeetLabels {
   readonly screenShare: string;
   readonly muted: string;
   readonly cameraOff: string;
+  /** Shown over the avatar while incoming video is paused, for example by Data Saver. */
+  readonly videoPaused: string;
+  /** Shown over the avatar of someone whose connection dropped and may come back. */
+  readonly participantAway: string;
   readonly swapViews: string;
   readonly switchToGallery: string;
   readonly switchToSpeaker: string;
@@ -49,6 +54,8 @@ export interface MobileMeetLabels {
   readonly lowDataModeHint: string;
   readonly lowDataModeBanner: string;
   readonly resumeVideo: string;
+  readonly audioOnly: string;
+  readonly audioOnlyBanner: string;
   readonly reconnectingBanner: string;
   readonly heldTitle: string;
   readonly heldMessage: string;
@@ -62,6 +69,7 @@ export interface MobileMeetLabels {
   readonly camera: string;
   readonly moreTools: string;
   readonly endCall: string;
+  readonly leaveCall: string;
   readonly mediaActionFailed: string;
 
   // Noise suppression & audio routes
@@ -95,6 +103,8 @@ export interface MobileMeetLabels {
   // Lobby
   readonly lobbyTitle: string;
   readonly lobbyMessage: (meetingTitle: string) => string;
+  /** Shown in the waiting room while the line is down. */
+  readonly lobbyReconnecting: string;
   readonly leaveLobby: string;
 
   // Post-call
@@ -102,7 +112,11 @@ export interface MobileMeetLabels {
   readonly endedMessage: string;
   readonly endedWithErrorTitle: string;
   readonly connectionLost: string;
-  /** Maps a machine-readable end reason to copy. Return `null` to use `endedMessage`. */
+  readonly endForAllMessage: string;
+  /**
+   * Maps why the call ended, or an SDK error code such as `ROOM_FULL`, to copy. Return `null` for
+   * the general text.
+   */
   readonly endedReason: (reason: string) => string | null;
   readonly duration: string;
   readonly rejoin: string;
@@ -136,6 +150,8 @@ export interface MobileMeetLabels {
   readonly uploadComplete: string;
   readonly uploadCancelled: string;
   readonly uploadFailed: string;
+  /** A file whose type or size the server's upload policy doesn't allow. */
+  readonly uploadRefused: string;
   readonly cancelUpload: string;
   readonly attachmentOpening: string;
   readonly attachmentOpenFailed: string;
@@ -207,10 +223,15 @@ const ENDED_REASON_LABELS: Readonly<Record<string, string>> = {
   moderator_closed: 'The host ended the call for everyone.',
   kicked: 'You were removed from the call.',
   lobby_rejected: 'The host did not admit you to this call.',
+  replaced: 'You joined this call from another device.',
+  ROOM_CLOSED: 'This call has ended.',
+  ROOM_FULL: 'This call is full.',
+  ROOM_LOCKED: 'This call is locked.',
 };
 
 export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<MobileMeetLabels>({
   close: 'Close',
+  cancel: 'Cancel',
   done: 'Done',
   retry: 'Try again',
   you: 'You',
@@ -232,6 +253,8 @@ export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<Mobile
   screenShare: 'Screen share',
   muted: 'Muted',
   cameraOff: 'Camera off',
+  videoPaused: 'Video paused',
+  participantAway: 'Connection lost',
   swapViews: 'Swap video views',
   switchToGallery: 'Gallery view',
   switchToSpeaker: 'Speaker view',
@@ -248,6 +271,8 @@ export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<Mobile
   lowDataModeHint: 'Pauses incoming video to save bandwidth and keep audio clear.',
   lowDataModeBanner: 'Data Saver is on — audio only',
   resumeVideo: 'Resume video',
+  audioOnly: 'Audio only',
+  audioOnlyBanner: 'Weak connection. Video is paused to keep voices clear.',
   reconnectingBanner: 'Connection changed. Reconnecting your audio and video…',
   heldTitle: 'Call on hold',
   heldMessage: 'Your audio and video are paused.',
@@ -260,6 +285,7 @@ export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<Mobile
   camera: 'Camera',
   moreTools: 'More tools',
   endCall: 'End call',
+  leaveCall: 'Leave call',
   mediaActionFailed: 'That control didn’t respond. Check app permissions and try again.',
 
   noiseSuppression: 'Noise suppression',
@@ -289,6 +315,7 @@ export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<Mobile
 
   lobbyTitle: 'Waiting to be let in',
   lobbyMessage: (meetingTitle) => `The host will admit you to ${meetingTitle} shortly.`,
+  lobbyReconnecting: 'Connection lost. Reconnecting…',
   leaveLobby: 'Leave waiting room',
 
   endedTitle: 'Call ended',
@@ -327,6 +354,7 @@ export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<Mobile
   uploadComplete: 'Uploaded',
   uploadCancelled: 'Cancelled',
   uploadFailed: 'Upload failed. Try again.',
+  uploadRefused: "This type or size of file can't be sent.",
   cancelUpload: 'Cancel',
   attachmentOpening: 'Opening…',
   attachmentOpenFailed: 'Couldn’t open this file. Try again.',
@@ -347,6 +375,7 @@ export const DEFAULT_MOBILE_MEET_LABELS: MobileMeetLabels = Object.freeze<Mobile
   lockRoom: 'Lock call',
   unlockRoom: 'Unlock call',
   endForAll: 'End for everyone',
+  endForAllMessage: 'The call ends for all participants.',
   moderateMute: 'Mute',
   moderateStopVideo: 'Stop video',
   moderateRemove: 'Remove',
@@ -398,6 +427,10 @@ const ARABIC_ENDED_REASON_LABELS: Readonly<Record<string, string>> = {
   moderator_closed: 'أنهى المضيف المكالمة للجميع.',
   kicked: 'تمت إزالتك من المكالمة.',
   lobby_rejected: 'لم يسمح المضيف بانضمامك إلى هذه المكالمة.',
+  replaced: 'لقد انضممت إلى هذه المكالمة من جهاز آخر.',
+  ROOM_CLOSED: 'انتهت هذه المكالمة.',
+  ROOM_FULL: 'هذه المكالمة ممتلئة.',
+  ROOM_LOCKED: 'هذه المكالمة مقفلة.',
 };
 
 const ARABIC_ROLE_LABELS: Readonly<Record<string, string>> = {
@@ -436,6 +469,7 @@ const ARABIC_CONSENT_DECISION_LABELS: Readonly<Record<string, string>> = {
  */
 export const arabicMobileMeetLabels: MobileMeetLabels = Object.freeze<MobileMeetLabels>({
   close: 'إغلاق',
+  cancel: 'إلغاء',
   done: 'تم',
   retry: 'إعادة المحاولة',
   you: 'أنت',
@@ -457,6 +491,8 @@ export const arabicMobileMeetLabels: MobileMeetLabels = Object.freeze<MobileMeet
   screenShare: 'مشاركة الشاشة',
   muted: 'مكتوم',
   cameraOff: 'الكاميرا متوقفة',
+  videoPaused: 'الفيديو متوقف مؤقتاً',
+  participantAway: 'انقطع الاتصال',
   swapViews: 'تبديل عرض الفيديو',
   switchToGallery: 'عرض الشبكة',
   switchToSpeaker: 'عرض المتحدث',
@@ -473,6 +509,8 @@ export const arabicMobileMeetLabels: MobileMeetLabels = Object.freeze<MobileMeet
   lowDataModeHint: 'يوقف الفيديو الوارد لتوفير البيانات والحفاظ على وضوح الصوت.',
   lowDataModeBanner: 'وضع توفير البيانات مفعّل — صوت فقط',
   resumeVideo: 'استئناف الفيديو',
+  audioOnly: 'صوت فقط',
+  audioOnlyBanner: 'الاتصال ضعيف. أوقفنا الفيديو مؤقتًا ليبقى الصوت واضحًا.',
   reconnectingBanner: 'تغيّر الاتصال. جارٍ إعادة توصيل الصوت والفيديو…',
   heldTitle: 'المكالمة قيد الانتظار',
   heldMessage: 'تم إيقاف الصوت والفيديو مؤقتًا.',
@@ -485,6 +523,7 @@ export const arabicMobileMeetLabels: MobileMeetLabels = Object.freeze<MobileMeet
   camera: 'الكاميرا',
   moreTools: 'المزيد من الأدوات',
   endCall: 'إنهاء المكالمة',
+  leaveCall: 'مغادرة المكالمة',
   mediaActionFailed: 'لم يستجب هذا التحكم. تحقّق من أذونات التطبيق وحاول مجددًا.',
 
   noiseSuppression: 'عزل الضوضاء',
@@ -515,6 +554,7 @@ export const arabicMobileMeetLabels: MobileMeetLabels = Object.freeze<MobileMeet
 
   lobbyTitle: 'بانتظار السماح بالدخول',
   lobbyMessage: (meetingTitle) => `سيسمح لك المضيف بالدخول إلى ${meetingTitle} قريبًا.`,
+  lobbyReconnecting: 'انقطع الاتصال. جارٍ إعادة الاتصال…',
   leaveLobby: 'مغادرة غرفة الانتظار',
 
   endedTitle: 'انتهت المكالمة',
@@ -560,6 +600,7 @@ export const arabicMobileMeetLabels: MobileMeetLabels = Object.freeze<MobileMeet
   uploadComplete: 'تم الرفع',
   uploadCancelled: 'تم الإلغاء',
   uploadFailed: 'فشل الرفع. حاول مجددًا.',
+  uploadRefused: 'لا يمكن إرسال ملف بهذا النوع أو الحجم.',
   cancelUpload: 'إلغاء',
   attachmentOpening: 'جارٍ الفتح…',
   attachmentOpenFailed: 'تعذّر فتح هذا الملف. حاول مجددًا.',
@@ -580,6 +621,7 @@ export const arabicMobileMeetLabels: MobileMeetLabels = Object.freeze<MobileMeet
   lockRoom: 'قفل المكالمة',
   unlockRoom: 'فتح قفل المكالمة',
   endForAll: 'إنهاء للجميع',
+  endForAllMessage: 'ستنتهي المكالمة لجميع المشاركين.',
   moderateMute: 'كتم',
   moderateStopVideo: 'إيقاف الفيديو',
   moderateRemove: 'إزالة',

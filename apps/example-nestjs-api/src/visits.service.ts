@@ -326,6 +326,8 @@ export class VisitsService implements MeetingAuthProvider {
       payload.role === 'doctor' ? [...DOCTOR_PERMISSIONS] : [...PATIENT_PERMISSIONS];
 
     const authorizedParticipant = {
+      // Stable per person, so joining from a second device replaces the first
+      peerId: `peer-${payload.participantId}`,
       participantId: payload.participantId,
       displayName: payload.displayName,
       role: payload.role,

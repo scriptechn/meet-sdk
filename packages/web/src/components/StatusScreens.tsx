@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { MeetingErrorState } from '@scriptechn/meet-client-core';
-import { PluginSlot } from '@scriptechn/meet-react-core';
+import { PluginSlot, describeMeetingError } from '@scriptechn/meet-react-core';
 import { formatMeetLabel, type MeetLabels } from '../theme.js';
 import { formatDuration } from '../utils.js';
 import { BrandMark, PoweredBy } from './Brand.js';
@@ -52,16 +52,32 @@ const REASON_LABELS: Readonly<Record<string, keyof MeetLabels>> = {
   'kicked by moderator': 'endedRemoved',
   lobby_rejected: 'endedLobbyRejected',
   reconnect_exhausted: 'endedConnectionLost',
+  replaced: 'endedReplaced',
+  room_full: 'joinRoomFull',
+  room_locked: 'joinRoomLocked',
 };
+
+/** Why joining failed, when the SDK's error has a label of its own; otherwise the general one. */
+export function joinFailureLabel(err: unknown, labels: MeetLabels): string {
+  const code = (err as { readonly code?: unknown } | null)?.code;
+  const known = typeof code === 'string' ? REASON_LABELS[code.toLowerCase()] : undefined;
+  return known ? labels[known] : labels.joinFailed;
+}
 
 function describeEnd(
   error: MeetingErrorState | null,
   reason: string | null,
   labels: MeetLabels,
+  failedToJoin: boolean,
 ): string {
   const known = reason ? REASON_LABELS[reason.toLowerCase()] : undefined;
   if (known) return labels[known];
-  if (error) return error.message;
+  if (error) {
+    return describeMeetingError(
+      error,
+      failedToJoin ? labels.joinFailed : labels.endedConnectionLost,
+    );
+  }
   // Custom reasons sent by the host's server are shown as written
   return reason ? reason.replace(/_/g, ' ') : labels.endedLeft;
 }
@@ -71,24 +87,27 @@ export function PostCallScreen({
   error,
   reason,
   durationSeconds,
+  connected,
   onRejoin,
 }: {
   readonly title?: string;
   readonly error: MeetingErrorState | null;
   readonly reason: string | null;
-  /** `null` when the call never connected. */
+  /** `null` when there is no length to show. */
   readonly durationSeconds: number | null;
+  /** Whether the call ever connected. */
+  readonly connected: boolean;
   readonly onRejoin?: () => void;
 }): ReactNode {
   const labels = useMeetLabels();
-  const failedToJoin = error !== null && durationSeconds === null;
+  const failedToJoin = error !== null && !connected;
   return (
     <div className="meet-postcall" data-slot-container="postcall">
       <div className="meet-card">
         <BrandMark showName />
         <div>
           <h1 className="meet-title">{failedToJoin ? labels.endedFailedTitle : labels.endedTitle}</h1>
-          <p className="meet-subtitle">{describeEnd(error, reason, labels)}</p>
+          <p className="meet-subtitle">{describeEnd(error, reason, labels, failedToJoin)}</p>
         </div>
         {(title || durationSeconds !== null) && (
           <dl className="meet-summary">

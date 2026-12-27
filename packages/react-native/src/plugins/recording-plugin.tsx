@@ -152,6 +152,9 @@ export function createMobileRecordingPlugin(
       recording.status === 'recording' ||
       recording.status === 'starting' ||
       recording.status === 'consent_pending';
+    // Nobody can stop a recording the server started, so there is nothing to press
+    const cannotStop =
+      recording.automatic === true && (isActive || recording.status === 'stopping');
 
     const handleToggle = () =>
       run('toggle', labels.recordingFailed, () =>
@@ -235,25 +238,27 @@ export function createMobileRecordingPlugin(
           </View>
         )}
 
-        {(error ?? recording.failReason) && (
+        {(error || recording.failReason) && (
           <Notice tone="danger" testID="mobile-recording-error">
-            {error ?? recording.failReason}
+            {error ?? labels.recordingFailed}
           </Notice>
         )}
 
-        <ActionButton
-          tone={isActive ? 'danger' : 'primary'}
-          busy={pending !== null}
-          label={
-            pending
-              ? labels.pleaseWait
-              : isActive
-                ? labels.stopRecording
-                : labels.startRecording
-          }
-          onPress={() => void handleToggle()}
-          testID="mobile-recording-action-btn"
-        />
+        {!cannotStop && (
+          <ActionButton
+            tone={isActive ? 'danger' : 'primary'}
+            busy={pending !== null}
+            label={
+              pending
+                ? labels.pleaseWait
+                : isActive
+                  ? labels.stopRecording
+                  : labels.startRecording
+            }
+            onPress={() => void handleToggle()}
+            testID="mobile-recording-action-btn"
+          />
+        )}
       </View>
     );
   }

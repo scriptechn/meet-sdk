@@ -16,6 +16,8 @@ import {
   MeetingProvider,
   PluginGuardRejectedError,
   PluginSlot,
+  describeFailure,
+  describeMeetingError,
   useActiveSpeaker,
   useLocalMedia,
   useMeeting,
@@ -31,8 +33,9 @@ import { useShortcuts } from '../hooks/use-shortcuts.js';
 import { useStageTiles } from '../hooks/use-stage-tiles.js';
 import { createBuiltInPlugins, type BuiltInPluginsConfig } from '../plugins/index.js';
 import type { StageLayoutMode } from '../stage-layout.js';
-import { formatMeetLabel, getMeetThemeStyle } from '../theme.js';
+import { formatMeetLabel, getMeetThemeStyle, type MeetLabels } from '../theme.js';
 import { cx } from '../utils.js';
+import { ConfirmDialog } from './ConfirmDialog.js';
 import { ControlDock, type ControlDockProps } from './ControlDock.js';
 import type { DeviceKind } from './DeviceMenu.js';
 import { HeaderBar } from './HeaderBar.js';
@@ -44,7 +47,7 @@ import { PreJoinScreen, type MediaChoices } from './PreJoinScreen.js';
 import { RemoteAudio } from './RemoteAudio.js';
 import { SidePanelDrawer } from './SidePanelDrawer.js';
 import { Stage } from './Stage.js';
-import { LobbyScreen, PostCallScreen } from './StatusScreens.js';
+import { LobbyScreen, PostCallScreen, joinFailureLabel } from './StatusScreens.js';
 
 export interface MeetingJoinChoices {
   readonly audio: boolean;
@@ -86,6 +89,14 @@ export interface MeetingScreenProps extends MeetUiOptions {
   readonly prejoinPreview?: boolean;
   /** `M` mic, `V` camera, `C` chat, `P` participants (default: `true`). */
   readonly keyboardShortcuts?: boolean;
+  /**
+   * When the session began by your own clock (epoch milliseconds or a `Date`). The time shown in the
+   * call and the length after it then count from there, also after a rejoin. Without it they count
+   * from when this person connected.
+   */
+  readonly sessionStartedAt?: number | Date | null;
+  /** Shows the running time in the call and the length after it (default: `true`). */
+  readonly showCallTimer?: boolean;
   /** Initial stage layout mode: `'auto'`, `'gallery'`, or `'speaker'` (default: `'auto'`). */
   readonly initialLayoutMode?: StageLayoutMode;
   readonly className?: string;
@@ -101,6 +112,8 @@ type InnerMeetingScreenProps = Pick<
   | 'onRejoin'
   | 'prejoinPreview'
   | 'keyboardShortcuts'
+  | 'sessionStartedAt'
+  | 'showCallTimer'
   | 'initialLayoutMode'
   | 'className'
   | 'style'
@@ -114,13 +127,26 @@ function readDeviceId(track: unknown): string {
   return settings?.deviceId ?? '';
 }
 
-function errorMessage(err: unknown, fallback: string): string {
-  if (err instanceof PluginGuardRejectedError) return err.reason;
-  return err instanceof Error && err.message ? err.message : fallback;
+/** Why the browser gave no camera or microphone, in the host's words. */
+function describeMediaFailure(
+  err: unknown,
+  kind: 'microphone' | 'camera',
+  labels: MeetLabels,
+): string {
+  const name = (err as { name?: string } | null)?.name;
+  if (name === 'NotAllowedError' || name === 'SecurityError') return labels[`${kind}Blocked`];
+  if (name === 'NotFoundError') return labels[`${kind}Missing`];
+  return labels.mediaActionFailed;
 }
 
-/** Wall-clock start and length of the current call. `startedAt` is `null` until it connects. */
-function useCallClock(connectionState: string): {
+/**
+ * Wall-clock start and length of the current call. `startedAt` is `null` until it connects, then
+ * the host's own start when it gave one.
+ */
+function useCallClock(
+  connectionState: string,
+  hostStart: number | null,
+): {
   readonly startedAt: number | null;
   readonly durationSeconds: number | null;
 } {
@@ -143,11 +169,12 @@ function useCallClock(connectionState: string): {
     }
   }, [connectionState]);
 
+  const startedAt = clock.startedAt === null ? null : (hostStart ?? clock.startedAt);
   return {
-    startedAt: clock.startedAt,
+    startedAt,
     durationSeconds:
-      clock.startedAt !== null && clock.endedAt !== null
-        ? Math.round((clock.endedAt - clock.startedAt) / 1000)
+      startedAt !== null && clock.endedAt !== null
+        ? Math.max(0, Math.round((clock.endedAt - startedAt) / 1000))
         : null,
   };
 }
@@ -160,6 +187,8 @@ function MeetingScreenInner({
   onRejoin,
   prejoinPreview = true,
   keyboardShortcuts = true,
+  sessionStartedAt = null,
+  showCallTimer = true,
   initialLayoutMode = 'auto',
   className,
   style,
@@ -178,6 +207,7 @@ function MeetingScreenInner({
     encryptionActive,
     join,
     leave,
+    closeRoom,
   } = useMeeting();
   const { me, remoteStreams } = useParticipants();
   const {
@@ -216,10 +246,14 @@ function MeetingScreenInner({
   const [joinBusy, setJoinBusy] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmingEnd, setConfirmingEnd] = useState(false);
   /** Media to switch on once the host admits us from the lobby. */
   const pendingMediaRef = useRef<MeetingJoinChoices | null>(null);
 
-  const { startedAt, durationSeconds } = useCallClock(connectionState);
+  const { startedAt, durationSeconds } = useCallClock(
+    connectionState,
+    sessionStartedAt === null ? null : Number(sessionStartedAt),
+  );
 
   // Clear pin automatically if the pinned tile leaves the stage
   useEffect(() => {
@@ -256,15 +290,15 @@ function MeetingScreenInner({
   }, []);
 
   const runAction = useCallback(
-    async (action: () => unknown) => {
+    async (action: () => unknown, describe: (err: unknown) => string) => {
       setActionError(null);
       try {
         await action();
       } catch (err) {
-        setActionError(errorMessage(err, labels.mediaActionFailed));
+        setActionError(describe(err));
       }
     },
-    [labels.mediaActionFailed],
+    [],
   );
 
   const handleJoin = async (media: { audio: boolean; video: boolean }) => {
@@ -297,7 +331,7 @@ function MeetingScreenInner({
         pendingMediaRef.current = selection;
       }
     } catch (err) {
-      setJoinError(errorMessage(err, labels.joinFailed));
+      setJoinError(describeFailure(err, joinFailureLabel(err, labels)));
     } finally {
       setJoinBusy(false);
     }
@@ -309,11 +343,16 @@ function MeetingScreenInner({
     const pending = pendingMediaRef.current;
     if (connectionState !== 'connected' || !pending) return;
     pendingMediaRef.current = null;
-    void runAction(async () => {
-      if (pending.audio) await enableMic(pending.audioConstraints);
-      if (pending.video) await enableCam(pending.videoConstraints);
-    });
-  }, [connectionState, enableMic, enableCam, runAction]);
+    let kind: 'microphone' | 'camera' = 'microphone';
+    void runAction(
+      async () => {
+        if (pending.audio) await enableMic(pending.audioConstraints);
+        kind = 'camera';
+        if (pending.video) await enableCam(pending.videoConstraints);
+      },
+      (err) => describeMediaFailure(err, kind, labels),
+    );
+  }, [connectionState, enableMic, enableCam, runAction, labels]);
 
   const handleLeave = async () => {
     try {
@@ -323,25 +362,50 @@ function MeetingScreenInner({
     }
   };
 
+  const handleEndForEveryone = () => {
+    setConfirmingEnd(false);
+    void runAction(
+      async () => {
+        await closeRoom();
+        await onLeave?.();
+      },
+      (err) => describeFailure(err, labels.actionFailed),
+    );
+  };
+
   const permissions = me?.permissions ?? [];
   const canAudio = permissions.length === 0 || permissions.includes('media:audio');
   const canVideo = permissions.length === 0 || permissions.includes('media:video');
   const canScreen = permissions.includes('media:screen');
+  const canCloseRoom = permissions.includes('room:close');
 
   const handleToggleMic = () =>
-    void runAction(() => toggleMic(toConstraints(choices.microphoneId)));
-  const handleToggleCam = () => void runAction(() => toggleCam(toConstraints(choices.cameraId)));
+    void runAction(
+      () => toggleMic(toConstraints(choices.microphoneId)),
+      (err) => describeMediaFailure(err, 'microphone', labels),
+    );
+  const handleToggleCam = () =>
+    void runAction(
+      () => toggleCam(toConstraints(choices.cameraId)),
+      (err) => describeMediaFailure(err, 'camera', labels),
+    );
   const handleToggleNoiseSuppression = () =>
-    void runAction(() => setNoiseSuppression(!noiseSuppressionEnabled));
+    void runAction(
+      () => setNoiseSuppression(!noiseSuppressionEnabled),
+      () => labels.mediaActionFailed,
+    );
   const handleToggleScreen = () =>
-    void runAction(async () => {
-      try {
-        await toggleScreenShare();
-      } catch (err) {
-        // Closing the browser's screen picker is a choice, not a failure
-        if ((err as { name?: string } | null)?.name !== 'NotAllowedError') throw err;
-      }
-    });
+    void runAction(
+      async () => {
+        try {
+          await toggleScreenShare();
+        } catch (err) {
+          // Closing the browser's screen picker is a choice, not a failure
+          if ((err as { name?: string } | null)?.name !== 'NotAllowedError') throw err;
+        }
+      },
+      () => labels.mediaActionFailed,
+    );
 
   const handleSelectDevice = (kind: DeviceKind, deviceId: string) => {
     if (kind === 'speaker') {
@@ -349,24 +413,30 @@ function MeetingScreenInner({
       return;
     }
     const constraints = toConstraints(deviceId);
-    void runAction(async () => {
-      if (kind === 'microphone') {
-        updateChoices({ microphoneId: deviceId });
-        // Drop the old capture either way; never unmute someone who only changed device
-        await disableMic();
-        if (!micMuted) await enableMic(constraints);
-      } else {
-        updateChoices({ cameraId: deviceId });
-        if (!camOff) {
-          await disableCam();
-          await enableCam(constraints);
+    void runAction(
+      async () => {
+        if (kind === 'microphone') {
+          updateChoices({ microphoneId: deviceId });
+          // Drop the old capture either way; never unmute someone who only changed device
+          await disableMic();
+          if (!micMuted) await enableMic(constraints);
+        } else {
+          updateChoices({ cameraId: deviceId });
+          if (!camOff) {
+            await disableCam();
+            await enableCam(constraints);
+          }
         }
-      }
-    });
+      },
+      (err) => describeMediaFailure(err, kind, labels),
+    );
   };
 
   const handlePressItem = (item: ResolvedToolbarItem) =>
-    void runAction(() => item.onPress(pluginContext));
+    void runAction(
+      () => item.onPress(pluginContext),
+      (err) => describeFailure(err, labels.actionFailed),
+    );
 
   const pressBuiltIn = (pluginId: string, fallbackId: string) => {
     const item =
@@ -414,9 +484,12 @@ function MeetingScreenInner({
     connectionState === 'prejoin' ||
     connectionState === 'joining'
   ) {
+    const connectionError = error && describeMeetingError(error, joinFailureLabel(error, labels));
     const errors = [
       ...(joinError ? [{ id: 'guard', message: joinError }] : []),
-      ...(error && error.message !== joinError ? [{ id: 'connection', message: error.message }] : []),
+      ...(connectionError && connectionError !== joinError
+        ? [{ id: 'connection', message: connectionError }]
+        : []),
     ];
     return renderRoot(
       'page',
@@ -452,7 +525,8 @@ function MeetingScreenInner({
         title={title}
         error={error}
         reason={endedReason}
-        durationSeconds={durationSeconds}
+        durationSeconds={showCallTimer ? durationSeconds : null}
+        connected={startedAt !== null}
         onRejoin={onRejoin}
       />,
     );
@@ -505,6 +579,7 @@ function MeetingScreenInner({
           title={title ?? roomId ?? labels.meeting}
           connectionState={connectionState}
           connectedAt={startedAt}
+          showTimer={showCallTimer}
           locked={locked}
           encryptionActive={encryptionActive}
           layoutMode={layoutMode}
@@ -543,6 +618,7 @@ function MeetingScreenInner({
 
         <DockWithWidth
           stageRef={stageRef}
+          shortcutsEnabled={keyboardShortcuts}
           micMuted={micMuted}
           camOff={camOff}
           screenSharing={screenSharing}
@@ -562,9 +638,20 @@ function MeetingScreenInner({
           onSelectDevice={handleSelectDevice}
           onPressItem={handlePressItem}
           onLeave={() => void handleLeave()}
+          onEndForEveryone={canCloseRoom ? () => setConfirmingEnd(true) : undefined}
           fullscreen={fullscreen}
           onPluginError={onPluginError}
         />
+
+        {confirmingEnd && canCloseRoom && (
+          <ConfirmDialog
+            title={labels.endForEveryone}
+            body={labels.endForEveryoneBody}
+            confirmLabel={labels.endForEveryone}
+            onConfirm={handleEndForEveryone}
+            onCancel={() => setConfirmingEnd(false)}
+          />
+        )}
       </main>
 
       <SidePanelDrawer
@@ -641,11 +728,12 @@ export function MeetingScreen({
   brand,
   labels,
   roleLabels,
+  formatters,
   dir,
   ...screenProps
 }: MeetingScreenProps): ReactNode {
   const existingProvider = useContext(MeetingInternalContext);
-  const ui = useMeetUiValue({ theme, brand, labels, roleLabels, dir });
+  const ui = useMeetUiValue({ theme, brand, labels, roleLabels, formatters, dir });
 
   const builtInKey = JSON.stringify({
     chat: builtInPlugins?.chat ?? true,

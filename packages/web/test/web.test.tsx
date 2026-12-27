@@ -876,6 +876,12 @@ describe('MeetingScreen SSR smoke tests & PluginErrorBoundary isolation', () => 
     expect(postcallHtml).toContain('data-meeting-state="ended"');
     expect(postcallHtml).toContain('Clinical SOAP Note Processing');
 
+    // MS-10: replaced by a newer join from another device
+    client.store.setState({ connectionState: 'ended', endedReason: 'replaced' });
+    expect(renderToStaticMarkup(<MeetingScreen client={client} />)).toContain(
+      'You joined this meeting from another device.',
+    );
+
     // 5. Built-in plugin disabling: builtInPlugins={{ chat: false }} omits Chat button
     client.store.setState({ connectionState: 'connected' });
     const noChatHtml = renderToStaticMarkup(

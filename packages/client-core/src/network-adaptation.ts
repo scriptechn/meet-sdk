@@ -34,6 +34,13 @@ export interface PacketCounterSample {
   readonly packetsTotal: number;
 }
 
+export interface LossSample {
+  readonly ssrc: number;
+  readonly direction: 'sent' | 'received';
+  readonly isAudio: boolean;
+  readonly lossPct: number;
+}
+
 export interface ExtractedTransportMetrics {
   readonly hasStats: boolean;
   readonly rttMs: number | null;
@@ -56,11 +63,30 @@ export interface NetworkAdaptationControllerConfig {
   readonly getSendTransport: () => MediaTransportLike | null;
   readonly getRecvTransport: () => MediaTransportLike | null;
   readonly getWebcamProducer: () => MediaProducerLike | null;
+  /**
+   * Asks the media server how much of these streams (by SSRC) got lost on the way to it, in percent.
+   * Called only while there is loss to explain.
+   */
+  readonly fetchLossAtServer?: (ssrcs: readonly number[]) => Promise<ReadonlyMap<number, number>>;
+  /**
+   * Whether video is being sent (default: always). Without it the browser's bandwidth estimate
+   * stays near what audio uses, so it is only held against what audio needs.
+   */
+  readonly isSendingVideo?: () => boolean;
   readonly onSnapshotChange: (snapshot: NetworkQualitySnapshot) => void;
   readonly onLevelChange?: (
     level: NetworkQualityLevel,
     prevLevel: NetworkQualityLevel,
   ) => void | Promise<void>;
+  /** Called after every measurement has been taken into account. */
+  readonly onSample?: (sample: NetworkSampleResult) => void;
+}
+
+export interface NetworkSampleResult {
+  readonly level: NetworkQualityLevel;
+  readonly sampleLevel: NetworkQualityLevel;
+  /** `poor` only because of the outgoing bandwidth estimate. */
+  readonly bitrateOnly: boolean;
 }
 
 export const DEFAULT_NETWORK_POLL_INTERVAL_MS = 2_500;
@@ -78,6 +104,10 @@ export const CONSTRAINED_RTT_MS = 300;
 
 export const POOR_OUTGOING_BITRATE_KBPS = 250;
 export const CONSTRAINED_OUTGOING_BITRATE_KBPS = 650;
+/** Below this even speech suffers; the only bandwidth limit while no video is being sent. */
+export const AUDIO_POOR_OUTGOING_BITRATE_KBPS = 40;
+/** Measurements after video starts in which its estimate is still climbing from the audio level. */
+export const VIDEO_RAMP_UP_TICKS = 3;
 
 export function createInitialNetworkQuality(): NetworkQualitySnapshot {
   return {
@@ -151,13 +181,21 @@ function roundMetricInt(raw: number): number | null {
 /**
  * Classifies an instantaneous network telemetry snapshot into `good` | `constrained` | `poor`.
  */
-export function classifyNetworkQuality(metrics: {
-  readonly uplinkScore: number | null;
-  readonly downlinkScore: number | null;
-  readonly rttMs: number | null;
-  readonly packetLossPct: number | null;
-  readonly availableOutgoingBitrateKbps: number | null;
-}): NetworkQualityLevel {
+export function classifyNetworkQuality(
+  metrics: {
+    readonly uplinkScore: number | null;
+    readonly downlinkScore: number | null;
+    readonly rttMs: number | null;
+    readonly packetLossPct: number | null;
+    readonly availableOutgoingBitrateKbps: number | null;
+  },
+  options: { readonly sendingVideo?: boolean } = {},
+): NetworkQualityLevel {
+  if (options.sendingVideo === false) {
+    const { availableOutgoingBitrateKbps: kbps } = metrics;
+    if (kbps !== null && kbps < AUDIO_POOR_OUTGOING_BITRATE_KBPS) return 'poor';
+    return classifyNetworkQuality({ ...metrics, availableOutgoingBitrateKbps: null });
+  }
   const effectiveScore = minNullableNumber(metrics.uplinkScore, metrics.downlinkScore);
 
   if (
@@ -181,6 +219,11 @@ export function classifyNetworkQuality(metrics: {
   }
 
   return 'good';
+}
+
+/** Only our own link can lose the video we send: the server reports that as it is. */
+function mayBeForeign(direction: LossSample['direction'], isAudio: boolean): boolean {
+  return direction === 'received' || isAudio;
 }
 
 function iterateStats(report: RtcStatsReportLike | null | undefined): Array<Record<string, unknown>> {
@@ -214,6 +257,7 @@ export function extractTransportStats(
   report: RtcStatsReportLike | null | undefined,
   prevCounters: Map<string, PacketCounterSample>,
   keyPrefix = '',
+  judgeLoss?: (stream: LossSample) => number,
 ): ExtractedTransportMetrics {
   const entries = iterateStats(report);
   if (entries.length === 0) {
@@ -233,13 +277,28 @@ export function extractTransportStats(
   let fallbackBitrateKbps: number | null = null;
 
   let maxLossPct: number | null = null;
+  const addLoss = (stat: Record<string, unknown>, direction: LossSample['direction'], pct: number) => {
+    const own =
+      judgeLoss && typeof stat.ssrc === 'number'
+        ? judgeLoss({ ssrc: stat.ssrc, direction, isAudio: stat.kind === 'audio', lossPct: pct })
+        : pct;
+    maxLossPct = maxNullableNumber(maxLossPct, own);
+  };
   const outboundPacketsBySsrc = new Map<number, number>();
+  /** Streams that sent nothing since the last poll: the receiver's report on them is an old one. */
+  const silentSsrcs = new Set<number>();
 
   for (const stat of entries) {
     if (stat.type === 'outbound-rtp' && typeof stat.ssrc === 'number') {
       const sent = typeof stat.packetsSent === 'number' ? stat.packetsSent : undefined;
       if (sent !== undefined && Number.isFinite(sent)) {
         outboundPacketsBySsrc.set(stat.ssrc, sent);
+        const key = `${keyPrefix}outbound:${stat.ssrc}`;
+        const prev = prevCounters.get(key);
+        prevCounters.set(key, { packetsLost: 0, packetsTotal: sent });
+        if (prev && prev.packetsTotal === sent) {
+          silentSsrcs.add(stat.ssrc);
+        }
       }
     }
   }
@@ -277,6 +336,7 @@ export function extractTransportStats(
         }
       }
     } else if (type === 'remote-inbound-rtp') {
+      if (typeof stat.ssrc === 'number' && silentSsrcs.has(stat.ssrc)) continue;
       if (typeof stat.roundTripTime === 'number' && Number.isFinite(stat.roundTripTime)) {
         const ms = roundMetricInt(stat.roundTripTime * 1000);
         if (ms !== null) {
@@ -285,7 +345,7 @@ export function extractTransportStats(
       }
 
       if (typeof stat.fractionLost === 'number' && Number.isFinite(stat.fractionLost)) {
-        maxLossPct = maxNullableNumber(maxLossPct, roundLossPct(stat.fractionLost * 100));
+        addLoss(stat, 'sent', roundLossPct(stat.fractionLost * 100));
       } else if (typeof stat.packetsLost === 'number' && Number.isFinite(stat.packetsLost)) {
         const lost = Math.max(0, stat.packetsLost);
         const ssrc = typeof stat.ssrc === 'number' ? stat.ssrc : undefined;
@@ -303,7 +363,7 @@ export function extractTransportStats(
           const dLost = prev ? Math.max(0, lost - prev.packetsLost) : lost;
           const dTotal = prev ? Math.max(0, total - prev.packetsTotal) : total;
           if (dTotal > 0) {
-            maxLossPct = maxNullableNumber(maxLossPct, roundLossPct((dLost / dTotal) * 100));
+            addLoss(stat, 'sent', roundLossPct((dLost / dTotal) * 100));
           }
         }
       }
@@ -323,7 +383,7 @@ export function extractTransportStats(
         const dLost = prev ? Math.max(0, lost - prev.packetsLost) : lost;
         const dTotal = prev ? Math.max(0, total - prev.packetsTotal) : total;
         if (dTotal > 0) {
-          maxLossPct = maxNullableNumber(maxLossPct, roundLossPct((dLost / dTotal) * 100));
+          addLoss(stat, 'received', roundLossPct((dLost / dTotal) * 100));
         }
       }
     }
@@ -340,7 +400,7 @@ export function extractTransportStats(
   };
 }
 
-function shouldEncodingBeActive(
+export function shouldEncodingBeActive(
   encoding: RtpSenderEncodingLike,
   index: number,
   level: NetworkQualityLevel,
@@ -354,6 +414,26 @@ function shouldEncodingBeActive(
   }
   // r2 or higher spatial layers only active when network is 'good'
   return level === 'good';
+}
+
+/** Turns a producer's encodings on or off. False when the platform can't: pause it instead. */
+export async function setEncodingsActive(
+  producer: MediaProducerLike,
+  isActive: (encoding: RtpSenderEncodingLike, index: number) => boolean,
+): Promise<boolean> {
+  const sender = producer.closed ? undefined : producer.rtpSender;
+  if (typeof sender?.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
+    return false;
+  }
+  try {
+    const params = sender.getParameters() as RtpSenderParametersLike | undefined;
+    if (!params?.encodings?.length) return false;
+    const encodings = params.encodings.map((enc, idx) => ({ ...enc, active: isActive(enc, idx) }));
+    await sender.setParameters({ ...params, encodings });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -440,6 +520,9 @@ export class NetworkAdaptationController {
   private readonly getSendTransport: () => MediaTransportLike | null;
   private readonly getRecvTransport: () => MediaTransportLike | null;
   private readonly getWebcamProducer: () => MediaProducerLike | null;
+  private readonly fetchLossAtServer?: NetworkAdaptationControllerConfig['fetchLossAtServer'];
+  /** The media server's last two answers per stream, the older one first. */
+  private readonly lossAtServer = new Map<number, readonly number[]>();
   private readonly onSnapshotChange: (snapshot: NetworkQualitySnapshot) => void;
   private readonly onLevelChange?: (
     level: NetworkQualityLevel,
@@ -454,8 +537,13 @@ export class NetworkAdaptationController {
   private consecutiveBetterTicks = 0;
   private upgradeCandidateLevel: NetworkQualityLevel | null = null;
 
+  private readonly isSendingVideo: () => boolean;
+  private readonly onSample?: (sample: NetworkSampleResult) => void;
+  private sendingVideoTicks = 0;
+
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private pollingInFlight = false;
+  private resets = 0;
 
   constructor(config: NetworkAdaptationControllerConfig) {
     this.pollIntervalMs = config.pollIntervalMs ?? DEFAULT_NETWORK_POLL_INTERVAL_MS;
@@ -470,8 +558,13 @@ export class NetworkAdaptationController {
     this.getSendTransport = config.getSendTransport;
     this.getRecvTransport = config.getRecvTransport;
     this.getWebcamProducer = config.getWebcamProducer;
+    this.fetchLossAtServer = config.fetchLossAtServer;
     this.onSnapshotChange = config.onSnapshotChange;
     this.onLevelChange = config.onLevelChange;
+    this.isSendingVideo = config.isSendingVideo ?? (() => true);
+    this.onSample = config.onSample;
+    // The first video of a call starts from the browser's own estimate, not from audio's
+    this.sendingVideoTicks = VIDEO_RAMP_UP_TICKS;
   }
 
   getSnapshot(): NetworkQualitySnapshot {
@@ -499,12 +592,15 @@ export class NetworkAdaptationController {
 
   reset(preserveLowDataMode = false): void {
     this.stop();
+    this.resets += 1;
     const lowDataMode = preserveLowDataMode ? this.snapshot.lowDataMode : false;
     this.packetCounters.clear();
     this.consumerScores.clear();
+    this.lossAtServer.clear();
     this.consecutiveDegradedTicks = 0;
     this.consecutiveBetterTicks = 0;
     this.upgradeCandidateLevel = null;
+    this.sendingVideoTicks = VIDEO_RAMP_UP_TICKS;
     const next: NetworkQualitySnapshot = {
       ...createInitialNetworkQuality(),
       lowDataMode,
@@ -590,6 +686,14 @@ export class NetworkAdaptationController {
     this.commitSnapshot(nextSnapshotBase);
   }
 
+  /** Video stopped: what was measured of it no longer says anything about the network. */
+  forgetVideoScores(videoConsumerIds: Iterable<string>): void {
+    for (const id of videoConsumerIds) this.removeConsumer(id);
+    if (this.snapshot.uplinkScore !== null) {
+      this.commitSnapshot({ ...this.snapshot, uplinkScore: null, updatedAt: Date.now() });
+    }
+  }
+
   removeConsumer(consumerId: string): void {
     if (!this.consumerScores.delete(consumerId)) {
       return;
@@ -609,6 +713,7 @@ export class NetworkAdaptationController {
       return this.snapshot;
     }
     this.pollingInFlight = true;
+    const { resets } = this;
     try {
       const sendTransport = this.getSendTransport();
       const recvTransport = this.getRecvTransport();
@@ -622,8 +727,11 @@ export class NetworkAdaptationController {
           : Promise.resolve(null),
       ]);
 
-      const sendMetrics = extractTransportStats(sendReport, this.packetCounters, 'send:');
-      const recvMetrics = extractTransportStats(recvReport, this.packetCounters, 'recv:');
+      await this.askForLossAtServer(sendReport, recvReport);
+      if (this.resets !== resets) return this.snapshot; // The call it measured is over
+      const judgeLoss = (stream: LossSample) => this.ownLoss(stream);
+      const sendMetrics = extractTransportStats(sendReport, this.packetCounters, 'send:', judgeLoss);
+      const recvMetrics = extractTransportStats(recvReport, this.packetCounters, 'recv:', judgeLoss);
 
       const hasAnySignal =
         sendMetrics.hasStats ||
@@ -653,6 +761,48 @@ export class NetworkAdaptationController {
   }
 
   /**
+   * Loss that others' links cause looks like our own in two places. The media server forwards what a
+   * sender with a weak uplink lost as gaps in what we receive. And it reports the worst loss among
+   * our listeners back as that of our microphone, for the codec to protect itself. Left in, one
+   * person's weak network would look like everybody's.
+   */
+  private ownLoss({ ssrc, direction, isAudio, lossPct }: LossSample): number {
+    const answers = this.lossAtServer.get(ssrc);
+    if (!answers || !mayBeForeign(direction, isAudio)) return lossPct;
+    // The server measures over other moments than we do, hence the margins
+    const atServer = Math.max(...answers);
+    if (direction === 'sent') return Math.min(lossPct, atServer);
+    return atServer >= lossPct / 2 ? 0 : lossPct;
+  }
+
+  private async askForLossAtServer(
+    sendReport: RtcStatsReportLike | null,
+    recvReport: RtcStatsReportLike | null,
+  ): Promise<void> {
+    if (!this.fetchLossAtServer) return;
+    const lossy = new Set<number>();
+    const collect = (stream: LossSample) => {
+      if (stream.lossPct >= CONSTRAINED_LOSS_PCT && mayBeForeign(stream.direction, stream.isAudio)) {
+        lossy.add(stream.ssrc);
+      }
+      return stream.lossPct;
+    };
+    // On copies of the counters: the measurement itself comes after the answer
+    extractTransportStats(sendReport, new Map(this.packetCounters), 'send:', collect);
+    extractTransportStats(recvReport, new Map(this.packetCounters), 'recv:', collect);
+    for (const ssrc of this.lossAtServer.keys()) {
+      if (!lossy.has(ssrc)) this.lossAtServer.delete(ssrc);
+    }
+    if (lossy.size === 0) return;
+    const answers = await this.fetchLossAtServer([...lossy]).catch(() => null);
+    for (const ssrc of lossy) {
+      const answer = answers?.get(ssrc);
+      if (answer === undefined) this.lossAtServer.delete(ssrc);
+      else this.lossAtServer.set(ssrc, [...(this.lossAtServer.get(ssrc) ?? []), answer].slice(-2));
+    }
+  }
+
+  /**
    * Feeds a single periodic telemetry sample through the hysteresis state machine
    * and applies uplink simulcast + downlink layer adaptations when the level changes.
    */
@@ -670,13 +820,26 @@ export class NetworkAdaptationController {
         ? sample.availableOutgoingBitrateKbps
         : this.snapshot.availableOutgoingBitrateKbps;
 
-    const sampleLevel = classifyNetworkQuality({
+    const sendingVideo = this.isSendingVideo();
+    this.sendingVideoTicks = sendingVideo ? this.sendingVideoTicks + 1 : 0;
+    const judgeForVideo = sendingVideo && this.sendingVideoTicks > VIDEO_RAMP_UP_TICKS;
+    const metrics = {
       uplinkScore,
       downlinkScore,
       rttMs,
       packetLossPct,
       availableOutgoingBitrateKbps,
-    });
+    };
+    const sampleLevel = classifyNetworkQuality(metrics, { sendingVideo: judgeForVideo });
+    const reportSample = () => {
+      this.onSample?.({
+        level: this.snapshot.level,
+        sampleLevel,
+        bitrateOnly:
+          sampleLevel === 'poor' &&
+          classifyNetworkQuality({ ...metrics, availableOutgoingBitrateKbps: null }) !== 'poor',
+      });
+    };
 
     const prevLevel = this.snapshot.level;
     const effectiveScore = minNullableNumber(uplinkScore, downlinkScore);
@@ -732,10 +895,12 @@ export class NetworkAdaptationController {
 
     if (nextLevel !== prevLevel) {
       await this.transitionLevel(prevLevel, nextLevel, baseNext);
+      reportSample();
       return this.snapshot;
     }
 
     this.commitSnapshot(baseNext);
+    reportSample();
     return this.snapshot;
   }
 

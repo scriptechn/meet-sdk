@@ -39,7 +39,7 @@ import { DataSaverMenuItem } from './NetworkQualityBadge.js';
 import { WebPluginErrorFallback } from './PluginErrorFallback.js';
 
 type PluginErrorHandler = (pluginId: string, error: Error, errorInfo: ErrorInfo) => void;
-type OpenMenu = 'audio' | 'video' | 'more' | null;
+type OpenMenu = 'audio' | 'video' | 'more' | 'leave' | null;
 
 const SHORTCUT_HINT: Readonly<Record<string, string>> = {
   'builtin:chat': 'C',
@@ -81,10 +81,12 @@ function Tooltip({ text, shortcut }: { readonly text: string; readonly shortcut?
 function PluginButton({
   item,
   onPress,
+  shortcutsEnabled,
   onPluginError,
 }: {
   readonly item: ResolvedToolbarItem;
   readonly onPress: (item: ResolvedToolbarItem) => void;
+  readonly shortcutsEnabled: boolean;
   readonly onPluginError?: PluginErrorHandler;
 }): ReactNode {
   const ctx = usePluginContext();
@@ -110,6 +112,7 @@ function PluginButton({
 
   const label = itemLabel(item, labels);
   const iconic = hasIcon(item);
+  const shortcut = shortcutsEnabled ? SHORTCUT_HINT[item.pluginId] : undefined;
   return (
     <button
       type="button"
@@ -121,6 +124,7 @@ function PluginButton({
       )}
       disabled={item.isDisabled}
       aria-pressed={item.isActive}
+      aria-keyshortcuts={shortcut}
       data-toolbar-item={item.id}
       data-plugin-id={item.pluginId}
       onClick={() => onPress(item)}
@@ -128,13 +132,15 @@ function PluginButton({
       <ItemIcon item={item} />
       <span className={iconic ? 'meet-sr-only' : undefined}>{label}</span>
       <Badge value={item.badgeValue} className="meet-round-btn__badge" itemId={item.id} />
-      {iconic && <Tooltip text={label} shortcut={SHORTCUT_HINT[item.pluginId]} />}
+      {iconic && <Tooltip text={label} shortcut={shortcut} />}
     </button>
   );
 }
 
 export interface ControlDockProps {
   readonly stageWidth: number | null;
+  /** Buttons name and announce their key only when it works. */
+  readonly shortcutsEnabled: boolean;
   readonly micMuted: boolean;
   readonly camOff: boolean;
   readonly screenSharing: boolean;
@@ -150,12 +156,15 @@ export interface ControlDockProps {
   readonly onSelectDevice: (kind: DeviceKind, deviceId: string) => void;
   readonly onPressItem: (item: ResolvedToolbarItem) => void;
   readonly onLeave: () => void;
+  /** Given to those who may end the call for everyone: the leave button then offers both. */
+  readonly onEndForEveryone?: () => void;
   readonly fullscreen: { readonly supported: boolean; readonly active: boolean; toggle(): void };
   readonly onPluginError?: PluginErrorHandler;
 }
 
 export function ControlDock({
   stageWidth,
+  shortcutsEnabled,
   micMuted,
   camOff,
   screenSharing,
@@ -171,6 +180,7 @@ export function ControlDock({
   onSelectDevice,
   onPressItem,
   onLeave,
+  onEndForEveryone,
   fullscreen,
   onPluginError,
 }: ControlDockProps): ReactNode {
@@ -203,12 +213,12 @@ export function ControlDock({
           className={cx('meet-round-btn', micMuted && 'meet-round-btn--off')}
           disabled={!canAudio}
           aria-label={micLabel}
-          aria-keyshortcuts="M"
+          aria-keyshortcuts={shortcutsEnabled ? 'M' : undefined}
           data-control="mic"
           onClick={onToggleMic}
         >
           {micMuted ? <MicOffIcon /> : <MicIcon />}
-          <Tooltip text={micLabel} shortcut="M" />
+          <Tooltip text={micLabel} shortcut={shortcutsEnabled ? 'M' : undefined} />
         </button>
         {!compact && canAudio && (
           <button
@@ -241,12 +251,12 @@ export function ControlDock({
           className={cx('meet-round-btn', camOff && 'meet-round-btn--off')}
           disabled={!canVideo}
           aria-label={camLabel}
-          aria-keyshortcuts="V"
+          aria-keyshortcuts={shortcutsEnabled ? 'V' : undefined}
           data-control="cam"
           onClick={onToggleCam}
         >
           {camOff ? <VideoOffIcon /> : <VideoIcon />}
-          <Tooltip text={camLabel} shortcut="V" />
+          <Tooltip text={camLabel} shortcut={shortcutsEnabled ? 'V' : undefined} />
         </button>
         {!compact && canVideo && (
           <button
@@ -288,6 +298,7 @@ export function ControlDock({
             key={`${item.pluginId}:${item.id}`}
             item={item}
             onPress={onPressItem}
+            shortcutsEnabled={shortcutsEnabled}
             onPluginError={onPluginError}
           />
         ))}
@@ -410,16 +421,58 @@ export function ControlDock({
 
       <span className="meet-dock__divider" aria-hidden="true" />
 
-      <button
-        type="button"
-        className="meet-round-btn meet-round-btn--leave"
-        aria-label={labels.leave}
-        data-control="leave"
-        onClick={onLeave}
-      >
-        <PhoneOffIcon size={22} />
-        <Tooltip text={labels.leave} />
-      </button>
+      <div className="meet-split">
+        <button
+          type="button"
+          className="meet-round-btn meet-round-btn--leave"
+          aria-label={labels.leave}
+          {...(onEndForEveryone
+            ? {
+                'aria-haspopup': 'menu' as const,
+                'aria-expanded': openMenu === 'leave',
+                'data-popover-trigger': true,
+                'data-control': 'leave-menu',
+                onClick: () => toggleMenu('leave'),
+              }
+            : { 'data-control': 'leave', onClick: onLeave })}
+        >
+          <PhoneOffIcon size={22} />
+          <Tooltip text={labels.leave} />
+        </button>
+        {onEndForEveryone && openMenu === 'leave' && (
+          <div
+            className="meet-popover meet-popover--end"
+            role="menu"
+            aria-label={labels.leave}
+            data-popover="leave"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="meet-menu-item"
+              data-control="leave"
+              onClick={() => {
+                close();
+                onLeave();
+              }}
+            >
+              <span className="meet-menu-item__label">{labels.leave}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="meet-menu-item meet-menu-item--danger"
+              data-control="end-for-everyone"
+              onClick={() => {
+                close();
+                onEndForEveryone();
+              }}
+            >
+              <span className="meet-menu-item__label">{labels.endForEveryone}</span>
+            </button>
+          </div>
+        )}
+      </div>
     </footer>
   );
 }

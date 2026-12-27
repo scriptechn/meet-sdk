@@ -9,6 +9,7 @@ import {
   type PresignedDownloadResult,
   type PresignedUploadResult,
 } from '@scriptechn/meet-protocol';
+import { MeetClientError, UploadRejectedError } from './errors.js';
 import type { SignalingTransport } from './transport.js';
 import type { FileUploadEntry, MeetStateStore } from './state.js';
 
@@ -90,7 +91,7 @@ interface XhrLike {
     onprogress: ((ev: { lengthComputable?: boolean; loaded: number; total: number }) => void) | null;
   };
   status: number;
-  statusText: string;
+  responseText?: string;
   onload: (() => void) | null;
   onerror: (() => void) | null;
   onabort: (() => void) | null;
@@ -98,6 +99,15 @@ interface XhrLike {
   setRequestHeader(name: string, value: string): void;
   send(body?: unknown): void;
   abort(): void;
+}
+
+function readResponseText(xhr: XhrLike): string {
+  try {
+    return xhr.responseText ?? '';
+  } catch {
+    // Some runtimes throw when the response isn't text
+    return '';
+  }
 }
 
 function normalizeUploadInput(input: UploadInput): CustomUploadInput {
@@ -203,11 +213,11 @@ export const defaultFileUploader: FileUploader = async ({
           onProgress(totalBytes, totalBytes);
           finish();
         } else {
-          finish(new Error(`S3 upload failed with HTTP ${xhr.status} ${xhr.statusText}`.trim()));
+          finish(new UploadRejectedError(xhr.status, readResponseText(xhr)));
         }
       };
 
-      xhr.onerror = () => finish(new Error('S3 upload network error'));
+      xhr.onerror = () => finish(new MeetClientError('UPLOAD_FAILED', 'File upload network error'));
       xhr.onabort = () => finish(new UploadCancelledError());
 
       xhr.send(body);
@@ -226,15 +236,20 @@ export const defaultFileUploader: FileUploader = async ({
     headers,
     body: fetchBody,
     signal,
+  }).catch((err: unknown) => {
+    if (signal.aborted) throw err;
+    throw new MeetClientError('UPLOAD_FAILED', 'File upload network error');
   });
 
   if (!response.ok) {
-    throw new Error(`S3 upload failed with HTTP ${response.status} ${response.statusText}`.trim());
+    throw new UploadRejectedError(response.status, await response.text().catch(() => ''));
   }
   onProgress(totalBytes, totalBytes);
 };
 
 export const DEFAULT_MAX_CHAT_MESSAGES = 500;
+/** The most the server gives in one page of history. */
+const MISSED_PAGE_SIZE = 200;
 
 export interface MeetChatClientDeps {
   readonly transport: SignalingTransport;
@@ -244,6 +259,8 @@ export interface MeetChatClientDeps {
   readonly uploader?: FileUploader;
   /** Maximum number of messages retained in memory (ring buffer cap, default: 500). */
   readonly maxMessages?: number;
+  /** The name to show for a message's sender. */
+  readonly getSenderName?: (message: ChatMessage) => string;
 }
 
 export class MeetChatClient {
@@ -254,6 +271,8 @@ export class MeetChatClient {
   private readonly uploader: FileUploader;
   private readonly maxMessages: number;
 
+  private readonly getSenderName: (message: ChatMessage) => string;
+
   private uploadCounter = 0;
   private readonly activeControllers = new Map<string, AbortController>();
 
@@ -263,6 +282,7 @@ export class MeetChatClient {
     this.getCryptoContext = deps.getCryptoContext;
     this.getRoomId = deps.getRoomId;
     this.uploader = deps.uploader ?? defaultFileUploader;
+    this.getSenderName = deps.getSenderName ?? ((message) => message.senderDisplayName);
     this.maxMessages = Math.max(1, deps.maxMessages ?? DEFAULT_MAX_CHAT_MESSAGES);
   }
 
@@ -395,7 +415,7 @@ export class MeetChatClient {
           throw err instanceof UploadCancelledError ? err : new UploadCancelledError();
         }
         const message = err instanceof Error ? err.message : 'Upload failed';
-        patchUpload({ status: 'failed', error: message });
+        patchUpload({ status: 'failed', error: message, failure: err });
         throw err;
       } finally {
         this.activeControllers.delete(uploadId);
@@ -482,10 +502,47 @@ export class MeetChatClient {
   }
 
   async getHistory(options?: { limit?: number; before?: number }): Promise<ChatMessage[]> {
-    const raw = await this.transport.request<unknown>('chat.getHistory', {
+    const page = await this.fetchHistory(options);
+    if (page.length > 0) {
+      this.mergeMessages(page);
+    }
+    return page;
+  }
+
+  /**
+   * Loads the messages sent at or after `since` (server time) that aren't here yet, adds them and
+   * returns them, oldest first. Earlier ones are left out, so they never count as new.
+   */
+  async loadMissedMessages(since: number): Promise<ChatMessage[]> {
+    const found = new Map<string, ChatMessage>();
+    let before: number | undefined;
+    while (found.size < this.maxMessages) {
+      const page = await this.fetchHistory({ limit: MISSED_PAGE_SIZE, before });
+      const sizeBefore = found.size;
+      for (const message of page) {
+        if (message.createdAt >= since) found.set(message.messageId, message);
+      }
+      const oldest = Math.min(...page.map((message) => message.createdAt));
+      if (page.length < MISSED_PAGE_SIZE || oldest < since || found.size === sizeBefore) break;
+      // Several messages can share a time, so ask for that one again
+      before = oldest + 1;
+    }
+
+    const known = new Set(this.store.getSnapshot().messages.map((message) => message.messageId));
+    const missed = [...found.values()]
+      .filter((message) => !known.has(message.messageId))
+      .sort((a, b) => a.createdAt - b.createdAt);
+    if (missed.length > 0) this.mergeMessages(missed);
+    return missed;
+  }
+
+  private async fetchHistory(options?: { limit?: number; before?: number }): Promise<ChatMessage[]> {
+    const response = await this.transport.request<unknown>('chat.getHistory', {
       limit: options?.limit ?? 100,
       ...(options?.before !== undefined ? { before: options.before } : {}),
     });
+    // After a key exchange the server seals the whole page as `{ envelope }`
+    const raw = await this.openHistoryResponse(response);
 
     const list = Array.isArray(raw)
       ? raw
@@ -500,11 +557,26 @@ export class MeetChatClient {
         decoded.push(msg);
       }
     }
+    return this.withQuotedNames(decoded);
+  }
 
-    if (decoded.length > 0) {
-      this.mergeMessages(decoded);
+  private async openHistoryResponse(response: unknown): Promise<unknown> {
+    if (!response || typeof response !== 'object' || !('envelope' in response)) {
+      return response;
     }
-    return decoded;
+    const envelope = EncryptedEnvelopeSchema.parse(response.envelope);
+    const cryptoCtx = this.getCryptoContext();
+    if (!cryptoCtx) {
+      throw new MeetClientError(
+        'ENCRYPTION_KEY_MISSING',
+        'Received encrypted chat history without an active session key',
+      );
+    }
+    return decryptEnvelope<unknown>({
+      key: cryptoCtx.key,
+      envelope,
+      expectedAad: envelope.aad !== undefined ? (this.getRoomId() ?? cryptoCtx.roomId) : undefined,
+    });
   }
 
   async handleIncomingEvent(raw: unknown): Promise<ChatMessage | null> {
@@ -531,7 +603,10 @@ export class MeetChatClient {
       }
       const cryptoCtx = this.getCryptoContext();
       if (!cryptoCtx) {
-        throw new Error('Received encrypted chat message without an active session key');
+        throw new MeetClientError(
+          'ENCRYPTION_KEY_MISSING',
+          'Received encrypted chat message without an active session key',
+        );
       }
       const envelope: EncryptedEnvelope = parsedEnv.data;
       const decrypted = await decryptEnvelope<Record<string, unknown>>({
@@ -551,7 +626,36 @@ export class MeetChatClient {
       attachments: [],
       ...candidate,
     });
-    return parsed.success ? parsed.data : null;
+    if (!parsed.success) return null;
+    const message = parsed.data;
+    return this.withQuotedNames([
+      { ...message, senderDisplayName: this.getSenderName(message) },
+    ])[0]!;
+  }
+
+  /** A quote carries the name its author saw, so take the one shown on the message itself. */
+  private withQuotedNames(messages: ChatMessage[]): ChatMessage[] {
+    if (!messages.some((message) => message.replyTo)) return messages;
+    const names = new Map<string, string>();
+    for (const message of [...this.store.getSnapshot().messages, ...messages]) {
+      names.set(message.messageId, message.senderDisplayName);
+    }
+    return messages.map((message) => {
+      const name = message.replyTo && names.get(message.replyTo.messageId);
+      return message.replyTo && name && name !== message.replyTo.senderDisplayName
+        ? { ...message, replyTo: { ...message.replyTo, senderDisplayName: name } }
+        : message;
+    });
+  }
+
+  dismissUpload(uploadId: string): void {
+    this.activeControllers.get(uploadId)?.abort();
+    this.activeControllers.delete(uploadId);
+    this.store.setState((prev) => {
+      if (!prev.uploads[uploadId]) return prev;
+      const { [uploadId]: _dismissed, ...uploads } = prev.uploads;
+      return { ...prev, uploads };
+    });
   }
 
   cancelAllUploads(): void {

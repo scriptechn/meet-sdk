@@ -10,6 +10,7 @@ import { requestVisitToken, resolveWsUrl, type VisitTokenResponse } from './api.
 import {
   ThemeModeContext,
   pulseCareBrand,
+  pulseCareFormatters,
   pulseCareLabels,
   pulseCareRoleLabels,
   pulseCareThemes,
@@ -121,6 +122,7 @@ export function App(): ReactNode {
             theme={theme}
             brand={pulseCareBrand}
             labels={pulseCareLabels}
+            formatters={pulseCareFormatters}
             roleLabels={pulseCareRoleLabels}
             plugins={plugins}
             metadata={metadata}

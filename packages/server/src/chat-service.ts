@@ -256,11 +256,13 @@ export class ChatService {
     roomId: string;
     limit: number;
     before?: number;
+    participant: ParticipantSnapshot;
   }): Promise<ChatMessage[]> {
     if (this.chatConfig?.loadHistory) {
       return this.chatConfig.loadHistory(params.roomId, {
         limit: params.limit,
         before: params.before,
+        participant: params.participant,
       });
     }
     return this.stateStore.listChatMessages(params.roomId, {
@@ -272,6 +274,7 @@ export class ChatService {
   async requestDownload(params: {
     roomId: string;
     fileId: string;
+    participant: ParticipantSnapshot;
   }): Promise<PresignedDownloadResult> {
     if (!this.storage) {
       throw new MeetProtocolError('STORAGE_NOT_CONFIGURED', 'File storage is not configured');
@@ -281,7 +284,11 @@ export class ChatService {
 
     // Fallback to history lookup if verified file TTL expired while host history still holds it
     if (!fileRecord) {
-      const history = await this.getHistory({ roomId: params.roomId, limit: 200 });
+      const history = await this.getHistory({
+        roomId: params.roomId,
+        limit: 200,
+        participant: params.participant,
+      });
       for (const msg of history) {
         const found = msg.attachments.find((att) => att.fileId === params.fileId);
         if (found) {

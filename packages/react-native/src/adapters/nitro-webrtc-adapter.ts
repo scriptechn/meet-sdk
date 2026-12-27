@@ -24,7 +24,8 @@ import {
 export interface NitroWebCompatModuleLike {
   registerWebRTCGlobals(): void;
   readonly mediaDevices?: MediaDevicesLike;
-  readonly MediaStream?: new (tracks?: MediaTrackLike[]) => MediaStreamLike;
+  // `any`: the package's constructor takes a track class of its own
+  readonly MediaStream?: new (tracks?: any) => MediaStreamLike;
 }
 
 /**
@@ -48,10 +49,11 @@ export interface NitroAudioSessionLike {
 export interface NitroWebRTCModuleLike {
   readonly mediaDevices?: MediaDevicesLike;
   readonly MediaDevices?: {
-    requestPermissions?(audio: boolean, video: boolean): Promise<unknown>;
+    requestPermissions?(camera: boolean, microphone: boolean): Promise<unknown>;
   };
   readonly AudioSession?: NitroAudioSessionLike;
-  readonly MediaStream?: new (tracks?: MediaTrackLike[]) => MediaStreamLike;
+  // `any`: the package's constructor takes a track class of its own
+  readonly MediaStream?: new (tracks?: any) => MediaStreamLike;
 }
 
 /**
@@ -79,14 +81,13 @@ export interface NitroNoiseSuppressionModuleLike {
   readonly NoiseSuppressor?: new (
     config?: Record<string, unknown>,
   ) => DeepFilterNoiseSuppressorLike;
-  createNoiseSuppressor?: (
-    config?: Record<string, unknown>,
-  ) => DeepFilterNoiseSuppressorLike;
-  attachNoiseSuppressor?: (
+  // Methods rather than properties, so the package's own narrower parameters fit without a cast
+  createNoiseSuppressor?(config?: Record<string, unknown>): DeepFilterNoiseSuppressorLike;
+  attachNoiseSuppressor?(
     host: NitroAudioSessionLike,
     suppressor: DeepFilterNoiseSuppressorLike,
-  ) => NitroNoiseSuppressionAttachmentLike;
-  isNativeNoiseSuppressionSupported?: (host: NitroAudioSessionLike) => boolean;
+  ): NitroNoiseSuppressionAttachmentLike;
+  isNativeNoiseSuppressionSupported?(host: NitroAudioSessionLike): boolean;
 }
 
 export interface NitroWebRTCAdapterOptions {
@@ -111,7 +112,8 @@ export interface NitroWebRTCAdapterOptions {
   /** Injectable `mediaDevices` override (defaults to Nitro / global `navigator.mediaDevices`). */
   readonly mediaDevices?: MediaDevicesLike;
   /** Injectable `MediaStream` constructor override. */
-  readonly MediaStream?: new (tracks?: MediaTrackLike[]) => MediaStreamLike;
+  // `any`: the package's constructor takes a track class of its own
+  readonly MediaStream?: new (tracks?: any) => MediaStreamLike;
   /** Injectable `@scriptechn/react-native-nitro-webrtc-noise-suppression` module. */
   readonly noiseSuppressionModule?: NitroNoiseSuppressionModuleLike;
   /** Pre-instantiated DeepFilterNet3 `NoiseSuppressor` instance. */
@@ -158,7 +160,9 @@ let sharedPeerGlobalsRegistered = false;
  * 3. Wires `setNoiseSuppression(enabled)` directly to DeepFilterNet3 `NoiseSuppressor`
  *    `attach()` / `detach()` — including deferred auto-attach if enabled before `enableMic()`.
  * 4. Wires `observeNetworkChange` to NetInfo for proactive Wi-Fi <-> 5G ICE restarts.
- * 5. Enforces a 10-second capture watchdog so wedged iOS/Android camera/mic permissions
+ * 5. Puts the phone in call mode with the first microphone capture and takes it out of it when the
+ *    call ends, so other apps and the volume keys behave normally again.
+ * 6. Enforces a 10-second capture watchdog so wedged iOS/Android camera/mic permissions
  *    fail fast without leaking late-resolving native tracks.
  */
 export function createNitroWebRTCMediaAdapter(
@@ -169,7 +173,9 @@ export function createNitroWebRTCMediaAdapter(
   const networkChangeDebounceMs = options.networkChangeDebounceMs ?? 150;
 
   let adapterGlobalsRegistered = false;
-  let audioSessionConfigured = false;
+  let audioSessionActive = false;
+  /** Entering and leaving call mode, one after the other. */
+  let audioSessionChange: Promise<void> = Promise.resolve();
   let noiseSuppressionEnabled = Boolean(options.initialNoiseSuppression);
   let suppressor: DeepFilterNoiseSuppressorLike | null = options.noiseSuppressor ?? null;
   let audioBridgeAttachment: NitroNoiseSuppressionAttachmentLike | null = null;
@@ -272,22 +278,49 @@ export function createNitroWebRTCMediaAdapter(
     );
   };
 
-  const ensureAudioSessionReady = async (): Promise<void> => {
-    if (audioSessionConfigured) return;
+  const changeAudioSession = (
+    active: boolean,
+    apply: (session: NitroAudioSessionLike) => Promise<void>,
+  ): Promise<void> => {
+    if (audioSessionActive === active) return audioSessionChange;
     const audioSession = resolveNitroModule()?.AudioSession;
-    if (!audioSession) return;
-    audioSessionConfigured = true;
-    try {
-      await audioSession.configure?.({
+    if (!audioSession) return audioSessionChange;
+    audioSessionActive = active;
+    audioSessionChange = audioSessionChange
+      .then(() => apply(audioSession))
+      // Ignore audio session errors (e.g. CallKit manualAudioSession mode)
+      .catch(() => undefined);
+    return audioSessionChange;
+  };
+
+  // One question at a time: Android drops a request made while another one is on the screen
+  let permissionsAsked: Promise<void> = Promise.resolve();
+  const askPermissions = (camera: boolean, microphone: boolean): Promise<void> => {
+    if (!camera && !microphone) return Promise.resolve();
+    permissionsAsked = permissionsAsked.then(async () => {
+      try {
+        await resolveNitroModule()?.MediaDevices?.requestPermissions?.(camera, microphone);
+      } catch {
+        // Capturing reports a missing permission itself
+      }
+    });
+    return permissionsAsked;
+  };
+
+  const enterCallAudio = (): Promise<void> =>
+    changeAudioSession(true, async (session) => {
+      await session.configure?.({
         mode: 'video-chat',
         defaultToSpeaker: true,
         allowBluetooth: true,
       });
-      await audioSession.setActive?.(true);
-    } catch {
-      // Ignore audio session configuration errors (e.g. CallKit manualAudioSession mode)
-    }
-  };
+      await session.setActive?.(true);
+    });
+
+  const leaveCallAudio = (): Promise<void> =>
+    changeAudioSession(false, async (session) => {
+      await session.setActive?.(false);
+    });
 
   const resolveNoiseSuppressor = (): DeepFilterNoiseSuppressorLike | null => {
     if (suppressor) {
@@ -466,20 +499,17 @@ export function createNitroWebRTCMediaAdapter(
       return createDefaultMediaEngineAdapter(mergedOptions).createDevice(mergedOptions);
     },
 
+    requestPermissions({ audio = false, video = false }) {
+      return askPermissions(video, audio);
+    },
+
     async getUserMedia(constraints: MediaStreamConstraints): Promise<MediaStreamLike> {
       const mediaDevices = resolveMediaDevices();
-      const nitroNativeDevices = resolveNitroModule()?.MediaDevices;
       const needAudio = Boolean(constraints.audio);
       const needVideo = Boolean(constraints.video);
-      if (nitroNativeDevices?.requestPermissions && (needAudio || needVideo)) {
-        try {
-          await nitroNativeDevices.requestPermissions(needAudio, needVideo);
-        } catch {
-          // Proceed and let getUserMedia surface any permission error cleanly
-        }
-      }
+      await askPermissions(needVideo, needAudio);
       if (needAudio) {
-        await ensureAudioSessionReady();
+        await enterCallAudio();
       }
       const stream = await withCaptureWatchdog(
         'getUserMedia',
@@ -534,8 +564,11 @@ export function createNitroWebRTCMediaAdapter(
       await syncNoiseSuppression(enabled, activeAudioTrack);
     },
 
+    releaseAudioSession: leaveCallAudio,
+
     async dispose(): Promise<void> {
       noiseSuppressionEnabled = false;
+      await leaveCallAudio();
       if (audioBridgeAttachment) {
         try {
           audioBridgeAttachment.detach();

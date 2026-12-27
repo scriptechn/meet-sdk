@@ -15,6 +15,6 @@ export {
   type MobileNetworkBadgeProps,
   type MobileSafeAreaInsets,
 } from './MeetingChrome.js';
-export type { PreviewMediaAdapter } from './MeetingPhases.js';
+export type { MobileDeviceChoices, PreviewMediaAdapter } from './MeetingPhases.js';
 export type { MobileStageLayoutMode } from './stage-layout.js';
 export * from './MobileMeetingScreen.js';

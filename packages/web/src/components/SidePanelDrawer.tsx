@@ -211,15 +211,17 @@ export function SidePanelDrawer({
           ) : (
             <h2 className="meet-drawer__title">{activeTitle}</h2>
           )}
-          <button
-            type="button"
-            className="meet-icon-btn"
-            aria-label={labels.closePanel}
-            title={labels.closePanel}
-            onClick={onClosePanel}
-          >
-            <XIcon size={18} />
-          </button>
+          {activePanel?.closable !== false && (
+            <button
+              type="button"
+              className="meet-icon-btn"
+              aria-label={labels.closePanel}
+              title={labels.closePanel}
+              onClick={onClosePanel}
+            >
+              <XIcon size={18} />
+            </button>
+          )}
         </div>
 
         <div className="meet-drawer__body">

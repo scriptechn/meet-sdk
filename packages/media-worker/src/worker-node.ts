@@ -81,6 +81,8 @@ async function dispatchRpcAction(
     case 'resumeProducer':
       await engine.resumeProducer({ producerId: String(d.producerId) });
       return {};
+    case 'getProducerLoss':
+      return { loss: await engine.getProducerLoss({ producerId: String(d.producerId) }) };
     case 'consume':
       return engine.consume({
         routerId: String(d.routerId),
@@ -111,6 +113,8 @@ async function dispatchRpcAction(
         priority: Number(d.priority),
       });
       return {};
+    case 'getConsumerActivity':
+      return { activity: await engine.getConsumerActivity({ consumerId: String(d.consumerId) }) };
     case 'requestConsumerKeyFrame':
       await engine.requestConsumerKeyFrame({ consumerId: String(d.consumerId) });
       return {};
@@ -166,7 +170,8 @@ export async function startMediaWorker(config: MediaWorkerNodeConfig): Promise<M
     subRedis = config.subRedis;
   } else if (config.redisUrl) {
     const cmd = new Redis(config.redisUrl, { maxRetriesPerRequest: 3 });
-    const sub = new Redis(config.redisUrl, { maxRetriesPerRequest: null });
+    // The ready check would clash with subscribing right after connecting, and lose the subscription
+    const sub = new Redis(config.redisUrl, { maxRetriesPerRequest: null, enableReadyCheck: false });
     cmdRedis = cmd as unknown as RedisCommandClientLike;
     subRedis = sub as unknown as RedisSubClientLike;
     ownsCmdRedis = true;
@@ -336,11 +341,9 @@ export async function startMediaWorker(config: MediaWorkerNodeConfig): Promise<M
       unsubAudioLevels();
 
       removeRedisMessageListener(subRedis, onMessage);
-      try {
-        await subRedis.unsubscribe(rpcChannel);
-      } catch {
-        // Ignore errors while shutting down
-      }
+      // Never waits for the subscriber: without Redis, its last command would not finish
+      void subRedis.unsubscribe(rpcChannel).catch(() => {});
+      if (ownsSubRedis) subRedis.disconnect?.();
       try {
         await cmdRedis.del(nodeKey);
       } catch {
@@ -349,13 +352,6 @@ export async function startMediaWorker(config: MediaWorkerNodeConfig): Promise<M
 
       await engine.close();
 
-      if (ownsSubRedis) {
-        try {
-          await subRedis.quit?.();
-        } catch {
-          subRedis.disconnect?.();
-        }
-      }
       if (ownsCmdRedis) {
         try {
           await cmdRedis.quit?.();

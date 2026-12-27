@@ -7,6 +7,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from 'react';
+import type { MeetFormatters } from '@scriptechn/meet-react-core';
 import {
   DEFAULT_MOBILE_MEET_LABELS,
   mergeMobileMeetLabels,
@@ -490,6 +491,7 @@ export const mobileClinicalLightTheme: MobileMeetTheme = {
 /** A theme with its labels completed against the defaults. */
 export interface ResolvedMobileMeetTheme extends Omit<MobileMeetTheme, 'labels' | 'brand'> {
   readonly labels: MobileMeetLabels;
+  readonly formatters: MeetFormatters;
 }
 
 const EMPTY_BRAND: MobileMeetBrandConfig = Object.freeze({});
@@ -499,6 +501,7 @@ const DEFAULT_RESOLVED_THEME: ResolvedMobileMeetTheme = {
   colorScheme: mobileMeetDarkTheme.colorScheme,
   tokens: mobileMeetDarkTheme.tokens,
   labels: DEFAULT_MOBILE_MEET_LABELS,
+  formatters: {},
 };
 
 // Brand is a separate context: a host that passes `logo={<Logo />}` inline creates a new
@@ -532,6 +535,8 @@ export interface MobileMeetThemeProviderProps {
   readonly theme?: MobileMeetTheme;
   readonly brand?: MobileMeetBrandConfig;
   readonly labels?: Partial<MobileMeetLabels>;
+  /** How chat times, file sizes and refused files are written. */
+  readonly formatters?: MeetFormatters;
   readonly rtl?: boolean;
   readonly children?: ReactNode;
 }
@@ -545,12 +550,14 @@ export function MobileMeetThemeProvider({
   theme,
   brand,
   labels,
+  formatters,
   rtl,
   children,
 }: MobileMeetThemeProviderProps): ReactNode {
   const parentTheme = useContext(ThemeContext);
   const parentBrand = useContext(BrandContext);
   const stableLabels = useShallowStable(labels);
+  const stableFormatters = useShallowStable(formatters);
 
   const resolved = useMemo<ResolvedMobileMeetTheme>(() => {
     const inherited = parentTheme ?? DEFAULT_RESOLVED_THEME;
@@ -561,9 +568,10 @@ export function MobileMeetThemeProvider({
       tokens: theme?.tokens ?? inherited.tokens,
       icons: theme?.icons ?? inherited.icons,
       labels: mergeMobileMeetLabels(baseLabels, stableLabels),
+      formatters: stableFormatters ?? inherited.formatters,
       rtl: rtl ?? theme?.rtl ?? inherited.rtl,
     };
-  }, [parentTheme, theme, stableLabels, rtl]);
+  }, [parentTheme, theme, stableLabels, stableFormatters, rtl]);
 
   const resolvedBrand = useShallowStable<MobileMeetBrandConfig>({
     ...parentBrand,

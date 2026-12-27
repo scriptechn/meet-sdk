@@ -44,6 +44,7 @@ export function useStageTiles(): readonly StageTile[] {
         isLocal: false,
         isScreenShare: true,
         paused: screen.paused || screen.producerPaused,
+        away: peer.away === true,
         score: consumerScores[screen.consumerId]?.score,
       });
     }
@@ -81,7 +82,8 @@ export function useStageTiles(): readonly StageTile[] {
         micMuted: !audio || audio.paused || audio.producerPaused,
         camOff: !video,
         paused: Boolean(video && (video.paused || video.producerPaused)),
-        isActiveSpeaker: activeSpeakerPeerId === peer.peerId,
+        away: peer.away === true,
+        isActiveSpeaker: activeSpeakerPeerId === peer.peerId && peer.away !== true,
         score:
           (video ? consumerScores[video.consumerId]?.score : undefined) ??
           (audio ? consumerScores[audio.consumerId]?.score : undefined),

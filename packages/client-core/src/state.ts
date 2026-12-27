@@ -8,6 +8,7 @@ import type {
   RecordingStatus,
   RecordingStopReason,
 } from '@scriptechn/meet-protocol';
+import type { AudioOnlyState } from './audio-only.js';
 import type { MediaStreamLike, MediaTrackLike } from './media-adapter.js';
 import {
   createInitialNetworkQuality,
@@ -75,6 +76,8 @@ export interface MeetingRecordingState {
   readonly consent?: RecordingConsentState;
   readonly stopReason?: RecordingStopReason;
   readonly failReason?: string;
+  /** The server records this room and only its end stops it: offer no stop control. */
+  readonly automatic?: boolean;
 }
 
 export type UploadStatus = 'pending' | 'uploading' | 'uploaded' | 'cancelled' | 'failed';
@@ -89,7 +92,10 @@ export interface FileUploadEntry {
   readonly progress: number;
   readonly loadedBytes: number;
   readonly status: UploadStatus;
+  /** Developer-facing English. For the person, use `failure` with your own words. */
   readonly error?: string;
+  /** What was thrown, e.g. an `UploadRejectedError` with the upload route's answer. */
+  readonly failure?: unknown;
   readonly cancel: () => void;
 }
 
@@ -127,6 +133,7 @@ export interface MeetClientState {
   readonly audioLevels: Readonly<Record<string, number>>;
   readonly consumerScores: Readonly<Record<string, ConsumerScore>>;
   readonly networkQuality: NetworkQualitySnapshot;
+  readonly audioOnly: AudioOnlyState;
   readonly recording: MeetingRecordingState;
   readonly messages: readonly ChatMessage[];
   readonly typingPeers: Readonly<Record<string, TypingPeerEntry>>;
@@ -178,6 +185,7 @@ export function createInitialMeetState(): MeetClientState {
     audioLevels: {},
     consumerScores: {},
     networkQuality: createInitialNetworkQuality(),
+    audioOnly: { active: false, reason: null },
     recording: {
       status: 'idle',
     },

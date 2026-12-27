@@ -243,6 +243,14 @@ export class RedisRoomStateStore implements RoomStateStore {
     await this.redis.eval(RELEASE_LOCK_LUA, 1, this.lockKey(lockKey), ownerToken);
   }
 
+  async touchPod(podId: string, ttlMs: number): Promise<void> {
+    await this.redis.set(this.k(`pod:${podId}`), '1', 'PX', ttlMs);
+  }
+
+  async isPodAlive(podId: string): Promise<boolean> {
+    return (await this.redis.get(this.k(`pod:${podId}`))) !== null;
+  }
+
   // --- Sessions ---
 
   async getSession(sessionId: string): Promise<SessionRecord | null> {
@@ -250,11 +258,16 @@ export class RedisRoomStateStore implements RoomStateStore {
     return this.parseJson<SessionRecord>(raw);
   }
 
-  async setSession(session: SessionRecord, ttlSeconds = DEFAULT_SESSION_TTL_SECONDS): Promise<void> {
+  async setSession(
+    session: SessionRecord,
+    ttlSeconds = DEFAULT_SESSION_TTL_SECONDS,
+    takesPlace = false,
+  ): Promise<void> {
     const pipeline = this.redis.pipeline();
     pipeline.set(this.sessionKey(session.sessionId), JSON.stringify(session), 'EX', ttlSeconds);
     const peerMapKey = this.peerSessionsKey(session.roomId);
-    pipeline.hset(peerMapKey, session.peerId, session.sessionId);
+    if (takesPlace) pipeline.hset(peerMapKey, session.peerId, session.sessionId);
+    else pipeline.hsetnx(peerMapKey, session.peerId, session.sessionId);
     pipeline.expire(peerMapKey, ttlSeconds);
     await pipeline.exec();
   }
@@ -562,7 +575,8 @@ export class RedisRoomStateStore implements RoomStateStore {
 
   private ensureSubscriber(): Redis {
     if (!this.subscriber) {
-      this.subscriber = this.redis.duplicate();
+      // The ready check would clash with subscribing right after connecting, and lose the subscription
+      this.subscriber = this.redis.duplicate({ enableReadyCheck: false });
       this.subscriber.on('message', (channel: string, raw: string) => {
         const handlers = this.channelHandlers.get(channel);
         if (!handlers || handlers.size === 0) return;
@@ -636,13 +650,8 @@ export class RedisRoomStateStore implements RoomStateStore {
       current.delete(handler);
       if (current.size === 0) {
         this.channelHandlers.delete(channel);
-        if (this.subscriber) {
-          try {
-            await this.subscriber.unsubscribe(channel);
-          } catch {
-            // Subscriber may already be closing
-          }
-        }
+        // Never waits: without Redis, this would not finish
+        void this.subscriber?.unsubscribe(channel).catch(() => {});
       }
     };
   }
@@ -746,14 +755,7 @@ export class RedisRoomStateStore implements RoomStateStore {
 
   async close(): Promise<void> {
     this.channelHandlers.clear();
-    if (this.subscriber) {
-      const sub = this.subscriber;
-      this.subscriber = undefined;
-      try {
-        await sub.quit();
-      } catch {
-        sub.disconnect();
-      }
-    }
+    this.subscriber?.disconnect();
+    this.subscriber = undefined;
   }
 }

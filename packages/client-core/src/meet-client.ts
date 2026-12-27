@@ -5,6 +5,7 @@ import {
   deriveSessionAesKey,
   encryptEnvelope,
   generateEcdhKeyPair,
+  type AudioOnlyReason,
   type ChatMessage,
   type ClientAction,
   type CreatedConsumerInfo,
@@ -20,8 +21,12 @@ import {
   type RecordingStatus,
   type RecordingStopReason,
   type RoomStateSnapshot,
+  type ProducerLossResult,
   type ServerEventName,
+  hasEnvelopeCrypto,
 } from '@scriptechn/meet-protocol';
+import { AudioOnlyPolicy, type AudioOnlyChange } from './audio-only.js';
+import { MeetClientError, asSdkOperation } from './errors.js';
 import {
   MeetChatClient,
   type ChatCryptoContext,
@@ -48,8 +53,11 @@ import {
   DEFAULT_NETWORK_POLL_INTERVAL_MS,
   NetworkAdaptationController,
   getDownlinkLayerCap,
+  setEncodingsActive,
+  shouldEncodingBeActive,
   type NetworkQualityLevel,
   type NetworkQualitySnapshot,
+  type NetworkSampleResult,
 } from './network-adaptation.js';
 import {
   MeetStateStore,
@@ -61,7 +69,9 @@ import {
   type StateListener,
 } from './state.js';
 import {
+  SESSION_REPLACED_CLOSE_CODE,
   WebSocketSignalingTransport,
+  type SignalingCloseInfo,
   type SignalingConnectionState,
   type SignalingTransport,
   type WebSocketSignalingTransportOptions,
@@ -122,6 +132,8 @@ export const DEFAULT_AUDIO_CODEC_OPTIONS: Readonly<ProducerCodecOptions> = {
   opusPtime: 20,
 };
 
+/** `endedReason` when the same participant joined from another device. */
+export const SESSION_REPLACED_REASON = 'replaced';
 export const DEFAULT_TYPING_PEER_EXPIRY_MS = 4_500;
 export const DEFAULT_TYPING_SEND_THROTTLE_MS = 2_000;
 export const PREFERRED_VIDEO_PEER_PRIORITY = 200;
@@ -165,7 +177,7 @@ export interface MeetClientOptions {
   screenShareEncodings?: readonly RtpEncodingParameters[];
   videoCodecOptions?: ProducerCodecOptions;
   audioCodecOptions?: ProducerCodecOptions;
-  /** Require ECDH + AES-256-GCM envelope encryption; throws ENCRYPTION_REQUIRED if crypto.subtle is unavailable (H14). */
+  /** Require ECDH + AES-256-GCM envelope encryption; throws ENCRYPTION_REQUIRED where the runtime has no WebCrypto (H14). */
   requireEncryption?: boolean;
   /** Sustained ICE 'disconnected' debounce before triggering ICE restart (default: 3_000ms). */
   iceDisconnectRestartDelayMs?: number;
@@ -185,11 +197,34 @@ export interface MeetClientOptions {
   enableEncryption?: boolean;
   /** Automatically consume existing and newly arriving remote producers (default: true). */
   autoConsume?: boolean;
+  /**
+   * Drops the call to audio only when the network stays poor (default: true). With
+   * `recover: 'auto'` (the default) video comes back by itself once the network carries it again;
+   * with `'manual'` it stays off until `setAudioOnly(false)`. `false` turns the switch off.
+   */
+  audioOnlyOnWeakNetwork?: boolean | { readonly recover?: 'auto' | 'manual' };
   /** Force WebRTC transports over TCP/TURN (default: false). */
   forceTcp?: boolean;
   /** Maximum number of chat messages retained in memory (ring buffer cap, default: 500). */
   maxMessages?: number;
+  /**
+   * The name to show for someone, for example in this viewer's language. It is used everywhere:
+   * tiles, lists, chat and typing. Return nothing to keep the name they joined with. Called again
+   * for each update, so keep it fast.
+   */
+  participantName?: (person: NamedPerson) => string | null | undefined;
 }
+
+export interface NamedPerson {
+  readonly peerId: string;
+  readonly participantId: string;
+  /** The name they joined with. */
+  readonly displayName: string;
+  readonly role?: string;
+}
+
+/** `client.on(AUDIO_ONLY_CHANGED_EVENT, (change: AudioOnlyChange) => …)` */
+export const AUDIO_ONLY_CHANGED_EVENT = 'audioOnly.changed';
 
 export interface JoinMeetingOptions {
   roomId: string;
@@ -240,7 +275,10 @@ export function unwrapIceParameters(response: unknown): IceParameters {
     current = (current as Record<string, unknown>).iceParameters;
   }
   if (!current || typeof current !== 'object') {
-    throw new Error('Invalid ICE parameters returned by media.restartIce');
+    throw new MeetClientError(
+      'INVALID_RESPONSE',
+      'Invalid ICE parameters returned by media.restartIce',
+    );
   }
   return current as IceParameters;
 }
@@ -258,10 +296,6 @@ function toParticipantMap(list: readonly ParticipantSnapshot[]): Record<string, 
     map[p.peerId] = p;
   }
   return map;
-}
-
-function hasWebCryptoSubtle(): boolean {
-  return Boolean(globalThis.crypto?.subtle);
 }
 
 function applyTrackContentHint(track: MediaTrackLike, hint: 'motion' | 'detail'): void {
@@ -346,6 +380,9 @@ function areAudioLevelsEqual(
   return countA === countB;
 }
 
+/** An answer later than this would hold up the measurement it belongs to. */
+const LOSS_ANSWER_TIMEOUT_MS = 1_500;
+
 interface TrackedConsumer {
   consumer: MediaConsumerLike;
   peerId: string;
@@ -360,6 +397,21 @@ interface PluginSubscription {
   handler: PluginMessageHandler;
 }
 
+/** One request to turn a device on. */
+interface SourceStart {
+  cancelled: boolean;
+  promise: Promise<void>;
+}
+
+function stopTrackQuietly(track: MediaTrackLike): void {
+  track.onended = null;
+  try {
+    track.stop();
+  } catch {
+    // Ignore stop errors
+  }
+}
+
 export class MeetClient {
   readonly store: MeetStateStore;
   private readonly transport: SignalingTransport;
@@ -367,6 +419,8 @@ export class MeetClient {
   private readonly mediaAdapter: MediaEngineAdapter;
   private readonly chatClient: MeetChatClient;
 
+  private readonly participantName: MeetClientOptions['participantName'];
+  private readonly startingSources = new Map<MediaSource, SourceStart>();
   private readonly enableSimulcast: boolean;
   private readonly simulcastEncodings: readonly RtpEncodingParameters[];
   private readonly screenShareEncodings: readonly RtpEncodingParameters[];
@@ -405,6 +459,7 @@ export class MeetClient {
 
   private readonly producersBySource = new Map<MediaSource, MediaProducerLike>();
   private readonly consumersById = new Map<string, TrackedConsumer>();
+  private canAskForLoss = true;
   private readonly consumerIdByProducerId = new Map<string, string>();
   private readonly pendingConsumeByProducerId = new Map<string, Promise<void>>();
   private readonly pendingConsumePeerByProducerId = new Map<string, string>();
@@ -422,6 +477,13 @@ export class MeetClient {
   private readonly viewportPausedConsumers = new Set<string>();
   private readonly lowDataPausedConsumers = new Set<string>();
   private lowDataMode = false;
+  /** Remote video is off: data saver, audio only, or both. */
+  private remoteVideoPaused = false;
+  private readonly audioOnlyPolicy: AudioOnlyPolicy | null;
+  /** What the server was last told, so a switch made while signaling was down is sent later. */
+  private reportedAudioOnly = false;
+  /** Pausing or resuming video couldn't be sent to the server: do it after the reconnect. */
+  private videoSyncPending = false;
   private preferredVideoPeerId: string | null = null;
   private readonly lastSentConsumerPriority = new Map<string, number>();
 
@@ -434,6 +496,7 @@ export class MeetClient {
 
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private failoverChain: Promise<void> = Promise.resolve();
+  private chatMissedSince: number | null = null;
   private resuming = false;
   private destroyed = false;
 
@@ -455,6 +518,7 @@ export class MeetClient {
     }
 
     this.mediaAdapter = options.mediaAdapter ?? createDefaultMediaEngineAdapter();
+    this.participantName = options.participantName;
     this.enableSimulcast = options.enableSimulcast ?? true;
     this.simulcastEncodings = options.simulcastEncodings ?? DEFAULT_SIMULCAST_ENCODINGS;
     this.screenShareEncodings = options.screenShareEncodings ?? DEFAULT_SCREEN_SHARE_ENCODINGS;
@@ -470,12 +534,22 @@ export class MeetClient {
     this.autoConsume = options.autoConsume ?? true;
     this.forceTcp = options.forceTcp ?? false;
 
+    const weakNetwork = options.audioOnlyOnWeakNetwork ?? true;
+    this.audioOnlyPolicy = weakNetwork
+      ? new AudioOnlyPolicy(weakNetwork === true ? 'auto' : weakNetwork.recover)
+      : null;
+
     this.store = new MeetStateStore(createInitialMeetState());
     this.networkAdaptation = new NetworkAdaptationController({
       pollIntervalMs: options.networkAdaptationPollIntervalMs ?? DEFAULT_NETWORK_POLL_INTERVAL_MS,
       getSendTransport: () => this.sendTransport,
       getRecvTransport: () => this.recvTransport,
-      getWebcamProducer: () => this.producersBySource.get('webcam') ?? null,
+      // While audio only its layers are ours: a change of level must not switch them back on
+      getWebcamProducer: () =>
+        this.isAudioOnly() ? null : (this.producersBySource.get('webcam') ?? null),
+      fetchLossAtServer: (ssrcs) => this.fetchLossAtServer(ssrcs),
+      isSendingVideo: () => this.isSendingVideo(),
+      onSample: (sample) => this.handleNetworkSample(sample),
       onSnapshotChange: (networkQuality) => {
         this.store.setState({ networkQuality });
       },
@@ -490,13 +564,20 @@ export class MeetClient {
       getRoomId: () => this.activeRoomId,
       uploader: options.fileUploader,
       maxMessages: options.maxMessages,
+      getSenderName: (message) =>
+        this.named({
+          peerId: message.senderPeerId,
+          participantId: message.senderParticipantId,
+          displayName: message.senderDisplayName,
+          role: this.store.getSnapshot().participants[message.senderPeerId]?.role,
+        }).displayName,
     });
 
     this.unsubTransportEvent = this.transport.onEvent((event, data) => {
       void this.handleServerEvent(event, data);
     });
-    this.unsubTransportState = this.transport.onStateChange((nextState) => {
-      void this.handleTransportStateChange(nextState);
+    this.unsubTransportState = this.transport.onStateChange((nextState, closeInfo) => {
+      void this.handleTransportStateChange(nextState, closeInfo);
     });
   }
 
@@ -548,8 +629,15 @@ export class MeetClient {
   }
 
   async join(options: JoinMeetingOptions): Promise<RoomStateSnapshot> {
+    return asSdkOperation(() => this.joinRoom(options));
+  }
+
+  private async joinRoom(options: JoinMeetingOptions): Promise<RoomStateSnapshot> {
     if (this.destroyed) {
-      throw new Error('Cannot join on a destroyed MeetClient instance');
+      throw new MeetClientError(
+        'CLIENT_DESTROYED',
+        'Cannot join on a destroyed MeetClient instance',
+      );
     }
     const currentConnState = this.store.getSnapshot().connectionState;
     if (
@@ -560,27 +648,38 @@ export class MeetClient {
       throw new MeetProtocolError('FORBIDDEN', `Already in state "${currentConnState}"`);
     }
 
-    if (this.requireEncryption && !hasWebCryptoSubtle()) {
+    if (this.requireEncryption && !hasEnvelopeCrypto()) {
       throw new MeetProtocolError(
         'ENCRYPTION_REQUIRED',
-        'WebCrypto crypto.subtle is required for encryption (on React Native, install react-native-quick-crypto)',
+        'This runtime has no WebCrypto. On React Native, call setupMeetEncryption() from @scriptechn/meet-react-native/encryption first.',
       );
     }
 
+    const sameRoom = this.activeRoomId === options.roomId;
     this.activeRoomId = options.roomId;
     this.activeToken = options.token;
+    this.resetAudioOnly();
 
+    // The people and the recording of the last call must not show while this one connects
     this.store.setState((prev) => ({
       ...prev,
       roomId: options.roomId,
+      sessionId: null,
+      me: null,
+      locked: false,
+      participants: {},
+      lobbyPeers: {},
+      recording: { status: 'idle' },
+      ...(sameRoom ? {} : { messages: [], uploads: {} }),
       connectionState: 'joining',
       error: null,
       endedReason: null,
     }));
 
+    let entered = false;
     try {
       const ecdh =
-        this.enableEncryption && hasWebCryptoSubtle() ? await generateEcdhKeyPair() : null;
+        this.enableEncryption && hasEnvelopeCrypto() ? await generateEcdhKeyPair() : null;
 
       await this.transport.connect();
 
@@ -590,6 +689,8 @@ export class MeetClient {
         ...(options.resumeSessionId ? { resumeSessionId: options.resumeSessionId } : {}),
         ...(ecdh ? { clientPublicKey: ecdh.publicKeyRaw } : {}),
       });
+      entered = true;
+      this.canAskForLoss = true;
 
       await this.setupSessionCrypto(ecdh?.privateKey ?? null, snapshot);
       this.applyRoomSnapshot(snapshot);
@@ -615,7 +716,17 @@ export class MeetClient {
 
       return snapshot;
     } catch (err) {
+      const current = this.store.getSnapshot();
+      if (current.connectionState === 'ended' && current.endedReason === SESSION_REPLACED_REASON) {
+        // Replaced mid-join: the pending request fails too, but the reason is already known
+        throw err;
+      }
       const errorState = this.normalizeError(err);
+      // Failing halfway (a refused camera, say) must not leave the microphone live behind a closed
+      // screen, nor the person in the room for the others
+      if (entered && this.store.getSnapshot().connectionState !== 'ended') {
+        await this.leave(errorState.code);
+      }
       this.store.setState({
         connectionState: 'ended',
         error: errorState,
@@ -626,7 +737,7 @@ export class MeetClient {
   }
 
   async performKeyExchange(): Promise<boolean> {
-    if (!hasWebCryptoSubtle() || !this.activeRoomId || !this.activeSessionId) {
+    if (!hasEnvelopeCrypto() || !this.activeRoomId || !this.activeSessionId) {
       return false;
     }
     const ecdh = await generateEcdhKeyPair();
@@ -656,6 +767,7 @@ export class MeetClient {
     this.detachNetworkObserver();
     this.networkAdaptation.reset(false);
     this.lowDataMode = false;
+    this.resetAudioOnly();
     this.preferredVideoPeerId = null;
     this.clearAllTypingPeers();
     this.lastSentTypingState = false;
@@ -778,6 +890,10 @@ export class MeetClient {
     for (const producer of this.producersBySource.values()) {
       if (!producer.closed && this.heldProducerIds.has(producer.id)) {
         producer.resume();
+        if (this.isAudioOnly() && producer.kind === 'video') {
+          tasks.push(this.silenceVideoProducer(producer));
+          continue;
+        }
         tasks.push(
           this.transport
             .request('media.resumeProducer', { producerId: producer.id })
@@ -813,6 +929,12 @@ export class MeetClient {
   // --- Local Media Controls ---
 
   async enableMic(constraints?: MediaTrackConstraints): Promise<void> {
+    return asSdkOperation(() =>
+      this.startSource('mic', (attempt) => this.startMic(attempt, constraints)),
+    );
+  }
+
+  private async startMic(attempt: SourceStart, constraints?: MediaTrackConstraints): Promise<void> {
     const existing = this.producersBySource.get('mic');
     if (existing && !existing.closed) {
       if (existing.paused) {
@@ -826,20 +948,21 @@ export class MeetClient {
       return;
     }
 
-    const sendTransport = this.requireSendTransport();
+    this.requireSendTransport();
     const stream = await this.mediaAdapter.getUserMedia({ audio: constraints ?? true });
     const track = stream.getAudioTracks()[0] ?? stream.getTracks()[0];
     if (!track) {
-      throw new Error('No audio track returned by getUserMedia');
+      throw new MeetClientError('MEDIA_UNAVAILABLE', 'No audio track returned by getUserMedia');
     }
 
-    const producer = await sendTransport.produce({
+    const producer = await this.sendCapturedTrack(attempt, {
       track,
       encodings: DEFAULT_AUDIO_ENCODINGS.map((e) => ({ ...e })),
       codecOptions: this.audioCodecOptions,
       stopTracks: false,
       appData: { source: 'mic' satisfies MediaSource },
     });
+    if (!producer) return;
 
     this.registerLocalProducer('mic', producer, track);
     this.store.setState((prev) => ({
@@ -884,17 +1007,27 @@ export class MeetClient {
   }
 
   async enableCam(constraints?: MediaTrackConstraints): Promise<void> {
+    return asSdkOperation(() =>
+      this.startSource('webcam', (attempt) => this.startCam(attempt, constraints)),
+    );
+  }
+
+  private async startCam(attempt: SourceStart, constraints?: MediaTrackConstraints): Promise<void> {
     const existing = this.producersBySource.get('webcam');
     if (existing && !existing.closed) {
       if (existing.paused) {
         existing.resume();
-        await this.transport.request('media.resumeProducer', { producerId: existing.id });
+        if (this.isAudioOnly()) {
+          await this.silenceVideoProducer(existing);
+        } else {
+          await this.transport.request('media.resumeProducer', { producerId: existing.id });
+        }
       }
       this.store.setState({ camOff: false });
       return;
     }
 
-    const sendTransport = this.requireSendTransport();
+    this.requireSendTransport();
     const videoConstraints: MediaTrackConstraints = constraints ?? {
       width: { ideal: 1280, max: 1280 },
       height: { ideal: 720, max: 720 },
@@ -903,24 +1036,30 @@ export class MeetClient {
     const stream = await this.mediaAdapter.getUserMedia({ video: videoConstraints });
     const track = stream.getVideoTracks()[0] ?? stream.getTracks()[0];
     if (!track) {
-      throw new Error('No video track returned by getUserMedia');
+      throw new MeetClientError('MEDIA_UNAVAILABLE', 'No video track returned by getUserMedia');
     }
 
     applyTrackContentHint(track, 'motion');
 
-    const producer = await sendTransport.produce({
-      track,
-      encodings: this.enableSimulcast ? [...this.simulcastEncodings] : undefined,
-      codecOptions: this.videoCodecOptions,
-      stopTracks: false,
-      appData: { source: 'webcam' satisfies MediaSource },
-    });
-
-    await applySenderDegradationPreference(producer, 'maintain-framerate');
-    await this.networkAdaptation.syncWebcamProducer(producer);
+    const producer = await this.sendCapturedTrack(
+      attempt,
+      {
+        track,
+        encodings: this.enableSimulcast ? [...this.simulcastEncodings] : undefined,
+        codecOptions: this.videoCodecOptions,
+        stopTracks: false,
+        appData: { source: 'webcam' satisfies MediaSource },
+      },
+      async (created) => {
+        await applySenderDegradationPreference(created, 'maintain-framerate');
+        await this.networkAdaptation.syncWebcamProducer(created);
+      },
+    );
+    if (!producer) return;
 
     const cachedStream = this.mediaAdapter.createMediaStream([track]);
     this.registerLocalProducer('webcam', producer, track);
+    if (this.isAudioOnly()) await this.silenceVideoProducer(producer);
     this.store.setState((prev) => ({
       ...prev,
       localTracks: { ...prev.localTracks, webcam: track },
@@ -949,46 +1088,81 @@ export class MeetClient {
   }
 
   async startScreenShare(constraints?: MediaStreamConstraints | Record<string, unknown>): Promise<void> {
+    return asSdkOperation(() =>
+      this.startSource('screen', (attempt) => this.captureScreen(attempt, constraints)),
+    );
+  }
+
+  private async captureScreen(
+    attempt: SourceStart,
+    constraints?: MediaStreamConstraints | Record<string, unknown>,
+  ): Promise<void> {
     if (!this.mediaAdapter.getDisplayMedia) {
-      throw new Error('Screen sharing is not supported by the current MediaEngineAdapter');
+      throw new MeetClientError(
+        'SCREEN_SHARE_UNSUPPORTED',
+        'Screen sharing is not supported by the current MediaEngineAdapter',
+      );
     }
     if (this.producersBySource.has('screen')) {
       return;
     }
 
-    const sendTransport = this.requireSendTransport();
+    this.requireSendTransport();
     const stream = await this.mediaAdapter.getDisplayMedia(constraints ?? { video: true, audio: false });
     const videoTrack = stream.getVideoTracks()[0] ?? stream.getTracks().find((t) => t.kind === 'video');
     if (!videoTrack) {
-      throw new Error('No video track returned by getDisplayMedia');
+      throw new MeetClientError('MEDIA_UNAVAILABLE', 'No video track returned by getDisplayMedia');
     }
 
     applyTrackContentHint(videoTrack, 'detail');
 
-    const videoProducer = await sendTransport.produce({
-      track: videoTrack,
-      encodings: [...this.screenShareEncodings],
-      codecOptions: this.videoCodecOptions,
-      stopTracks: false,
-      appData: { source: 'screen' satisfies MediaSource },
-    });
+    const audioTrack = stream.getAudioTracks()[0] ?? null;
+    let videoProducer: MediaProducerLike | null;
+    try {
+      videoProducer = await this.sendCapturedTrack(
+        attempt,
+        {
+          track: videoTrack,
+          encodings: [...this.screenShareEncodings],
+          codecOptions: this.videoCodecOptions,
+          stopTracks: false,
+          appData: { source: 'screen' satisfies MediaSource },
+        },
+        (created) => applySenderDegradationPreference(created, 'maintain-resolution'),
+      );
+    } catch (err) {
+      if (audioTrack) stopTrackQuietly(audioTrack);
+      throw err;
+    }
+    if (!videoProducer) {
+      if (audioTrack) stopTrackQuietly(audioTrack);
+      return;
+    }
 
-    await applySenderDegradationPreference(videoProducer, 'maintain-resolution');
+    if (audioTrack) {
+      let audioProducer: MediaProducerLike | null;
+      try {
+        audioProducer = await this.sendCapturedTrack(attempt, {
+          track: audioTrack,
+          codecOptions: this.audioCodecOptions,
+          stopTracks: false,
+          appData: { source: 'screen-audio' satisfies MediaSource },
+        });
+      } catch (err) {
+        this.discardCapture(videoTrack, videoProducer);
+        throw err;
+      }
+      if (!audioProducer) {
+        this.discardCapture(videoTrack, videoProducer);
+        return;
+      }
+      this.registerLocalProducer('screen-audio', audioProducer, audioTrack);
+    }
 
     this.registerLocalProducer('screen', videoProducer, videoTrack, () => {
       void this.stopScreenShare();
     });
-
-    const audioTrack = stream.getAudioTracks()[0] ?? null;
-    if (audioTrack) {
-      const audioProducer = await sendTransport.produce({
-        track: audioTrack,
-        codecOptions: this.audioCodecOptions,
-        stopTracks: false,
-        appData: { source: 'screen-audio' satisfies MediaSource },
-      });
-      this.registerLocalProducer('screen-audio', audioProducer, audioTrack);
-    }
+    if (this.isAudioOnly()) await this.silenceVideoProducer(videoProducer);
 
     const cachedStream = this.mediaAdapter.createMediaStream([videoTrack]);
     this.store.setState((prev) => ({
@@ -1140,6 +1314,244 @@ export class MeetClient {
     }
     this.lowDataMode = enabled;
     this.networkAdaptation.setLowDataMode(enabled);
+    await this.applyRemoteVideoPaused();
+  }
+
+  // --- Audio Only ---
+
+  /**
+   * Stops sending and receiving video and keeps the audio, or brings video back. The camera stays
+   * on and ready, so the person still sees themselves and video returns at once.
+   *
+   * The SDK switches by itself on a weak network (see `audioOnlyOnWeakNetwork`). Turning audio only
+   * off here overrules that for a minute; turning it on keeps it on until it is turned off here.
+   */
+  async setAudioOnly(enabled: boolean): Promise<void> {
+    if (enabled) {
+      this.audioOnlyPolicy?.reset();
+    } else {
+      this.audioOnlyPolicy?.overrideToVideo();
+    }
+    const { audioOnly } = this.store.getSnapshot();
+    if (audioOnly.active === enabled) {
+      if (enabled && audioOnly.reason !== 'user') {
+        this.store.setState({ audioOnly: { active: true, reason: 'user' } });
+      }
+      return;
+    }
+    await this.switchAudioOnly(enabled, 'user');
+  }
+
+  private isAudioOnly(): boolean {
+    return this.store.getSnapshot().audioOnly.active;
+  }
+
+  private async fetchLossAtServer(ssrcs: readonly number[]): Promise<Map<number, number>> {
+    const producerIdBySsrc = new Map<number, string>();
+    const streams = [
+      ...[...this.producersBySource.values()].map((p) => ({ producerId: p.id, stream: p })),
+      ...[...this.consumersById.values()].map((c) => ({
+        producerId: c.producerId,
+        stream: c.consumer,
+      })),
+    ];
+    for (const { producerId, stream } of streams) {
+      for (const { ssrc } of stream.rtpParameters?.encodings ?? []) {
+        if (ssrc !== undefined && ssrcs.includes(ssrc)) producerIdBySsrc.set(ssrc, producerId);
+      }
+    }
+    const answers = new Map<number, number>();
+    if (producerIdBySsrc.size === 0 || !this.canAskForLoss || this.transport.state !== 'connected') {
+      return answers;
+    }
+    try {
+      const { loss } = await this.transport.request<ProducerLossResult>(
+        'media.getProducerLoss',
+        { producerIds: [...new Set(producerIdBySsrc.values())].slice(0, 32) },
+        LOSS_ANSWER_TIMEOUT_MS,
+      );
+      for (const [ssrc, producerId] of producerIdBySsrc) {
+        const pct = loss?.[producerId];
+        if (typeof pct === 'number') answers.set(ssrc, pct);
+      }
+    } catch (err) {
+      // A server too old to know the action. Every other failure may pass
+      if (err instanceof MeetProtocolError && err.code === 'UNKNOWN_ACTION') this.canAskForLoss = false;
+    }
+    return answers;
+  }
+
+  private localVideoProducers(): MediaProducerLike[] {
+    return (['webcam', 'screen'] as const)
+      .map((source) => this.producersBySource.get(source))
+      .filter((p): p is MediaProducerLike => p !== undefined && !p.closed);
+  }
+
+  private isSendingVideo(): boolean {
+    if (this.isAudioOnly() && !this.audioOnlyPolicy?.isProbing) return false;
+    return this.localVideoProducers().some((p) => !p.paused);
+  }
+
+  private handleNetworkSample(sample: NetworkSampleResult): void {
+    const policy = this.audioOnlyPolicy;
+    const { connectionState, audioOnly } = this.store.getSnapshot();
+    if (!policy || audioOnly.reason === 'user') return;
+    // On hold nothing flows, so there is nothing to judge
+    if (connectionState !== 'connected' && connectionState !== 'reconnecting') return;
+    // Without signaling the server can't be asked to let video through for a probe
+    if (audioOnly.active && !policy.isProbing && this.transport.state !== 'connected') return;
+
+    const action = policy.tick({ ...sample, hasVideo: this.hasFlowingVideo() });
+    if (action === 'enter') {
+      void this.switchAudioOnly(true, 'network');
+    } else if (action === 'exit') {
+      void this.switchAudioOnly(false, 'network');
+    } else if (action === 'probe') {
+      void this.probeVideo(true);
+    } else if (action === 'abandon') {
+      void this.probeVideo(false);
+    } else if (action === 'widen') {
+      void this.setWebcamLayersForLevel('constrained');
+    }
+  }
+
+  private hasFlowingVideo(): boolean {
+    if (this.isSendingVideo()) return true;
+    for (const { kind, consumer } of this.consumersById.values()) {
+      if (kind === 'video' && !consumer.closed && !consumer.paused) return true;
+    }
+    return false;
+  }
+
+  private async switchAudioOnly(active: boolean, reason: AudioOnlyReason): Promise<void> {
+    if (this.transport.state !== 'connected') this.videoSyncPending = true;
+    this.store.setState({ audioOnly: { active, reason: active ? reason : null } });
+    if (active) this.forgetVideoScores();
+    const change: AudioOnlyChange = { audioOnly: active, reason };
+    this.emitClientEvent(AUDIO_ONLY_CHANGED_EVENT, change);
+    await Promise.all([
+      this.applyRemoteVideoPaused(),
+      ...this.localVideoProducers().map((p) =>
+        active ? this.silenceVideoProducer(p) : this.restoreVideoProducer(p),
+      ),
+      this.reportAudioOnly(reason),
+    ]);
+  }
+
+  /** Lets video flow, unseen on either side, to find out whether the network carries it again. */
+  private async probeVideo(on: boolean): Promise<void> {
+    const tasks: Promise<unknown>[] = [
+      on ? this.setWebcamLayersForLevel('constrained') : this.stopWebcamLayers(),
+    ];
+    for (const { kind, consumer } of this.consumersById.values()) {
+      const cid = consumer.id;
+      if (kind !== 'video' || consumer.closed || !this.lowDataPausedConsumers.has(cid)) continue;
+      // Data saver, or a tile out of view: this video wouldn't come back anyway
+      if (this.lowDataMode || this.viewportPausedConsumers.has(cid)) continue;
+      if (on) this.sendPreferredLayersIfChanged(cid, 0, 1, true);
+      tasks.push(
+        this.transport
+          .request(on ? 'media.resumeConsumer' : 'media.pauseConsumer', { consumerId: cid })
+          .catch(() => undefined),
+      );
+    }
+    if (!on) this.forgetVideoScores();
+    await Promise.all(tasks);
+  }
+
+  private forgetVideoScores(): void {
+    const videoIds = [...this.consumersById.values()]
+      .filter((tracked) => tracked.kind === 'video')
+      .map((tracked) => tracked.consumer.id);
+    this.networkAdaptation.forgetVideoScores(videoIds);
+  }
+
+  private async setWebcamLayersForLevel(level: NetworkQualityLevel): Promise<void> {
+    const webcam = this.producersBySource.get('webcam');
+    if (!webcam || webcam.closed || webcam.paused) return;
+    await setEncodingsActive(webcam, (enc, idx) => shouldEncodingBeActive(enc, idx, level));
+  }
+
+  private async stopWebcamLayers(): Promise<void> {
+    const webcam = this.producersBySource.get('webcam');
+    if (webcam) await setEncodingsActive(webcam, () => false);
+  }
+
+  /** Stops the packets but not the capture, so the person keeps their own preview. */
+  private async silenceVideoProducer(producer: MediaProducerLike): Promise<void> {
+    const stopped = await setEncodingsActive(producer, () => false);
+    // Turned back on while that ran
+    if (!this.isAudioOnly()) return this.restoreVideoProducer(producer);
+    if (!stopped) producer.pause();
+    await this.transport
+      .request('media.pauseProducer', { producerId: producer.id })
+      .catch(() => undefined);
+  }
+
+  private async restoreVideoProducer(producer: MediaProducerLike): Promise<void> {
+    // On hold it stays paused; taking the call off hold resumes it
+    const held = this.heldProducerIds.has(producer.id);
+    if (producer === this.producersBySource.get('webcam')) {
+      await this.networkAdaptation.syncWebcamProducer(producer);
+    } else {
+      await setEncodingsActive(producer, () => true);
+    }
+    if (held || producer.closed || this.isAudioOnly()) return;
+    if (producer.paused) producer.resume();
+    await this.transport
+      .request('media.resumeProducer', { producerId: producer.id })
+      .catch(() => undefined);
+  }
+
+  private async reportAudioOnly(reason: AudioOnlyReason): Promise<void> {
+    const audioOnly = this.isAudioOnly();
+    if (audioOnly === this.reportedAudioOnly || this.transport.state !== 'connected') return;
+    this.reportedAudioOnly = audioOnly;
+    try {
+      await this.transport.request('media.setAudioOnly', { audioOnly, reason });
+    } catch (err) {
+      // An answer, even a refusal from a server too old to know the action, is final
+      if (!(err instanceof MeetProtocolError)) this.reportedAudioOnly = !audioOnly;
+    }
+  }
+
+  /** Repeats to the server what it missed while signaling was down. */
+  private async syncVideoAfterReconnect(): Promise<void> {
+    const { audioOnly } = this.store.getSnapshot();
+    if (this.videoSyncPending) {
+      this.videoSyncPending = false;
+      const tasks: Promise<unknown>[] = this.localVideoProducers().map((p) =>
+        audioOnly.active ? this.silenceVideoProducer(p) : this.restoreVideoProducer(p),
+      );
+      for (const { kind, consumer } of this.consumersById.values()) {
+        if (kind !== 'video' || consumer.closed) continue;
+        tasks.push(
+          this.transport
+            .request(consumer.paused ? 'media.pauseConsumer' : 'media.resumeConsumer', {
+              consumerId: consumer.id,
+            })
+            .catch(() => undefined),
+        );
+      }
+      await Promise.all(tasks);
+    }
+    await this.reportAudioOnly(audioOnly.reason ?? 'network');
+  }
+
+  private resetAudioOnly(): void {
+    this.audioOnlyPolicy?.reset();
+    this.remoteVideoPaused = this.lowDataMode;
+    this.reportedAudioOnly = false;
+    this.videoSyncPending = false;
+    this.store.setState((prev) =>
+      prev.audioOnly.active ? { ...prev, audioOnly: { active: false, reason: null } } : prev,
+    );
+  }
+
+  private async applyRemoteVideoPaused(): Promise<void> {
+    const enabled = this.lowDataMode || this.isAudioOnly();
+    if (this.remoteVideoPaused === enabled) return;
+    this.remoteVideoPaused = enabled;
 
     const isHeld = this.store.getSnapshot().connectionState === 'held';
     const tasks: Promise<unknown>[] = [];
@@ -1273,6 +1685,11 @@ export class MeetClient {
 
   uploadFile(file: UploadInput, options?: UploadFileOptions): UploadHandle {
     return this.chatClient.uploadFile(file, options);
+  }
+
+  /** Takes a file off `state.uploads`, for example a failed one. One still being sent is cancelled. */
+  dismissUpload(uploadId: string): void {
+    this.chatClient.dismissUpload(uploadId);
   }
 
   async sendChatMessage(options: SendChatMessageOptions): Promise<ChatMessage | undefined> {
@@ -1437,7 +1854,7 @@ export class MeetClient {
     privateKey: CryptoKey | null,
     snapshot: RoomStateSnapshot,
   ): Promise<void> {
-    if (privateKey && snapshot.serverPublicKey && hasWebCryptoSubtle()) {
+    if (privateKey && snapshot.serverPublicKey && hasEnvelopeCrypto()) {
       const salt = `${snapshot.roomId}:${snapshot.sessionId}`;
       this.sessionAesKey = await deriveSessionAesKey({
         privateKey,
@@ -1453,26 +1870,40 @@ export class MeetClient {
     }
   }
 
+  /** The person as this viewer sees them. */
+  private named<T extends NamedPerson>(person: T): T {
+    if (!this.participantName || !person?.peerId) return person;
+    let name: string | null | undefined;
+    try {
+      name = this.participantName(person);
+    } catch {
+      // A mistake in the host's lookup must not break the call
+    }
+    return name && name !== person.displayName ? { ...person, displayName: name } : person;
+  }
+
   private applyRoomSnapshot(snapshot: RoomStateSnapshot): void {
     this.activeRoomId = snapshot.roomId;
     this.activeSessionId = snapshot.sessionId;
     this.iceServers = [...snapshot.iceServers];
 
-    const participants = toParticipantMap(snapshot.participants);
-    participants[snapshot.me.peerId] = snapshot.me;
+    const me = this.named(snapshot.me);
+    const participants = toParticipantMap(snapshot.participants.map((peer) => this.named(peer)));
+    participants[me.peerId] = me;
 
     this.store.setState((prev) => ({
       ...prev,
       roomId: snapshot.roomId,
       sessionId: snapshot.sessionId,
       locked: snapshot.locked,
-      me: snapshot.me,
+      me,
       participants,
-      lobbyPeers: toParticipantMap(snapshot.lobbyPeers),
+      lobbyPeers: toParticipantMap(snapshot.lobbyPeers.map((peer) => this.named(peer))),
       recording: {
         status: snapshot.recording.status,
         recordingId: snapshot.recording.recordingId,
         consent: snapshot.recording.consent,
+        ...(snapshot.recording.automatic ? { automatic: true } : {}),
       },
     }));
   }
@@ -1685,7 +2116,10 @@ export class MeetClient {
             .then((res) => {
               const id = res.producerId ?? res.id;
               if (!id) {
-                throw new Error('Server media.produce response missing producerId');
+                throw new MeetClientError(
+                  'INVALID_RESPONSE',
+                  'Server media.produce response missing producerId',
+                );
               }
               callback({ id });
             })
@@ -1839,7 +2273,7 @@ export class MeetClient {
         }
 
         const isHeld = this.store.getSnapshot().connectionState === 'held';
-        const isLowDataVideo = this.lowDataMode && info.kind === 'video';
+        const isLowDataVideo = this.remoteVideoPaused && info.kind === 'video';
         if (isHeld) {
           consumer.pause();
           this.heldConsumerIds.add(consumer.id);
@@ -2028,6 +2462,73 @@ export class MeetClient {
     });
   }
 
+  /**
+   * Turns a source on once at a time: a second request joins the one still running. Turning the
+   * source off or leaving meanwhile cancels it, and whatever it captured is released.
+   */
+  private startSource(
+    source: MediaSource,
+    start: (attempt: SourceStart) => Promise<void>,
+  ): Promise<void> {
+    const running = this.startingSources.get(source);
+    if (running && !running.cancelled) return running.promise;
+
+    const attempt: SourceStart = { cancelled: false, promise: Promise.resolve() };
+    this.startingSources.set(source, attempt);
+    attempt.promise = start(attempt).finally(() => {
+      if (this.startingSources.get(source) === attempt) this.startingSources.delete(source);
+    });
+    return attempt.promise;
+  }
+
+  /**
+   * Sends a track that was just captured. When that fails, or the call ended meanwhile, the device
+   * is released and the error thrown. Returns `null` when the source was turned off meanwhile.
+   */
+  private async sendCapturedTrack(
+    attempt: SourceStart,
+    options: Parameters<MediaTransportLike['produce']>[0] & { track: MediaTrackLike },
+    prepare?: (producer: MediaProducerLike) => Promise<unknown>,
+  ): Promise<MediaProducerLike | null> {
+    let producer: MediaProducerLike | null = null;
+    try {
+      // The call may be moving to another media server right now
+      await this.mediaInitPromise?.catch(() => undefined);
+      if (!attempt.cancelled) {
+        const sendTransport = this.requireSendTransport();
+        producer = await sendTransport.produce(options);
+        await prepare?.(producer);
+        if (!attempt.cancelled) {
+          if (this.requireSendTransport() !== sendTransport || producer.closed) {
+            throw new MeetClientError('MEDIA_UNAVAILABLE', 'The media connection changed while the device was starting');
+          }
+          return producer;
+        }
+      }
+    } catch (err) {
+      this.discardCapture(options.track, producer);
+      if (attempt.cancelled) return null;
+      throw err;
+    }
+    this.discardCapture(options.track, producer);
+    return null;
+  }
+
+  private discardCapture(track: MediaTrackLike, producer: MediaProducerLike | null): void {
+    stopTrackQuietly(track);
+    if (!producer) return;
+    try {
+      if (!producer.closed) producer.close();
+    } catch {
+      // Ignore close errors
+    }
+    if (this.transport.state === 'connected') {
+      void this.transport
+        .request('media.closeProducer', { producerId: producer.id })
+        .catch(() => undefined);
+    }
+  }
+
   private registerLocalProducer(
     source: MediaSource,
     producer: MediaProducerLike,
@@ -2044,6 +2545,9 @@ export class MeetClient {
   }
 
   private async closeLocalSource(source: MediaSource, stopTrack: boolean): Promise<void> {
+    const starting = this.startingSources.get(source);
+    if (starting) starting.cancelled = true;
+
     const producer = this.producersBySource.get(source);
     if (producer) {
       this.producersBySource.delete(source);
@@ -2085,7 +2589,10 @@ export class MeetClient {
 
   private requireSendTransport(): MediaTransportLike {
     if (!this.sendTransport || this.sendTransport.closed) {
-      throw new Error('Send transport is not initialized. Join the meeting first.');
+      throw new MeetClientError(
+        'NOT_JOINED',
+        'Send transport is not initialized. Join the meeting first.',
+      );
     }
     return this.sendTransport;
   }
@@ -2124,6 +2631,7 @@ export class MeetClient {
     this.producersBySource.clear();
 
     if (stopLocalTracks) {
+      for (const starting of this.startingSources.values()) starting.cancelled = true;
       const tracks = this.store.getSnapshot().localTracks;
       for (const track of [tracks.mic, tracks.webcam, tracks.screen, tracks.screenAudio]) {
         if (track) {
@@ -2170,6 +2678,12 @@ export class MeetClient {
     }
     this.recvTransport = null;
     this.device = null;
+
+    if (stopLocalTracks) {
+      void Promise.resolve()
+        .then(() => this.mediaAdapter.releaseAudioSession?.())
+        .catch(() => undefined);
+    }
   }
 
   // --- Media Worker Failover Recovery ---
@@ -2270,6 +2784,8 @@ export class MeetClient {
           await this.transport
             .request('media.pauseProducer', { producerId: producer.id })
             .catch(() => undefined);
+        } else if (this.isAudioOnly()) {
+          await this.silenceVideoProducer(producer);
         }
       }
 
@@ -2291,6 +2807,8 @@ export class MeetClient {
           await this.transport
             .request('media.pauseProducer', { producerId: producer.id })
             .catch(() => undefined);
+        } else if (this.isAudioOnly()) {
+          await this.silenceVideoProducer(producer);
         }
       }
 
@@ -2317,11 +2835,26 @@ export class MeetClient {
 
   // --- Signaling Transport Reconnect & Session Resume ---
 
-  private async handleTransportStateChange(nextState: SignalingConnectionState): Promise<void> {
+  private async handleTransportStateChange(
+    nextState: SignalingConnectionState,
+    closeInfo?: SignalingCloseInfo,
+  ): Promise<void> {
     if (this.destroyed) {
       return;
     }
     const connState = this.store.getSnapshot().connectionState;
+
+    // The same participant joined from another device: end here instead of waiting forever
+    if (
+      nextState === 'closed' &&
+      closeInfo?.code === SESSION_REPLACED_CLOSE_CODE &&
+      connState !== 'ended' &&
+      connState !== 'idle' &&
+      connState !== 'prejoin'
+    ) {
+      await this.leave(SESSION_REPLACED_REASON);
+      return;
+    }
 
     if (nextState === 'reconnecting') {
       if (connState === 'connected' || connState === 'lobby' || connState === 'held') {
@@ -2359,10 +2892,12 @@ export class MeetClient {
       return;
     }
     this.resuming = true;
+    // Taken before anything new arrives. An earlier catch-up that failed keeps its older start.
+    this.chatMissedSince ??= this.newestChatTime();
 
     try {
       const ecdh =
-        this.enableEncryption && hasWebCryptoSubtle() ? await generateEcdhKeyPair() : null;
+        this.enableEncryption && hasEnvelopeCrypto() ? await generateEcdhKeyPair() : null;
 
       const snapshot = await this.transport.request<RoomStateSnapshot>('session.resume', {
         roomId: this.activeRoomId,
@@ -2424,7 +2959,17 @@ export class MeetClient {
         this.stateBeforeReconnect === 'held' ? 'held' : 'connected';
       this.store.setState({ connectionState: restoredState, error: null });
       this.networkAdaptation.start();
+      void this.catchUpOnChat();
+      await this.syncVideoAfterReconnect();
     } catch (err) {
+      if (this.store.getSnapshot().connectionState === 'ended') {
+        // Already ended (left or replaced) while the resume was in flight: keep that reason
+        return;
+      }
+      if (err instanceof MeetProtocolError && err.details?.reason === 'session_replaced') {
+        await this.leave(SESSION_REPLACED_REASON);
+        return;
+      }
       const errorState = this.normalizeError(err);
       this.stopHeartbeat();
       this.detachNetworkObserver();
@@ -2439,6 +2984,27 @@ export class MeetClient {
       });
     } finally {
       this.resuming = false;
+    }
+  }
+
+  /** Server time from which this client can have missed messages if its line drops now. */
+  private newestChatTime(): number | null {
+    const { messages, me } = this.store.getSnapshot();
+    const newest = messages[messages.length - 1]?.createdAt ?? 0;
+    // Without `me` nobody was let in yet, so there was no chat to miss
+    return me ? Math.max(newest, me.joinedAt) : null;
+  }
+
+  /** Adds the messages sent while the line was down, and announces them like any other message. */
+  private async catchUpOnChat(): Promise<void> {
+    const since = this.chatMissedSince;
+    if (since === null) return;
+    try {
+      const missed = await this.chatClient.loadMissedMessages(since);
+      if (this.chatMissedSince === since) this.chatMissedSince = null;
+      for (const message of missed) this.emitClientEvent('chat.message', message);
+    } catch {
+      // No history available, or the line dropped again: the next reconnect asks from the same time
     }
   }
 
@@ -2498,7 +3064,9 @@ export class MeetClient {
       }
 
       case 'peer.joined': {
-        const peer = (payload.peer ?? payload.participant ?? payload) as ParticipantSnapshot;
+        const peer = this.named(
+          (payload.peer ?? payload.participant ?? payload) as ParticipantSnapshot,
+        );
         if (peer?.peerId) {
           this.store.setState((prev) => {
             const { [peer.peerId]: _removedLobby, ...lobbyPeers } = prev.lobbyPeers;
@@ -2561,7 +3129,9 @@ export class MeetClient {
       }
 
       case 'peer.updated': {
-        const peer = (payload.peer ?? payload.participant ?? payload) as ParticipantSnapshot;
+        const peer = this.named(
+          (payload.peer ?? payload.participant ?? payload) as ParticipantSnapshot,
+        );
         if (peer?.peerId) {
           this.store.setState((prev) => ({
             ...prev,
@@ -2574,7 +3144,9 @@ export class MeetClient {
       }
 
       case 'lobby.peerWaiting': {
-        const peer = (payload.peer ?? payload.participant ?? payload) as ParticipantSnapshot;
+        const peer = this.named(
+          (payload.peer ?? payload.participant ?? payload) as ParticipantSnapshot,
+        );
         if (peer?.peerId) {
           this.store.setState((prev) => ({
             ...prev,
@@ -2616,7 +3188,8 @@ export class MeetClient {
             this.store.setState({ connectionState: 'connected' });
           }
         } else if (admittedPeerId) {
-          const participant = payload.participant as ParticipantSnapshot | undefined;
+          const admitted = payload.participant as ParticipantSnapshot | undefined;
+          const participant = admitted && this.named(admitted);
           this.store.setState((prev) => {
             const { [admittedPeerId]: _removed, ...lobbyPeers } = prev.lobbyPeers;
             return {
@@ -2628,6 +3201,17 @@ export class MeetClient {
             };
           });
         }
+        this.emitClientEvent(event, data);
+        return;
+      }
+
+      case 'lobby.peerLeft': {
+        const leftPeerId = String(payload.peerId ?? '');
+        this.store.setState((prev) => {
+          if (!(leftPeerId in prev.lobbyPeers)) return prev;
+          const { [leftPeerId]: _left, ...lobbyPeers } = prev.lobbyPeers;
+          return { ...prev, lobbyPeers };
+        });
         this.emitClientEvent(event, data);
         return;
       }
@@ -2932,9 +3516,10 @@ export class MeetClient {
         if (peerId && peerId !== myPeerId) {
           if (isTyping) {
             const displayName =
-              typeof payload.displayName === 'string' && payload.displayName
+              this.store.getSnapshot().participants[peerId]?.displayName ??
+              (typeof payload.displayName === 'string' && payload.displayName
                 ? payload.displayName
-                : (this.store.getSnapshot().participants[peerId]?.displayName ?? peerId);
+                : peerId);
             const updatedAt =
               typeof payload.timestamp === 'number' && Number.isFinite(payload.timestamp)
                 ? payload.timestamp
@@ -2974,10 +3559,19 @@ export class MeetClient {
       }
 
       case 'recording.statusChanged': {
+        const consent = payload.consent as RecordingConsentState | undefined;
         this.store.setState((prev) => ({
           ...prev,
           recording: {
-            status: (payload.status as RecordingStatus | undefined) ?? prev.recording.status,
+            // Another person's answer, while this one was asked too and hasn't answered
+            status:
+              payload.status === 'recording' &&
+              prev.recording.status === 'consent_pending' &&
+              consent?.required &&
+              consent.recordingId === prev.recording.recordingId &&
+              !consent.responses[prev.me?.peerId ?? '']
+                ? 'consent_pending'
+                : ((payload.status as RecordingStatus | undefined) ?? prev.recording.status),
             recordingId: (payload.recordingId as string | undefined) ?? prev.recording.recordingId,
             consent:
               'consent' in payload
@@ -2985,6 +3579,8 @@ export class MeetClient {
                 : prev.recording.consent,
             stopReason: payload.stopReason as RecordingStopReason | undefined,
             failReason: (payload.failReason ?? payload.error) as string | undefined,
+            // Once the server records a room it keeps doing so, whatever happens to one recording
+            ...(payload.automatic === true || prev.recording.automatic ? { automatic: true } : {}),
           },
         }));
         this.emitClientEvent(event, data);
@@ -3011,7 +3607,10 @@ export class MeetClient {
       }
       const cryptoCtx = this.getCryptoContext();
       if (!cryptoCtx) {
-        throw new Error('Received encrypted plugin message without an active session key');
+        throw new MeetClientError(
+          'ENCRYPTION_KEY_MISSING',
+          'Received encrypted plugin message without an active session key',
+        );
       }
       const envelope: EncryptedEnvelope = parsedEnv.data;
       const decrypted = await decryptEnvelope<unknown>({

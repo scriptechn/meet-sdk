@@ -69,12 +69,19 @@ import { bindCallKitToMeetClient, getMeetCallKit } from "@scriptechn/meet-react-
 
 const callKit = getMeetCallKit();
 
-async function joinVisit(visit: { id: string; clinicianName: string }, meetClient: MeetClient) {
-  await callKit.startScheduledCall({
+async function joinVisit(
+  visit: { id: string; clinicianName: string },
+  meetClient: MeetClient,
+  joinOptions: JoinMeetingOptions,
+) {
+  // Android 13+: ask for POST_NOTIFICATIONS first, or the system call is refused.
+  const { snapshot } = await callKit.startScheduledCall({
     callId: visit.id,
     displayName: visit.clinicianName,
     mediaType: "video",
   });
+  // A refused call comes back already `ended`. Join without it, so the visit still takes place.
+  if (snapshot?.system === "ended") return meetClient.join(joinOptions);
 
   // Joins the meeting, then promotes the system call to "connected". Mute, hold and end then stay in sync
   // between the system UI and the meeting.
@@ -128,6 +135,10 @@ class AppMessagingService : FirebaseMessagingService() {
 Send the message **data-only** with **high priority**. On Android 14+, check `callKit.isFullScreenIntentAllowed()`
 and `callKit.canPostCallNotifications()` and link to the matching settings screens. Without them the call
 cannot cover the lock screen.
+
+On Android 13+, ask for `POST_NOTIFICATIONS` before the first call. Without it Android has nothing to show the
+call with, so `startScheduledCall` returns a call that has already `ended` with `failed`. Join the meeting without
+binding that call.
 
 ### Push schema (built-in adapter, no native code needed)
 

@@ -8,6 +8,7 @@ import {
   type MediaSource,
   type RecorderEgressDriver,
   type RecordingArtifact,
+  type SilentRecordingTrack,
   type RecordingStopReason,
 } from '@scriptechn/meet-protocol';
 import {
@@ -50,6 +51,10 @@ interface ActiveTrack {
   recorderKind: RecorderTrackKind;
   transportId: string;
   consumerId: string;
+  /** Since when it is known to be live without a packet. */
+  liveSince?: number;
+  hasPackets?: boolean;
+  reportedSilent?: boolean;
 }
 
 interface ActiveRecordingSession {
@@ -65,7 +70,12 @@ interface ActiveRecordingSession {
   mediaDriver: MediaPlaneDriver;
   recorderRtpCapabilities: Record<string, unknown>;
   tracks: Map<string, ActiveTrack>; // keyed by producerId
+  /** Producers being attached right now, so a second request for one joins the first. */
+  attaching: Map<string, Promise<void>>;
   socketCleanups: Array<() => void>;
+  trackWatch?: ReturnType<typeof setInterval>;
+  /** False until `startRecording` has succeeded; before that its caller gets the error. */
+  started: boolean;
   stopping: boolean;
 }
 
@@ -400,6 +410,7 @@ export function createRecorderEgressDriver(
   const policy = config.policy ?? { name: 'auto', version: 1 };
   const connectTimeoutMs = config.connectTimeoutMs ?? 8_000;
   const ackTimeoutMs = config.ackTimeoutMs ?? 8_000;
+  const silentTrackAfterMs = config.silentTrackAfterMs ?? 10_000;
   const recordingEventsChannels = resolveRecordingEventsChannels(config);
   const recordingEventsChannelSet = new Set(recordingEventsChannels);
   const socketFactory = config.socketFactory ?? defaultSocketFactory();
@@ -419,6 +430,8 @@ export function createRecorderEgressDriver(
   if (!subRedis && config.redisUrl) {
     subRedis = new Redis(config.redisUrl, {
       maxRetriesPerRequest: null,
+      // The ready check would clash with subscribing right after connecting, and lose the subscription
+      enableReadyCheck: false,
     }) as unknown as RecorderRedisSubClientLike;
     ownsSubRedis = true;
   }
@@ -429,6 +442,7 @@ export function createRecorderEgressDriver(
     { roomId: string; prefix: string; startedAt: number }
   >();
   const artifactHandlers = new Set<(artifact: RecordingArtifact) => void>();
+  const silentTrackHandlers = new Set<(track: SilentRecordingTrack) => void>();
   let closed = false;
 
   const emitArtifact = (artifact: RecordingArtifact) => {
@@ -486,10 +500,93 @@ export function createRecorderEgressDriver(
       });
   }
 
+  /**
+   * Checks a track that hasn't had a packet yet. One that is live but empty is asked for a new
+   * key frame each time, and reported once it has been empty for `emptyForMs`.
+   */
+  const checkTrack = async (
+    session: ActiveRecordingSession,
+    track: ActiveTrack,
+    emptyForMs: number,
+  ): Promise<void> => {
+    if (track.hasPackets || track.reportedSilent || !session.mediaDriver.getConsumerActivity) return;
+    const target = { nodeId: session.mediaNodeId, consumerId: track.consumerId };
+    const activity = await session.mediaDriver.getConsumerActivity(target).catch(() => null);
+    if (!activity || track.reportedSilent) return;
+    if (activity.packets > 0) {
+      track.hasPackets = true;
+      return;
+    }
+    if (activity.producerPaused) {
+      track.liveSince = undefined;
+      return;
+    }
+    const now = Date.now();
+    track.liveSince ??= now;
+    if (now - track.liveSince < emptyForMs) {
+      if (track.kind === 'video') {
+        await session.mediaDriver.requestConsumerKeyFrame(target).catch(() => {});
+      }
+      return;
+    }
+    track.reportedSilent = true;
+    logger?.warn('Nothing arrives of a track that is being recorded', {
+      recordingId: session.recordingId,
+      producerId: track.producerId,
+      peerId: track.peerId,
+      source: track.source,
+    });
+    for (const handler of Array.from(silentTrackHandlers)) {
+      try {
+        handler({
+          recordingId: session.recordingId,
+          roomId: session.roomId,
+          peerId: track.peerId,
+          producerId: track.producerId,
+          kind: track.kind,
+          source: track.source,
+        });
+      } catch (err) {
+        logger?.error('onTrackSilent handler threw', {
+          recordingId: session.recordingId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  };
+
+  /** A track that ends: a quarter of the usual wait is enough to call it empty. */
+  const checkTrackAtEnd = async (
+    session: ActiveRecordingSession,
+    track: ActiveTrack,
+  ): Promise<void> => {
+    if (silentTrackAfterMs > 0 && track.liveSince !== undefined) {
+      await checkTrack(session, track, silentTrackAfterMs / 4);
+    }
+  };
+
+  const watchTracks = (session: ActiveRecordingSession): void => {
+    if (silentTrackAfterMs <= 0 || !session.mediaDriver.getConsumerActivity) return;
+    let checking = false;
+    session.trackWatch = setInterval(() => {
+      if (checking) return;
+      checking = true;
+      void Promise.all(
+        Array.from(session.tracks.values(), (track) =>
+          checkTrack(session, track, silentTrackAfterMs),
+        ),
+      ).finally(() => {
+        checking = false;
+      });
+    }, Math.max(50, silentTrackAfterMs / 5));
+    session.trackWatch.unref?.();
+  };
+
   const cleanupSessionMediaAndSocket = async (
     session: ActiveRecordingSession,
     skipMediaNodeCalls = false,
   ): Promise<void> => {
+    clearInterval(session.trackWatch);
     const tracks = Array.from(session.tracks.values());
     session.tracks.clear();
 
@@ -546,7 +643,20 @@ export function createRecorderEgressDriver(
     });
   };
 
-  const attachProducerToSession = async (
+  const attachProducerToSession = (
+    session: ActiveRecordingSession,
+    params: { producerId: string; peerId: string; kind: MediaKind; source: MediaSource },
+  ): Promise<void> => {
+    const inFlight = session.attaching.get(params.producerId);
+    if (inFlight) return inFlight;
+    const task = attachProducerOnce(session, params).finally(() => {
+      session.attaching.delete(params.producerId);
+    });
+    session.attaching.set(params.producerId, task);
+    return task;
+  };
+
+  const attachProducerOnce = async (
     session: ActiveRecordingSession,
     params: {
       producerId: string;
@@ -723,6 +833,9 @@ export function createRecorderEgressDriver(
     if (!session || session.stopping) return;
     session.stopping = true;
     activeSessions.delete(recordingId);
+    if (!options.skipMediaNodeCalls) {
+      await Promise.all(Array.from(session.tracks.values(), (t) => checkTrackAtEnd(session, t)));
+    }
 
     const stopPayload: CaptureStopPayload = {
       recordingId,
@@ -832,7 +945,9 @@ export function createRecorderEgressDriver(
           mediaDriver,
           recorderRtpCapabilities,
           tracks: new Map(),
+          attaching: new Map(),
           socketCleanups: [],
+          started: false,
           stopping: false,
         };
 
@@ -924,6 +1039,20 @@ export function createRecorderEgressDriver(
             reason: String(reason ?? 'disconnect'),
           });
           void cleanupSessionMediaAndSocket(active, false);
+          if (!active.started) return;
+          // Otherwise nobody learns that the rest of the call isn't being recorded. If the recorder
+          // is still alive it reports the files it has over Redis later.
+          emitArtifact({
+            recordingId: session.recordingId,
+            roomId: session.roomId,
+            status: 'failed',
+            prefix: session.prefix,
+            artifacts: [],
+            stopReason: 'recorder_lost',
+            failReason: 'recorder_lost',
+            startedAt: session.startedAt,
+            completedAt: Date.now(),
+          });
         });
 
         activeSessions.set(params.recordingId, session);
@@ -933,9 +1062,29 @@ export function createRecorderEgressDriver(
           startedAt,
         });
 
+        // A track can close while the recorder starts: record the others. Only when none of them
+        // can be attached is the recorder itself at fault.
+        let attached = 0;
+        let attachError: unknown;
         for (const producer of params.producers) {
-          await attachProducerToSession(session, producer);
+          try {
+            await attachProducerToSession(session, producer);
+            attached += 1;
+          } catch (err) {
+            attachError = err;
+            logger?.warn('Could not record a track at recording start', {
+              recordingId: session.recordingId,
+              producerId: producer.producerId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
+        if (attached === 0 && attachError) throw attachError;
+        if (session.stopping) {
+          throw new MeetProtocolError('INTERNAL_ERROR', 'Recorder disconnected while starting');
+        }
+        session.started = true;
+        watchTracks(session);
 
         return { recorderId: endpoint.id };
       } catch (err) {
@@ -975,6 +1124,7 @@ export function createRecorderEgressDriver(
       const track = session.tracks.get(params.producerId);
       if (!track) return;
       session.tracks.delete(params.producerId);
+      await checkTrackAtEnd(session, track);
 
       await Promise.allSettled([
         session.mediaDriver.closeConsumer({
@@ -1064,6 +1214,13 @@ export function createRecorderEgressDriver(
       return affectedIds;
     },
 
+    onTrackSilent(handler) {
+      silentTrackHandlers.add(handler);
+      return () => {
+        silentTrackHandlers.delete(handler);
+      };
+    },
+
     onArtifactEvent(handler) {
       artifactHandlers.add(handler);
       return () => {
@@ -1085,20 +1242,11 @@ export function createRecorderEgressDriver(
 
       if (subRedis) {
         removeRedisListener(subRedis, onRedisMessage);
+        // Never waits for the subscriber: without Redis, its last command would not finish
         if (redisSubscribed) {
-          try {
-            await subRedis.unsubscribe(...recordingEventsChannels);
-          } catch {
-            // Ignore shutdown errors
-          }
+          void subRedis.unsubscribe(...recordingEventsChannels).catch(() => {});
         }
-        if (ownsSubRedis) {
-          try {
-            await subRedis.quit?.();
-          } catch {
-            subRedis.disconnect?.();
-          }
-        }
+        if (ownsSubRedis) subRedis.disconnect?.();
       }
 
       if (cmdRedis && ownsCmdRedis) {

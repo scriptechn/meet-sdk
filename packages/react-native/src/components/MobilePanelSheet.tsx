@@ -23,7 +23,7 @@ import {
   useMobileMeetTheme,
   type MobileMeetLabels,
 } from '../theme.js';
-import { ActionButton, Badge, PluginGlyph, SheetFrame, SwitchTrack, formatBadge } from '../ui.js';
+import { ActionButton, Badge, PluginGlyph, SheetFrame, SwitchTrack, withBadge } from '../ui.js';
 
 export type MobilePanelPresentation = 'bottom-sheet' | 'full-drawer';
 
@@ -246,14 +246,13 @@ function ToolRow({
   testID,
 }: ToolRowProps): ReactNode {
   const styles = useStyles();
-  const badgeText = formatBadge(badge);
   return (
     <Pressable
       disabled={disabled}
       onPress={onPress}
       testID={testID}
       accessibilityRole="button"
-      accessibilityLabel={badgeText ? `${label}, ${badgeText}` : label}
+      accessibilityLabel={withBadge(label, badge)}
       accessibilityState={{ selected: active, disabled }}
       style={({ pressed }) => [
         styles.toolRow,

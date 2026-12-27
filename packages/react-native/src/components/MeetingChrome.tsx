@@ -1,7 +1,8 @@
-import { useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import type { AudioRoute } from '@scriptechn/meet-react-native-callkit';
 import {
   PluginSlot,
+  useAudioOnly,
   useNetworkQuality,
   usePluginContext,
   usePluginRegistry,
@@ -27,7 +28,15 @@ import {
   useMobileMeetLabels,
   useMobileMeetTheme,
 } from '../theme.js';
-import { ActionButton, Badge, ControlButton, PluginGlyph } from '../ui.js';
+import {
+  ActionButton,
+  Badge,
+  ControlButton,
+  EndForAllConfirmation,
+  PluginGlyph,
+  SheetFrame,
+  withBadge,
+} from '../ui.js';
 import { audioRouteIcon, formatAudioRouteLabel } from './AudioRouteSheet.js';
 import { resolvePluginLabel } from './MobilePanelSheet.js';
 
@@ -109,6 +118,9 @@ export function ElapsedTime({
   );
 }
 
+/** Off when the host shows the recording itself (`showRecordingChip={false}`). */
+export const RecordingChipContext = createContext(true);
+
 /** Compact live indicator. Also used by the recording plugin's `header.end` badge. */
 export function RecordingPill({
   pending = false,
@@ -119,6 +131,7 @@ export function RecordingPill({
 }): ReactNode {
   const styles = useStyles();
   const labels = useMobileMeetLabels();
+  if (!useContext(RecordingChipContext)) return null;
   return (
     <View
       style={styles.recPill}
@@ -142,9 +155,9 @@ export interface MobileNetworkBadgeProps {
 /**
  * Isolated leaf network-quality & Data Saver badge.
  *
- * Subscribes ONLY to `useNetworkQuality()` so periodic stats polls never re-render the top
- * bar, stage, or any `<RTCVideoView />`. Hidden when the connection is healthy and Data Saver
- * is off.
+ * Subscribes ONLY to `useNetworkQuality()` and `useAudioOnly()` so periodic stats polls never re-render the top
+ * bar, stage, or any `<RTCVideoView />`. Hidden when the connection is healthy and
+ * video is on.
  */
 export function MobileNetworkBadge({
   onPress,
@@ -153,17 +166,21 @@ export function MobileNetworkBadge({
   const styles = useStyles();
   const { tokens, labels } = useMobileMeetTheme();
   const quality = useNetworkQuality();
+  const { active: audioOnly } = useAudioOnly();
+  const noVideo = audioOnly || quality.lowDataMode;
 
-  if (quality.level === 'good' && !quality.lowDataMode) {
+  if (quality.level === 'good' && !noVideo) {
     return null;
   }
 
-  const isPoor = !quality.lowDataMode && quality.level === 'poor';
-  const badgeText = quality.lowDataMode
-    ? labels.lowDataModeShort
-    : isPoor
-      ? labels.networkPoor
-      : labels.networkConstrained;
+  const isPoor = !noVideo && quality.level === 'poor';
+  const badgeText = audioOnly
+    ? labels.audioOnly
+    : quality.lowDataMode
+      ? labels.lowDataModeShort
+      : isPoor
+        ? labels.networkPoor
+        : labels.networkConstrained;
   const toneStyle = isPoor ? styles.netPillPoor : styles.netPillWarn;
   const fgColor = isPoor ? tokens.colors.dangerText : tokens.colors.warningText;
   const detailParts: string[] = [badgeText];
@@ -204,13 +221,36 @@ export function MobileNetworkBadge({
   );
 }
 
+/** Makes room for the network badge: a phone has no width for both, and the chat says it too. */
+function EncryptionPill(): ReactNode {
+  const styles = useStyles();
+  const { tokens, labels } = useMobileMeetTheme();
+  const quality = useNetworkQuality();
+  const { active: audioOnly } = useAudioOnly();
+  if (quality.level !== 'good' || quality.lowDataMode || audioOnly) return null;
+  return (
+    <View
+      style={styles.shield}
+      testID="mobile-encryption-pill"
+      accessible
+      accessibilityLabel={labels.encryptedHint}
+    >
+      <MeetIcon name="shield" size={12} color={tokens.colors.successText} />
+      <Text style={styles.shieldText} numberOfLines={1}>
+        {labels.encrypted}
+      </Text>
+    </View>
+  );
+}
+
 export interface MobileLowDataBannerProps {
   readonly onResumeVideo: () => void | Promise<void>;
   readonly testID?: string;
 }
 
 /**
- * Isolated leaf stage banner displayed while Data Saver (Audio Only) is active, offering a
+ * Isolated leaf stage banner displayed while the call has no video, because the network is too weak
+ * for it (the SDK's audio-only mode) or because Data Saver is on, offering a
  * 1-tap "Resume video" action without re-rendering `<MeetingStage />` or video surfaces.
  */
 export function MobileLowDataBanner({
@@ -220,9 +260,10 @@ export function MobileLowDataBanner({
   const styles = useStyles();
   const { tokens, labels } = useMobileMeetTheme();
   const { lowDataMode } = useNetworkQuality();
+  const audioOnly = useAudioOnly();
   const [resuming, setResuming] = useState(false);
 
-  if (!lowDataMode) return null;
+  if (!lowDataMode && !audioOnly.active) return null;
 
   const handleResume = () => {
     setResuming(true);
@@ -238,7 +279,11 @@ export function MobileLowDataBanner({
       <View style={styles.lowDataInfo}>
         <MeetIcon name="signal" size={15} color={tokens.colors.warningText} />
         <Text style={styles.lowDataText} numberOfLines={2}>
-          {labels.lowDataModeBanner}
+          {!audioOnly.active
+            ? labels.lowDataModeBanner
+            : audioOnly.reason === 'network'
+              ? labels.audioOnlyBanner
+              : labels.audioOnly}
         </Text>
       </View>
       <ActionButton
@@ -323,19 +368,7 @@ export function MeetingTopBar({
           ) : (
             startedAt !== null && <ElapsedTime startedAt={startedAt} style={styles.topStatus} />
           )}
-          {encrypted && (
-            <View
-              style={styles.shield}
-              testID="mobile-encryption-pill"
-              accessible
-              accessibilityLabel={labels.encryptedHint}
-            >
-              <MeetIcon name="shield" size={12} color={tokens.colors.successText} />
-              <Text style={styles.shieldText} numberOfLines={1}>
-                {labels.encrypted}
-              </Text>
-            </View>
-          )}
+          {encrypted && !statusText && <EncryptionPill />}
           <MobileNetworkBadge onPress={onOpenTools} />
         </View>
         <PluginSlot
@@ -414,7 +447,7 @@ function PrimaryPluginActions(): ReactNode {
             }}
             testID={`mobile-toolbar-plugin-${item.id}`}
             accessibilityRole="button"
-            accessibilityLabel={label}
+            accessibilityLabel={withBadge(label, item.badgeValue)}
             accessibilityState={{ selected: item.isActive, disabled: item.isDisabled }}
             style={({ pressed }) => [
               styles.actionPill,
@@ -540,6 +573,68 @@ export function MeetingDock({
   );
 }
 
+export interface EndCallSheetProps {
+  readonly visible: boolean;
+  readonly busy: boolean;
+  readonly onClose: () => void;
+  readonly onLeave: () => void;
+  readonly onEndForAll: () => void;
+  readonly bottomInset?: number;
+}
+
+/** Shown by the end-call button to those who may close the room: leave alone, or end it for all. */
+export function EndCallSheet({
+  visible,
+  busy,
+  onClose,
+  onLeave,
+  onEndForAll,
+  bottomInset,
+}: EndCallSheetProps): ReactNode {
+  const styles = useStyles();
+  const labels = useMobileMeetLabels();
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    if (!visible) setConfirming(false);
+  }, [visible]);
+
+  return (
+    <SheetFrame
+      host="modal"
+      visible={visible}
+      onClose={onClose}
+      title={confirming ? labels.endForAll : labels.endCall}
+      bottomInset={bottomInset}
+      testID="mobile-end-call-sheet"
+      closeTestID="mobile-end-call-sheet-close"
+      backdropTestID="mobile-end-call-sheet-backdrop"
+    >
+      {confirming ? (
+        <EndForAllConfirmation
+          busy={busy}
+          onConfirm={onEndForAll}
+          onCancel={() => setConfirming(false)}
+        />
+      ) : (
+        <View style={styles.endCallChoices}>
+          <ActionButton
+            tone="secondary"
+            label={labels.leaveCall}
+            onPress={onLeave}
+            testID="mobile-leave-call-btn"
+          />
+          <ActionButton
+            tone="danger-soft"
+            label={labels.endForAll}
+            onPress={() => setConfirming(true)}
+            testID="mobile-end-for-all-btn"
+          />
+        </View>
+      )}
+    </SheetFrame>
+  );
+}
+
 const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) => ({
   topBar: {
     ...shadows.floating,
@@ -630,6 +725,8 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
   },
   lowDataInfo: { flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 },
   lowDataText: { ...typography.footnote, fontWeight: '600', color: colors.warningText, flex: 1 },
+
+  endCallChoices: { gap: 10 },
 
   bottomStack: { gap: 10, paddingHorizontal: 12, paddingBottom: 8 },
   actions: { flexGrow: 0, marginHorizontal: -12 },

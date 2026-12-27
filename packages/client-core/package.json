@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-client-core",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Headless pure-TypeScript meeting client (mediasoup-client orchestration, simulcast/layer control, ICE restart, encrypted chat + S3 upload, plugin message bus).",
   "author": "Script Technical Solutions",
   "license": "MIT",

@@ -46,6 +46,7 @@ bun add \
   @scriptechn/react-native-nitro-webrtc-web-compat \
   @scriptechn/react-native-nitro-webrtc-noise-suppression \
   @react-native-community/netinfo \
+  expo-crypto \
   expo-document-picker
 ```
 
@@ -58,6 +59,11 @@ import * as NoiseSuppression from '@scriptechn/react-native-nitro-webrtc-noise-s
 import { RTCVideoView } from '@scriptechn/react-native-nitro-webrtc-view';
 import * as WebCompat from '@scriptechn/react-native-nitro-webrtc-web-compat';
 import * as DocumentPicker from 'expo-document-picker';
+import { getRandomValues } from 'expo-crypto';
+import { setupMeetEncryption } from '@scriptechn/meet-react-native/encryption';
+
+// React Native has no WebCrypto. Without this, chat messages go without message encryption.
+setupMeetEncryption({ getRandomValues });
 
 <TelemedMobileApp
   documentPicker={DocumentPicker}

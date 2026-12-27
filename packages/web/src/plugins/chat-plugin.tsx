@@ -11,7 +11,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
-import type { FileUploadEntry } from '@scriptechn/meet-client-core';
+import { MeetClientError, type FileUploadEntry } from '@scriptechn/meet-client-core';
 import type {
   AttachmentDescriptor,
   ChatMessage,
@@ -19,6 +19,7 @@ import type {
   PresignedDownloadResult,
 } from '@scriptechn/meet-protocol';
 import {
+  describeUploadFailure,
   useChat,
   type MeetingPlugin,
   type PluginComponentProps,
@@ -37,9 +38,9 @@ import {
   ZoomInIcon,
   ZoomOutIcon,
 } from '../components/Icons.js';
-import { useMeetLabels } from '../components/MeetUi.js';
+import { useChatFormat, useMeetLabels, useMeetUi } from '../components/MeetUi.js';
 import { defaultMeetLabels, formatMeetLabel, type MeetLabels } from '../theme.js';
-import { cx, formatBytes, formatTime } from '../utils.js';
+import { cx } from '../utils.js';
 
 export interface ChatPluginOptions {
   /** Override panel ID (default: `'chat'`). */
@@ -241,7 +242,7 @@ export class AttachmentUrlCache {
       .then((res) => {
         const url = res?.downloadUrl?.trim() ?? '';
         if (!isSafeMediaUrl(url)) {
-          throw new Error('Invalid download URL');
+          throw new MeetClientError('INVALID_DOWNLOAD_URL', 'Invalid download URL');
         }
         this.resolved.set(fileId, url);
         return url;
@@ -370,6 +371,7 @@ function AttachmentCard({
   readonly onDownload: (attachment: AttachmentDescriptor) => void;
 }): ReactNode {
   const labels = useMeetLabels();
+  const format = useChatFormat();
   return (
     <button
       type="button"
@@ -384,7 +386,7 @@ function AttachmentCard({
       <FileBadge fileName={attachment.fileName} mimeType={attachment.mimeType} />
       <span className="meet-file__text">
         <bdi className="meet-file__name">{attachment.fileName}</bdi>
-        <span className="meet-file__meta">{formatBytes(attachment.size)}</span>
+        <span className="meet-file__meta">{format.fileSize(attachment.size)}</span>
       </span>
       {busy ? <span className="meet-spinner" aria-hidden="true" /> : <DownloadIcon size={18} />}
     </button>
@@ -407,6 +409,7 @@ function ImageAttachment({
   readonly onOpenLightbox: (attachment: AttachmentDescriptor, url: string) => void;
 }): ReactNode {
   const labels = useMeetLabels();
+  const format = useChatFormat();
   const { url, loading, failed, retryOnce } = useCachedAttachmentUrl(
     attachment.fileId,
     getDownloadUrl,
@@ -461,7 +464,7 @@ function ImageAttachment({
       <div className="meet-chat-media__bar">
         <span className="meet-chat-media__caption">
           <bdi className="meet-chat-media__name">{attachment.fileName}</bdi>
-          <span className="meet-chat-media__size">{formatBytes(attachment.size)}</span>
+          <span className="meet-chat-media__size">{format.fileSize(attachment.size)}</span>
         </span>
         <button
           type="button"
@@ -496,6 +499,7 @@ function AudioAttachment({
   readonly onDownload: (attachment: AttachmentDescriptor) => void;
 }): ReactNode {
   const labels = useMeetLabels();
+  const format = useChatFormat();
   const { url, loading, failed, retryOnce } = useCachedAttachmentUrl(
     attachment.fileId,
     getDownloadUrl,
@@ -525,7 +529,7 @@ function AudioAttachment({
         </span>
         <span className="meet-file__text">
           <bdi className="meet-file__name">{attachment.fileName}</bdi>
-          <span className="meet-file__meta">{formatBytes(attachment.size)}</span>
+          <span className="meet-file__meta">{format.fileSize(attachment.size)}</span>
         </span>
         <button
           type="button"
@@ -569,6 +573,7 @@ function VideoAttachment({
   readonly onDownload: (attachment: AttachmentDescriptor) => void;
 }): ReactNode {
   const labels = useMeetLabels();
+  const format = useChatFormat();
   const [requested, setRequested] = useState(false);
   const { url, loading, failed, retryOnce } = useCachedAttachmentUrl(
     attachment.fileId,
@@ -623,7 +628,7 @@ function VideoAttachment({
       <div className="meet-chat-media__bar">
         <span className="meet-chat-media__caption">
           <bdi className="meet-chat-media__name">{attachment.fileName}</bdi>
-          <span className="meet-chat-media__size">{formatBytes(attachment.size)}</span>
+          <span className="meet-chat-media__size">{format.fileSize(attachment.size)}</span>
         </span>
         <button
           type="button"
@@ -654,6 +659,7 @@ function ImageLightbox({
   readonly onClose: () => void;
 }): ReactNode {
   const labels = useMeetLabels();
+  const format = useChatFormat();
   const [zoomed, setZoomed] = useState(false);
 
   useEffect(() => {
@@ -697,7 +703,7 @@ function ImageLightbox({
       <header className="meet-lightbox__header" onClick={(ev) => ev.stopPropagation()}>
         <div className="meet-lightbox__meta">
           <bdi className="meet-lightbox__name">{attachment.fileName}</bdi>
-          <span className="meet-lightbox__size">{formatBytes(attachment.size)}</span>
+          <span className="meet-lightbox__size">{format.fileSize(attachment.size)}</span>
         </div>
         <div className="meet-lightbox__actions">
           <button
@@ -750,8 +756,14 @@ function ImageLightbox({
   );
 }
 
-function UploadCard({ upload }: { readonly upload: FileUploadEntry }): ReactNode {
-  const labels = useMeetLabels();
+function UploadCard({
+  upload,
+  onDismiss,
+}: {
+  readonly upload: FileUploadEntry;
+  readonly onDismiss: (uploadId: string) => void;
+}): ReactNode {
+  const { labels, formatters } = useMeetUi();
   const percent = Math.round(upload.progress * 100);
   const failed = upload.status === 'failed';
   return (
@@ -765,7 +777,14 @@ function UploadCard({ upload }: { readonly upload: FileUploadEntry }): ReactNode
           {upload.fileName}
         </bdi>
         <span className="meet-file__meta">
-          {failed ? (upload.error ?? labels.chatUploadFailedStatus) : `${percent}%`}
+          {failed
+            ? describeUploadFailure(
+                upload.failure,
+                labels.chatUploadFailedStatus,
+                labels.chatUploadRefused,
+                formatters,
+              )
+            : `${percent}%`}
         </span>
         {!failed && (
           <span
@@ -780,25 +799,31 @@ function UploadCard({ upload }: { readonly upload: FileUploadEntry }): ReactNode
           </span>
         )}
       </span>
-      {!failed && (
-        <button
-          type="button"
-          className="meet-icon-btn"
-          aria-label={`${labels.chatUploadCancel}: ${upload.fileName}`}
-          title={labels.chatUploadCancel}
-          onClick={upload.cancel}
-        >
-          <XIcon size={16} />
-        </button>
-      )}
+      <button
+        type="button"
+        className="meet-icon-btn"
+        aria-label={
+          failed
+            ? formatMeetLabel(labels.chatRemoveAttachment, { file: upload.fileName })
+            : `${labels.chatUploadCancel}: ${upload.fileName}`
+        }
+        title={failed ? undefined : labels.chatUploadCancel}
+        onClick={failed ? () => onDismiss(upload.uploadId) : upload.cancel}
+      >
+        <XIcon size={16} />
+      </button>
     </div>
   );
 }
 
-function formatReplyAttachmentLabel(count: number, labels: MeetLabels): string {
-  return count === 1
+/** What a quote shows: the message's words, or else its file. */
+function describeQuote(reply: ChatReplyPreview, labels: MeetLabels): string {
+  if (reply.textPreview) return reply.textPreview;
+  if (reply.attachmentName) return reply.attachmentName;
+  if (!reply.attachmentCount) return '';
+  return reply.attachmentCount === 1
     ? labels.chatAttachmentSingle
-    : formatMeetLabel(labels.chatAttachmentMultiple, { count });
+    : formatMeetLabel(labels.chatAttachmentMultiple, { count: reply.attachmentCount });
 }
 
 function LinkedMessageText({ text }: { readonly text: string }): ReactNode {
@@ -865,7 +890,8 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
   const readMessageIds = new Set<string>();
 
   function ChatPanel({ ctx }: PluginComponentProps): ReactNode {
-    const labels = useMeetLabels();
+    const { labels, formatters } = useMeetUi();
+    const format = useChatFormat();
     const {
       messages,
       uploads,
@@ -874,6 +900,7 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
       sendMessage,
       sendTyping,
       uploadFile,
+      dismissUpload,
       getDownloadUrl,
       loadHistory,
     } = useChat();
@@ -984,11 +1011,17 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
       }
     }, [isPanelActive, messages]);
 
-    // Auto-load persisted/ephemeral history once per room connection
+    // Auto-load persisted/ephemeral history once per call. Messages already shown are merged by
+    // id. What was sent while the line was down is fetched by the client itself.
     useEffect(() => {
       if (!autoLoadHistory) return;
-      const roomId = ctx.state.roomId;
-      if (ctx.state.connectionState !== 'connected' || !roomId) return;
+      const { roomId, connectionState } = ctx.state;
+      if (connectionState !== 'connected' || !roomId) {
+        if (connectionState !== 'held' && connectionState !== 'reconnecting') {
+          loadedRoomRef.current = null;
+        }
+        return;
+      }
       if (loadedRoomRef.current === roomId) return;
       loadedRoomRef.current = roomId;
       void loadHistory({ limit: 100 }).catch(() => {
@@ -1155,11 +1188,34 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
       setSending(true);
       setErrorText(null);
 
+      // This attempt replaces the ones that failed before it
+      for (const upload of uploads) {
+        if (upload.status === 'failed') dismissUpload(upload.uploadId);
+      }
+
+      let uploading = false;
+      const stopped: StagedAttachment[] = [];
       try {
         const attachmentIds: string[] = [];
         if (filesToSend.length > 0) {
           const handles = filesToSend.map((item) => uploadFile(item.file));
-          const uploaded = await Promise.all(handles.map((h) => h.promise));
+          uploading = true;
+          const uploaded = await Promise.all(
+            handles.map((handle, index) =>
+              handle.promise.catch((err: unknown) => {
+                // The first one to stop ends the attempt, so the others needn't go on. Every file
+                // but one the person cancelled stays ready for the next try.
+                if (stopped.length === 0) {
+                  stopped.push(filesToSend[index]!);
+                  for (const other of handles) {
+                    if (other !== handle) dismissUpload(other.uploadId);
+                  }
+                }
+                throw err;
+              }),
+            ),
+          );
+          uploading = false;
           for (const res of uploaded) {
             attachmentIds.push(res.fileId);
           }
@@ -1179,13 +1235,18 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
         scrollToBottom();
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
-        if (code !== 'UPLOAD_CANCELLED') {
+        if (code === 'UPLOAD_CANCELLED') {
+          clearStagedFiles(stopped);
+        } else {
           setErrorText(
-            err instanceof Error
-              ? err.message
-              : filesToSend.length > 0
-                ? labels.chatUploadFailed
-                : labels.chatSendFailed,
+            uploading
+              ? describeUploadFailure(
+                  err,
+                  labels.chatUploadFailed,
+                  labels.chatUploadRefused,
+                  formatters,
+                )
+              : labels.chatSendFailed,
           );
         }
       } finally {
@@ -1239,18 +1300,19 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
         try {
           const result = await getDownloadUrl(attachment.fileId);
           const downloadUrl = result?.downloadUrl?.trim() ?? '';
-          if (typeof window !== 'undefined' && isSafeMediaUrl(downloadUrl)) {
-            const anchor = document.createElement('a');
-            anchor.href = downloadUrl;
-            anchor.download = attachment.fileName;
-            anchor.target = '_blank';
-            anchor.rel = 'noopener noreferrer';
-            document.body.appendChild(anchor);
-            anchor.click();
-            document.body.removeChild(anchor);
+          if (!isSafeMediaUrl(downloadUrl)) {
+            throw new MeetClientError('INVALID_DOWNLOAD_URL', 'Invalid download URL');
           }
-        } catch (err) {
-          setErrorText(err instanceof Error ? err.message : labels.chatDownloadFailed);
+          const anchor = document.createElement('a');
+          anchor.href = downloadUrl;
+          anchor.download = attachment.fileName;
+          anchor.target = '_blank';
+          anchor.rel = 'noopener noreferrer';
+          document.body.appendChild(anchor);
+          anchor.click();
+          document.body.removeChild(anchor);
+        } catch {
+          setErrorText(labels.chatDownloadFailed);
         } finally {
           setDownloadingId(null);
         }
@@ -1265,6 +1327,9 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
         senderDisplayName: msg.senderDisplayName,
         ...(trimmed ? { textPreview: trimmed.slice(0, 240) } : {}),
         ...(msg.attachments.length > 0 ? { attachmentCount: msg.attachments.length } : {}),
+        ...(msg.attachments.length === 1 && msg.attachments[0]!.fileName
+          ? { attachmentName: msg.attachments[0]!.fileName.slice(0, 255) }
+          : {}),
       };
       setReplyTo(preview);
       composerRef.current?.focus();
@@ -1363,16 +1428,13 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
                       {isMine ? labels.you : first.senderDisplayName}
                     </bdi>
                     <time dateTime={new Date(first.createdAt).toISOString()}>
-                      {formatTime(first.createdAt)}
+                      {format.time(first.createdAt)}
                     </time>
                   </div>
                   {group.map((msg) => {
                     const isHighlighted = highlightedMessageId === msg.messageId;
                     const quoteSnippet =
-                      msg.replyTo?.textPreview ??
-                      (msg.replyTo?.attachmentCount
-                        ? formatReplyAttachmentLabel(msg.replyTo.attachmentCount, labels)
-                        : null);
+                      msg.replyTo && describeQuote(msg.replyTo, labels);
                     const hasBubbleBody = Boolean(msg.text || msg.replyTo);
 
                     return (
@@ -1517,7 +1579,7 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
         {activeUploads.length > 0 && (
           <div className="meet-chat__uploads" role="group" aria-label={labels.chatUploads}>
             {activeUploads.map((upload) => (
-              <UploadCard key={upload.uploadId} upload={upload} />
+              <UploadCard key={upload.uploadId} upload={upload} onDismiss={dismissUpload} />
             ))}
           </div>
         )}
@@ -1535,10 +1597,7 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
                 {formatMeetLabel(labels.chatReplyingTo, { name: replyTo.senderDisplayName })}
               </strong>
               <span className="meet-chat__reply-bar-snippet" dir="auto">
-                {replyTo.textPreview ??
-                  (replyTo.attachmentCount
-                    ? formatReplyAttachmentLabel(replyTo.attachmentCount, labels)
-                    : '')}
+                {describeQuote(replyTo, labels)}
               </span>
             </div>
             <button
@@ -1580,7 +1639,7 @@ export function createChatPlugin(options: ChatPluginOptions = {}): MeetingPlugin
                   <bdi className="meet-staged-item__name" title={item.displayName}>
                     {item.displayName}
                   </bdi>
-                  <span className="meet-staged-item__size">{formatBytes(item.file.size)}</span>
+                  <span className="meet-staged-item__size">{format.fileSize(item.file.size)}</span>
                 </div>
                 <button
                   type="button"

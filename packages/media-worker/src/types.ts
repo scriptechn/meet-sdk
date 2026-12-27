@@ -31,6 +31,8 @@ export interface ProducerLike extends EventEmitterLike {
   readonly observer: EventEmitterLike;
   pause(): Promise<void>;
   resume(): Promise<void>;
+  /** One entry per received stream (simulcast layer). `fractionLost` counts 256ths. */
+  getStats?(): Promise<ReadonlyArray<{ readonly fractionLost?: number; readonly bitrate?: number }>>;
   close(): void;
 }
 
@@ -43,6 +45,8 @@ export interface ConsumerLike extends EventEmitterLike {
   readonly closed: boolean;
   readonly producerPaused: boolean;
   readonly observer: EventEmitterLike;
+  /** The stream sent to the consumer (`outbound-rtp`), next to the producer's own. */
+  getStats?(): Promise<ReadonlyArray<{ readonly type?: string; readonly packetCount?: number }>>;
   pause(): Promise<void>;
   resume(): Promise<void>;
   setPreferredLayers(layers: { spatialLayer: number; temporalLayer?: number }): Promise<void>;
@@ -143,6 +147,8 @@ export interface RouterLike extends EventEmitterLike {
     rtcpMux?: boolean;
     comedia?: boolean;
     enableSrtp?: boolean;
+    /** Estimate what the connection can carry, and send no more than that. */
+    enableBwe?: boolean;
     appData?: Record<string, unknown>;
   }): Promise<PlainTransportLike>;
   pipeToRouter(options: {

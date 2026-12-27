@@ -452,7 +452,9 @@ export const MeetingStage = memo(function MeetingStage({
           videoStream={isLocal ? localStream : (streams?.video?.stream ?? null)}
           consumerId={consumerId}
           isLocal={isLocal}
-          isActiveSpeaker={activeSpeakerPeerId === peer.peerId}
+          isActiveSpeaker={activeSpeakerPeerId === peer.peerId && peer.away !== true}
+          away={!isLocal && peer.away === true}
+          paused={Boolean(streams?.video && (streams.video.paused || streams.video.producerPaused))}
           isAudioMuted={
             isLocal
               ? micMuted
@@ -501,6 +503,8 @@ export const MeetingStage = memo(function MeetingStage({
             videoStream={screen.stream}
             consumerId={screen.consumerId}
             isScreenShare
+            away={sharer.away === true}
+            paused={screen.paused || screen.producerPaused}
             renderVideo={renderVideo}
             videoViewComponent={videoViewComponent}
             slotErrorFallback={slotErrorFallback}
@@ -592,6 +596,6 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
     alignItems: 'center',
     gap: 2,
   },
-  waitingTitle: { ...typography.headline, color: colors.mediaText },
+  waitingTitle: { ...typography.headline, color: colors.mediaText, textAlign: 'center' },
   waitingText: { ...typography.footnote, color: colors.mediaText, textAlign: 'center' },
 }));

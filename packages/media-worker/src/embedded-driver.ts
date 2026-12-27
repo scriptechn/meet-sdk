@@ -120,6 +120,11 @@ export function createEmbeddedMediaDriver(
       return engine.resumeProducer({ producerId: params.producerId });
     },
 
+    async getProducerLoss(params) {
+      assertNodeMatches(params.nodeId);
+      return engine.getProducerLoss({ producerId: params.producerId });
+    },
+
     async consume(params) {
       assertNodeMatches(params.nodeId);
       return engine.consume({
@@ -161,6 +166,11 @@ export function createEmbeddedMediaDriver(
         consumerId: params.consumerId,
         priority: params.priority,
       });
+    },
+
+    async getConsumerActivity(params) {
+      assertNodeMatches(params.nodeId);
+      return engine.getConsumerActivity({ consumerId: params.consumerId });
     },
 
     async requestConsumerKeyFrame(params) {

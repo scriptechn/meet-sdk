@@ -2,6 +2,7 @@ import {
   Device,
   type types as MediasoupTypes,
 } from 'mediasoup-client';
+import { MeetClientError } from './errors.js';
 
 export type BuiltinHandlerName = MediasoupTypes.BuiltinHandlerName;
 export type DeviceOptions = MediasoupTypes.DeviceOptions;
@@ -28,7 +29,8 @@ export interface MediaTrackLike {
   enabled: boolean;
   contentHint?: string;
   readonly readyState?: string;
-  onended?: ((ev: unknown) => void) | null;
+  // `any`: each platform passes an event type of its own
+  onended?: ((ev: any) => void) | null;
   stop(): void;
 }
 
@@ -89,6 +91,7 @@ export interface MediaProducerLike {
   readonly paused: boolean;
   readonly track: MediaTrackLike | null;
   readonly rtpSender?: RtpSenderLike;
+  readonly rtpParameters?: { readonly encodings?: ReadonlyArray<{ readonly ssrc?: number }> };
   readonly appData: Record<string, unknown>;
   pause(): void;
   resume(): void;
@@ -108,6 +111,7 @@ export interface MediaConsumerLike {
   readonly paused: boolean;
   readonly track: MediaTrackLike;
   readonly appData: Record<string, unknown>;
+  readonly rtpParameters?: { readonly encodings?: ReadonlyArray<{ readonly ssrc?: number }> };
   pause(): void;
   resume(): void;
   close(): void;
@@ -154,6 +158,9 @@ export interface MediaEngineAdapter {
   /** Captures local microphone and/or camera tracks. */
   getUserMedia(constraints: MediaStreamConstraints): Promise<MediaStreamLike>;
 
+  /** Asks for permission to use the devices, without turning them on. */
+  requestPermissions?(devices: { readonly audio?: boolean; readonly video?: boolean }): Promise<void>;
+
   /** Captures screen-share stream (optional on platforms without screen capture). */
   getDisplayMedia?(constraints?: MediaStreamConstraints | Record<string, unknown>): Promise<MediaStreamLike>;
 
@@ -173,6 +180,12 @@ export interface MediaEngineAdapter {
    * Enables or disables native noise suppression (e.g., DeepFilterNet3 on React Native).
    */
   setNoiseSuppression?(enabled: boolean): Promise<void>;
+
+  /**
+   * The call is over and its tracks are stopped: take the device out of call mode, so other apps
+   * get their sound back. The next `getUserMedia` may enter it again.
+   */
+  releaseAudioSession?(): void | Promise<void>;
 }
 
 /**
@@ -191,7 +204,7 @@ export function createDefaultMediaEngineAdapter(deviceOptions?: DeviceOptions): 
       const mediaDevices = (globalThis as { navigator?: { mediaDevices?: MediaDevices } })
         .navigator?.mediaDevices;
       if (!mediaDevices?.getUserMedia) {
-        throw new Error('getUserMedia is not available in this runtime. Provide a custom MediaEngineAdapter.');
+        throw new MeetClientError('MEDIA_UNAVAILABLE', 'getUserMedia is not available in this runtime. Provide a custom MediaEngineAdapter.');
       }
       return (await mediaDevices.getUserMedia(constraints)) as unknown as MediaStreamLike;
     },
@@ -200,7 +213,7 @@ export function createDefaultMediaEngineAdapter(deviceOptions?: DeviceOptions): 
       const mediaDevices = (globalThis as { navigator?: { mediaDevices?: MediaDevices } })
         .navigator?.mediaDevices;
       if (!mediaDevices?.getDisplayMedia) {
-        throw new Error('getDisplayMedia is not available in this runtime.');
+        throw new MeetClientError('SCREEN_SHARE_UNSUPPORTED', 'getDisplayMedia is not available in this runtime.');
       }
       return (await mediaDevices.getDisplayMedia(
         constraints as DisplayMediaStreamOptions | undefined,

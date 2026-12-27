@@ -60,6 +60,7 @@ function createMockMediasoupFactory(): {
   keyFrameRequests: string[];
   preferredLayersCalls: Array<{ consumerId: string; spatialLayer: number; temporalLayer?: number }>;
   priorityCalls: Array<{ consumerId: string; priority: number }>;
+  createdPlainTransportOptions: Array<{ enableBwe?: boolean }>;
   audioLevelObservers: MockAudioLevelObserverHandle[];
   allEmitters: EventEmitter[];
 } {
@@ -78,6 +79,7 @@ function createMockMediasoupFactory(): {
     temporalLayer?: number;
   }> = [];
   const priorityCalls: Array<{ consumerId: string; priority: number }> = [];
+  const createdPlainTransportOptions: Array<{ enableBwe?: boolean }> = [];
   const audioLevelObservers: MockAudioLevelObserverHandle[] = [];
   const allEmitters: EventEmitter[] = [];
 
@@ -170,6 +172,13 @@ function createMockMediasoupFactory(): {
               async resume() {
                 pPaused = false;
               },
+              async getStats() {
+                return [
+                  { fractionLost: 200, bitrate: 0 },
+                  { fractionLost: 64, bitrate: 90_000 },
+                  { fractionLost: 13, bitrate: 400_000 },
+                ];
+              },
               close() {
                 if (pClosed) return;
                 pClosed = true;
@@ -208,6 +217,9 @@ function createMockMediasoupFactory(): {
               },
               async setPriority(priority: number) {
                 priorityCalls.push({ consumerId: cid, priority });
+              },
+              async getStats() {
+                return [{ type: 'inbound-rtp', packetCount: 90 }, { type: 'outbound-rtp', packetCount: 12 }];
               },
               async requestKeyFrame() {
                 keyFrameRequests.push(cid);
@@ -330,7 +342,8 @@ function createMockMediasoupFactory(): {
               });
               return transport;
             },
-            async createPlainTransport(opts: { enableSrtp?: boolean; rtcpMux?: boolean }) {
+            async createPlainTransport(opts: { enableSrtp?: boolean; rtcpMux?: boolean; enableBwe?: boolean }) {
+              createdPlainTransportOptions.push(opts);
               const tEmitter = trackEmitter(new EventEmitter());
               const tObserver = trackEmitter(new EventEmitter());
               let tClosed = false;
@@ -405,6 +418,7 @@ function createMockMediasoupFactory(): {
     createdWebRtcTransportOptions,
     maxIncomingBitrateCalls,
     keyFrameRequests,
+    createdPlainTransportOptions,
     preferredLayersCalls,
     priorityCalls,
     audioLevelObservers,
@@ -564,6 +578,8 @@ describe('EmbeddedMediaDriver', () => {
     });
     await driver.pauseProducer({ nodeId, producerId });
     await driver.resumeProducer({ nodeId, producerId });
+    // The worst layer that is being sent, not one switched off long ago
+    expect(await driver.getProducerLoss!({ nodeId, producerId })).toBe(25);
 
     // Consume + pause/resume + layers + priority + keyframe
     const consumer = await driver.consume({
@@ -593,6 +609,11 @@ describe('EmbeddedMediaDriver', () => {
       { consumerId: consumer.id, priority: 200 },
     ]);
     expect(mock.keyFrameRequests).toEqual([consumer.id]);
+    expect(await driver.getConsumerActivity!({ nodeId, consumerId: consumer.id })).toEqual({
+      packets: 12,
+      producerPaused: false,
+    });
+    expect(await driver.getConsumerActivity!({ nodeId, consumerId: 'gone' })).toBeNull();
 
     // PlainTransport + connect
     const plain = await driver.createPlainTransport({
@@ -875,6 +896,11 @@ describe('RemoteMediaDriver <-> MediaWorkerNode Redis RPC', () => {
       rtpParameters: {},
     });
 
+    const lossOf = (id: string) =>
+      driver.getProducerLoss!({ nodeId: routerEu.nodeId, producerId: id });
+    expect(await lossOf(producerId)).toBe(25);
+    expect(await lossOf('gone')).toBeNull();
+
     const piped = await driver.pipeProducerToRouter({
       sourceNodeId: routerEu.nodeId,
       sourceRouterId: routerEu.routerId,
@@ -912,6 +938,31 @@ describe('RemoteMediaDriver <-> MediaWorkerNode Redis RPC', () => {
     await driver.close();
     await nodeA.close();
     await nodeB.close();
+  });
+
+  test('worker and driver close while Redis is away', async () => {
+    const broker = new InMemoryRedisBroker();
+    // Without Redis, a connection that retries forever never finishes its commands
+    const strandedSubClient = (): RedisSubClientLike => ({
+      ...broker.createSubClient(),
+      unsubscribe: () => new Promise(() => {}),
+    });
+
+    const node = await startMediaWorker({
+      nodeId: 'node-stranded',
+      announcedIp: '10.9.0.9',
+      numWorkers: 1,
+      engineFactory: createMockMediasoupFactory().factory,
+      redis: broker.createCommandClient(),
+      subRedis: strandedSubClient(),
+    });
+    const driver = await createRemoteMediaDriver({
+      redis: broker.createCommandClient(),
+      subRedis: strandedSubClient(),
+    });
+
+    await driver.close();
+    await node.close();
   });
 
   test('streams live AudioLevelObserver events from MediaWorkerNode to RemoteMediaDriver over Redis Pub/Sub', async () => {
@@ -1213,5 +1264,14 @@ describe('MS-06: Configurable media-worker video codecs (MEDIA_VIDEO_CODECS / vi
         MEDIA_VIDEO_CODECS: 'vp8,unknowncodec',
       }),
     ).rejects.toThrow(/Unsupported video codec "unknowncodec"/i);
+  });
+
+  test('sends to a recorder without limiting it to an estimate', async () => {
+    const mock = createMockMediasoupFactory();
+    const driver = createEmbeddedMediaDriver({ numWorkers: 1, engineFactory: mock.factory });
+    const { nodeId, routerId } = await driver.createRouter({ roomId: 'room-recorded' });
+    await driver.createPlainTransport({ nodeId, routerId });
+    expect(mock.createdPlainTransportOptions).toEqual([expect.objectContaining({ enableBwe: false })]);
+    await driver.close();
   });
 });

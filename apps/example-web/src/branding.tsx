@@ -4,6 +4,7 @@ import {
   createMeetTheme,
   meetDarkTheme,
   type MeetBrandConfig,
+  type MeetFormatters,
   type MeetLabels,
   type MeetTheme,
 } from '@scriptechn/meet-web';
@@ -86,7 +87,27 @@ export const pulseCareLabels: Partial<MeetLabels> = {
   endedTitle: 'Visit complete',
   endedLeft: 'You left the visit.',
   endedClosed: 'The doctor ended this visit.',
+  endForEveryoneBody: 'The visit ends for everyone in it.',
+  joinRoomFull: 'This visit is full.',
+  joinRoomLocked: 'This visit is locked. Ask your care team to unlock it.',
   rejoin: 'Rejoin visit',
+};
+
+/** Chat times and sizes the way PulseCare writes them, and why its server refused a file. */
+export const pulseCareFormatters: MeetFormatters = {
+  time: (timestamp) => {
+    const at = new Date(timestamp);
+    return `${at.getHours()}:${String(at.getMinutes()).padStart(2, '0')}`;
+  },
+  fileSize: (bytes) =>
+    bytes < 1_000_000
+      ? `${Math.max(1, Math.round(bytes / 1_000))} KB`
+      : `${(bytes / 1_000_000).toFixed(1)} MB`,
+  uploadError: ({ status }) => {
+    if (status === 403) return 'This upload took too long to start. Send the file again.';
+    if (status === 413) return 'This file is too large.';
+    return undefined;
+  },
 };
 
 export const pulseCareRoleLabels: Readonly<Record<string, string>> = {

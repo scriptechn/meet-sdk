@@ -90,6 +90,7 @@ export class MemoryRoomStateStore implements RoomStateStore {
 
   private readonly rooms = new Map<string, Expiring<RoomRecord>>();
   private readonly nodeRooms = new Map<string, Set<string>>();
+  private readonly podsAliveUntil = new Map<string, number>();
   private readonly locks = new Map<string, LockEntry>();
   private readonly sessions = new Map<string, Expiring<SessionRecord>>();
   private readonly peerSessions = new Map<string, Map<string, string>>();
@@ -199,6 +200,14 @@ export class MemoryRoomStateStore implements RoomStateStore {
     return active;
   }
 
+  async touchPod(podId: string, ttlMs: number): Promise<void> {
+    this.podsAliveUntil.set(podId, Date.now() + ttlMs);
+  }
+
+  async isPodAlive(podId: string): Promise<boolean> {
+    return (this.podsAliveUntil.get(podId) ?? 0) > Date.now();
+  }
+
   async acquireLock(lockKey: string, ownerToken: string, ttlMs: number): Promise<boolean> {
     const existing = this.locks.get(lockKey);
     if (existing && !this.isExpired(existing.expiresAt)) {
@@ -230,13 +239,17 @@ export class MemoryRoomStateStore implements RoomStateStore {
     return clone(entry.value);
   }
 
-  async setSession(session: SessionRecord, ttlSeconds = DEFAULT_SESSION_TTL_SECONDS): Promise<void> {
+  async setSession(
+    session: SessionRecord,
+    ttlSeconds = DEFAULT_SESSION_TTL_SECONDS,
+    takesPlace = false,
+  ): Promise<void> {
     this.sessions.set(session.sessionId, {
       value: clone(session),
       expiresAt: this.expiryFromSeconds(ttlSeconds),
     });
     const roomPeers = this.getOrCreateMap(this.peerSessions, session.roomId);
-    roomPeers.set(session.peerId, session.sessionId);
+    if (takesPlace || !roomPeers.has(session.peerId)) roomPeers.set(session.peerId, session.sessionId);
   }
 
   async deleteSession(sessionId: string): Promise<void> {

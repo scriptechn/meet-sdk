@@ -85,11 +85,14 @@ export interface MeetingPluginCommands {
   stopScreenShare(): Promise<void>;
   setNoiseSuppression(enabled: boolean): Promise<void>;
   setLowDataMode(enabled: boolean): Promise<void>;
+  setAudioOnly(enabled: boolean): Promise<void>;
   setPreferredVideoPeer(peerId: string | null): Promise<void>;
 
   sendChatMessage(options: SendChatMessageOptions): Promise<ChatMessage | undefined>;
   sendTyping(isTyping: boolean): Promise<void>;
   uploadFile(file: UploadInput, options?: UploadFileOptions): UploadHandle;
+  /** Takes a file off the list of uploads, for example a failed one. One still being sent is cancelled. */
+  dismissUpload(uploadId: string): void;
   getAttachmentDownloadUrl(fileId: string): Promise<PresignedDownloadResult>;
   getChatHistory(options?: { limit?: number; before?: number }): Promise<ChatMessage[]>;
 
@@ -157,6 +160,11 @@ export interface PanelDef<TComponent = ComponentType<PluginComponentProps>> {
   readonly icon?: string | TComponent;
   readonly width?: number | string;
   readonly keepMounted?: boolean;
+  /**
+   * `false` for a panel that must stay open, e.g. one that holds the only way on: it gets no close
+   * button (default: `true`). Your plugin can still close it itself.
+   */
+  readonly closable?: boolean;
   readonly order?: number;
   readonly component: TComponent;
   readonly visible?: (ctx: MeetingPluginContext) => boolean;
@@ -587,11 +595,13 @@ export function createMeetingCommands(params: {
     stopScreenShare: () => client.stopScreenShare(),
     setNoiseSuppression: (enabled) => client.setNoiseSuppression(enabled),
     setLowDataMode: (enabled) => client.setLowDataMode(enabled),
+    setAudioOnly: (enabled) => client.setAudioOnly(enabled),
     setPreferredVideoPeer: (peerId) => client.setPreferredVideoPeer(peerId),
 
     sendChatMessage: (options) => client.sendChatMessage(options),
     sendTyping: (isTyping) => client.sendTyping(isTyping),
     uploadFile: (file, options) => client.uploadFile(file, options),
+    dismissUpload: (uploadId) => client.dismissUpload(uploadId),
     getAttachmentDownloadUrl: (fileId) => client.getAttachmentDownloadUrl(fileId),
     getChatHistory: (options) => client.getChatHistory(options),
 

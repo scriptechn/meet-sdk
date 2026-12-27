@@ -28,7 +28,12 @@ export interface RoomStateStore {
 
   // Sessions
   getSession(sessionId: string): Promise<SessionRecord | null>;
-  setSession(session: SessionRecord, ttlSeconds?: number): Promise<void>;
+  /**
+   * With `takesPlace` this becomes the session of its `peerId`, as `getPeerSessionId()` tells it.
+   * Without it the place stays with the session that has it, so a late write of a replaced
+   * session can't take it back.
+   */
+  setSession(session: SessionRecord, ttlSeconds?: number, takesPlace?: boolean): Promise<void>;
   deleteSession(sessionId: string): Promise<void>;
   getPeerSessionId(roomId: string, peerId: string): Promise<string | null>;
 
@@ -93,6 +98,13 @@ export interface RoomStateStore {
   deleteRecording(roomId: string): Promise<void>;
   /** Optional reverse lookup from recordingId -> roomId for cross-pod / post-room artifact events. */
   getRecordingRoomId?(recordingId: string): Promise<string | null>;
+
+  /**
+   * Optional: says a pod is alive for the next `ttlMs`. With both, a recording whose pod is gone is
+   * noticed within seconds; without them, only after `staleSessionThresholdMs`.
+   */
+  touchPod?(podId: string, ttlMs: number): Promise<void>;
+  isPodAlive?(podId: string): Promise<boolean>;
 
   // Cross-pod Pub/Sub
   publishRoomEvent(roomId: string, envelope: RoomEventEnvelope): Promise<void>;

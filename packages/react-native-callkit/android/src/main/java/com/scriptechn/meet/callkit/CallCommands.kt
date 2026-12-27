@@ -67,8 +67,10 @@ object CallCommands {
     val existing = CallRegistry.get(callId)
 
     return when {
+      // Nobody is being rung, so there is nothing to time out: the person may stay on the
+      // pre-join screen for as long as they like.
       existing == null || existing.system == SystemPhase.ENDED ->
-        present(context, descriptor, direction = "outgoing", phase = SystemPhase.DIALING)
+        present(context, descriptor, direction = "outgoing", phase = SystemPhase.DIALING, timesOut = false)
 
       existing.system == SystemPhase.RINGING && existing.isIncoming ->
         answer(callId) ?: CommandOutcome(existing, false)
@@ -83,6 +85,7 @@ object CallCommands {
     descriptor: Map<String, Any?>,
     direction: String,
     phase: SystemPhase,
+    timesOut: Boolean = true,
   ): CommandOutcome {
     val callId = requireCallId(descriptor)
 
@@ -108,7 +111,12 @@ object CallCommands {
         return@withCall endLocked(callId, "failed") ?: created
       }
 
-      armRingingTimer(callId)
+      if (timesOut) {
+        armRingingTimer(callId)
+      } else if (!TelecomCallCoordinator.activate(callId)) {
+        // Android ends a call that stays "dialing" for two minutes, and a patient may wait longer
+        CallDiagnostics.record(callId, "telecom.activate", "refused")
+      }
       CallRegistry.get(callId)?.let { CommandOutcome(it, true) } ?: created
     }
   }
@@ -191,8 +199,8 @@ object CallCommands {
     if (record.system.isTerminal) return@withCall CommandOutcome(record, false)
 
     if (phase == SessionPhase.JOINED && record.system != SystemPhase.ACCEPTED) {
-      // An answered incoming call is already active in Telecom. An outgoing or
-      // joined call becomes active here, and only here.
+      // An answered incoming call is already active in Telecom, and a joined one since it was
+      // presented. An outgoing call becomes active here, and only here.
       if (!record.isIncoming) TelecomCallCoordinator.activate(callId)
       CallRegistry.setSystem(callId, SystemPhase.ACCEPTED)
     }

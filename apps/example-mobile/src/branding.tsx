@@ -5,6 +5,7 @@ import {
   mobileClinicalLightTheme,
   mobileMeetDarkTheme,
   useMobileMeetTheme,
+  type MeetFormatters,
   type MobileMeetBrandConfig,
   type MobileMeetLabels,
   type MobileMeetTheme,
@@ -63,6 +64,7 @@ const ENDED_REASONS: Readonly<Record<string, string>> = {
   callkit_ended: 'You left the visit.',
   room_closed: 'The doctor ended this visit.',
   moderator_closed: 'The doctor ended this visit.',
+  replaced: 'You joined this visit from another device.',
   kicked: 'You were removed from this visit.',
   lobby_rejected: 'The care team could not admit you to this visit.',
 };
@@ -79,6 +81,8 @@ export const pulseCareLabels: Partial<MobileMeetLabels> = {
   recordingConsentTitle: 'Can we record this visit?',
   recordingConsentMessage: 'Nothing is captured unless everyone accepts.',
   endCall: 'End visit',
+  leaveCall: 'Leave visit',
+  endForAllMessage: 'The visit ends for everyone in it.',
   inCall: (count) => `In the room (${count})`,
   lockRoom: 'Lock visit',
   unlockRoom: 'Unlock visit',
@@ -89,4 +93,21 @@ export const pulseCareLabels: Partial<MobileMeetLabels> = {
   endedReason: (reason) => ENDED_REASONS[reason] ?? null,
   rejoin: 'Rejoin visit',
   done: 'Back to appointments',
+};
+
+/** Chat times and sizes the way PulseCare writes them, and why its server refused a file. */
+export const pulseCareFormatters: MeetFormatters = {
+  time: (timestamp) => {
+    const at = new Date(timestamp);
+    return `${at.getHours()}:${String(at.getMinutes()).padStart(2, '0')}`;
+  },
+  fileSize: (bytes) =>
+    bytes < 1_000_000
+      ? `${Math.max(1, Math.round(bytes / 1_000))} KB`
+      : `${(bytes / 1_000_000).toFixed(1)} MB`,
+  uploadError: ({ status }) => {
+    if (status === 403) return 'This upload took too long to start. Send the file again.';
+    if (status === 413) return 'This file is too large.';
+    return undefined;
+  },
 };

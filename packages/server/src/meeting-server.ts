@@ -6,6 +6,7 @@ import {
   ChatPlaintextPayloadSchema,
   MeetProtocolError,
   type ActiveSpeakerEvent,
+  type AudioOnlyReason,
   type ChatMessage,
   type ChatReplyPreview,
   type ClientAction,
@@ -13,11 +14,14 @@ import {
   type ParticipantSnapshot,
   type ProducerSummary,
   type RecordingArtifact,
+  type SilentRecordingTrack,
   type RecordingConsentState,
+  type RecordingStopReason,
   type RoomStateSnapshot,
   type TranscriptDocument,
   type WireEventFrame,
   type WireRequestFrame,
+  type ProducerLossResult,
   type WireResponseFrame,
 } from '@scriptechn/meet-protocol';
 import { ChatService } from './chat-service.js';
@@ -35,6 +39,9 @@ import type {
   AttachedServerHandle,
   AuditEvent,
   AuthorizedParticipant,
+  AutomaticRecordingOptions,
+  CloseRoomOptions,
+  LobbyLeftReason,
   MeetingServerOptions,
   ProducerRecord,
   RoomEventEnvelope,
@@ -43,12 +50,24 @@ import type {
   SessionRecord,
 } from './types.js';
 
+/** A quick reconnect stays unseen by the others; longer than this and they are told. */
+const AWAY_AFTER_CLOSE_MS = 2_000;
+/** How long a media server may take to answer whether it still has a room. */
+const ROUTER_PROBE_TIMEOUT_MS = 3_000;
+
 const ACTIVE_RECORDING_STATUSES = new Set([
   'consent_pending',
   'starting',
   'recording',
   'stopping',
 ]);
+
+function isStuckStopping(record: RoomRecordingRecord): boolean {
+  return record.status === 'stopping' && Date.now() - record.updatedAt > 30_000;
+}
+
+/** Internal: the room ended before its recorder was ready, so nothing failed. */
+class RoomEndedDuringStartError extends Error {}
 
 const TYPING_THROTTLE_MS = 800;
 
@@ -74,7 +93,12 @@ interface ClientConnection {
   remoteAddress?: string;
   headers?: Record<string, string | string[] | undefined>;
   isAlive: boolean;
+  lastHeardAt: number;
+  /** Nothing was heard from this socket for a while, though it is still open. */
+  silent: boolean;
   closed: boolean;
+  /** WebSocket close code, once closed. Tells an app that was closed from a line that broke. */
+  closeCode?: number;
   leftExplicitly: boolean;
   lastTypingState?: boolean;
   lastTypingBroadcastAt?: number;
@@ -89,6 +113,7 @@ interface AttachedHttpEntry {
   path: string;
   upgradeHandler: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
   heartbeatTimer: ReturnType<typeof setInterval>;
+  silenceTimer: ReturnType<typeof setInterval>;
 }
 
 function normalizeWsPath(rawPath?: string): string {
@@ -145,8 +170,13 @@ export class MeetingServer {
   private readonly driverUnsubscribers: Array<() => void> = [];
   private readonly notifiedTranscripts = new Set<string>();
   private readonly lastActiveSpeakerByRoom = new Map<string, string | null>();
+  /** Recordings whose recorder session lives on this pod (recordingId -> roomId). */
+  private readonly ownedRecordings = new Map<string, string>();
   private staleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private staleSweepRunning = false;
+  private readonly recordingOwnedSince = new Map<string, number>();
+  private podBeatTimer: ReturnType<typeof setInterval> | null = null;
+  private beatRunning = false;
 
   private closing = false;
 
@@ -196,6 +226,10 @@ export class MeetingServer {
         void this.handleRecordingArtifact(artifact);
       });
       this.driverUnsubscribers.push(unsub);
+      const unsubSilent = options.recorder.onTrackSilent?.((track) => {
+        void this.handleSilentRecordingTrack(track);
+      });
+      if (unsubSilent) this.driverUnsubscribers.push(unsubSilent);
     }
 
     if (options.transcription) {
@@ -203,6 +237,15 @@ export class MeetingServer {
         void this.handleTranscriptReady(doc);
       });
       this.driverUnsubscribers.push(unsub);
+    }
+
+    if (options.recording?.automatic && !options.recorder) {
+      options.logger?.error?.('recording.automatic is set without a recorder: nothing will be recorded');
+    }
+
+    if (options.recorder) {
+      this.podBeatTimer = setInterval(() => void this.beat(), Math.ceil(this.podGoneAfterMs() / 3));
+      this.podBeatTimer.unref();
     }
 
     const sweepIntervalMs = options.staleParticipantSweepIntervalMs ?? 30_000;
@@ -312,6 +355,7 @@ export class MeetingServer {
       }
     }, heartbeatIntervalMs);
     heartbeatTimer.unref();
+    const silenceTimer = this.watchForSilence(wss);
 
     const entry: AttachedHttpEntry = {
       httpServer,
@@ -319,6 +363,7 @@ export class MeetingServer {
       path,
       upgradeHandler,
       heartbeatTimer,
+      silenceTimer,
     };
     this.attachedServers.add(entry);
 
@@ -337,10 +382,15 @@ export class MeetingServer {
   async close(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
+    await this.handOverOwnedRecordings();
 
     if (this.staleSweepTimer) {
       clearInterval(this.staleSweepTimer);
       this.staleSweepTimer = null;
+    }
+    if (this.podBeatTimer) {
+      clearInterval(this.podBeatTimer);
+      this.podBeatTimer = null;
     }
 
     for (const timer of this.disconnectTimers.values()) {
@@ -396,6 +446,7 @@ export class MeetingServer {
 
   private async detachEntry(entry: AttachedHttpEntry): Promise<void> {
     clearInterval(entry.heartbeatTimer);
+    clearInterval(entry.silenceTimer);
     entry.httpServer.off('upgrade', entry.upgradeHandler);
     this.attachedServers.delete(entry);
 
@@ -428,6 +479,8 @@ export class MeetingServer {
       remoteAddress: req.socket.remoteAddress,
       headers: req.headers,
       isAlive: true,
+      lastHeardAt: Date.now(),
+      silent: false,
       closed: false,
       leftExplicitly: false,
       frameQueue: Promise.resolve(),
@@ -451,12 +504,10 @@ export class MeetingServer {
       conn.joinTimer.unref();
     }
 
-    ws.on('pong', () => {
-      conn.isAlive = true;
-    });
+    ws.on('pong', () => this.heardFrom(conn));
 
     ws.on('message', (data: RawData) => {
-      conn.isAlive = true;
+      this.heardFrom(conn);
       const text = rawDataToString(data);
       // Process frames sequentially per connection so concurrent join/leave frames cannot race (C2)
       conn.frameQueue = conn.frameQueue
@@ -464,8 +515,9 @@ export class MeetingServer {
         .then(() => this.handleRawMessage(conn, text));
     });
 
-    ws.on('close', () => {
+    ws.on('close', (code: number) => {
       conn.closed = true;
+      conn.closeCode = code;
       if (conn.joinTimer) {
         clearTimeout(conn.joinTimer);
         conn.joinTimer = undefined;
@@ -488,6 +540,67 @@ export class MeetingServer {
     ws.on('error', () => {
       // Closed event handles cleanup
     });
+  }
+
+  private connectionLostAfterMs(): number {
+    return this.options.connectionLostAfterMs ?? 7_000;
+  }
+
+  /**
+   * When a network just stops, its socket stays open for a long time. So sockets are pinged often,
+   * and one that stops answering marks its person as away. The socket itself is left alone: if the
+   * line comes back within the heartbeat, the call goes on without a reconnect.
+   */
+  private watchForSilence(wss: WebSocketServer): ReturnType<typeof setInterval> {
+    const lostAfterMs = this.connectionLostAfterMs();
+    const tickMs = Math.max(20, Math.floor(lostAfterMs / 7));
+    let lastTickAt = Date.now();
+    let ticks = 0;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      // This process was busy or asleep: what arrived meanwhile hasn't been read yet
+      const stalledMs = Math.max(0, now - lastTickAt - tickMs * 2);
+      lastTickAt = now;
+      ticks += 1;
+      for (const ws of wss.clients) {
+        const conn = this.findConnectionBySocket(ws);
+        if (!conn || conn.closed) continue;
+        conn.lastHeardAt += stalledMs;
+        if (ticks % 3 === 0) {
+          try {
+            ws.ping();
+          } catch {
+            // Ignore ping failures on closing sockets
+          }
+        }
+        if (!conn.silent && now - conn.lastHeardAt >= lostAfterMs) {
+          conn.silent = true;
+          this.queueAway(conn, true);
+        }
+      }
+    }, tickMs);
+    timer.unref();
+    return timer;
+  }
+
+  private heardFrom(conn: ClientConnection): void {
+    conn.isAlive = true;
+    conn.lastHeardAt = Date.now();
+    if (conn.silent) {
+      conn.silent = false;
+      this.queueAway(conn, false);
+    }
+  }
+
+  /** In order with the connection's own frames, so a leave or a newer mark is never overwritten. */
+  private queueAway(conn: ClientConnection, away: boolean): void {
+    conn.frameQueue = conn.frameQueue
+      .catch(() => {})
+      .then(async () => {
+        if (conn.closed || conn.silent !== away) return;
+        await this.setPeerAway(conn, away);
+      })
+      .catch(() => {});
   }
 
   private clearDisconnectTimer(connectionId?: string): void {
@@ -640,33 +753,169 @@ export class MeetingServer {
 
     // Mark session as temporarily disconnected and allow grace window for session.resume
     const session = await this.stateStore.getSession(sessionId);
-    if (session && session.connectionId === conn.connectionId) {
+    if (
+      session &&
+      session.connectionId === conn.connectionId &&
+      (await this.isCurrentPeerSession(session))
+    ) {
       session.connected = false;
       session.lastSeenAt = Date.now();
       await this.stateStore.setSession(session);
+      if (session.status === 'lobby') {
+        await this.setPeerAway(conn, true);
+      } else {
+        const awayTimer = setTimeout(
+          () => void this.setPeerAway(conn, true).catch(() => {}),
+          Math.min(AWAY_AFTER_CLOSE_MS, this.connectionLostAfterMs()),
+        );
+        awayTimer.unref();
+      }
 
       const graceMs = this.options.disconnectGraceMs ?? 60_000;
       const timer = setTimeout(() => {
         this.disconnectTimers.delete(conn.connectionId);
-        void this.expireDisconnectedSession(sessionId, conn.connectionId);
+        void this.expireDisconnectedSession(sessionId, conn);
       }, graceMs);
       timer.unref();
       this.disconnectTimers.set(conn.connectionId, timer);
     }
   }
 
+  /**
+   * Tells the others that this person's connection dropped and may come back, or that it is back.
+   * Does nothing once another connection took over their session.
+   */
+  private async setPeerAway(conn: ClientConnection, away: boolean): Promise<void> {
+    const { roomId, peerId, sessionId } = conn;
+    if (this.closing || conn.leftExplicitly || !roomId || !peerId || !sessionId) return;
+    const session = await this.stateStore.getSession(sessionId);
+    if (
+      !session ||
+      session.connectionId !== conn.connectionId ||
+      !(await this.isCurrentPeerSession(session))
+    ) {
+      return;
+    }
+    const waiting = session.status === 'lobby';
+    const current = waiting
+      ? await this.stateStore.getLobbyPeer(roomId, peerId)
+      : await this.stateStore.getParticipant(roomId, peerId);
+    if (!current || (current.away === true) === away) return;
+    await this.writePeerAway(roomId, current, waiting, away);
+
+    // They may have resumed, joined again or left while this was being written: put that right
+    const nowId = await this.stateStore.getPeerSessionId(roomId, peerId);
+    const now = nowId ? await this.stateStore.getSession(nowId) : null;
+    if (!now) {
+      await (waiting
+        ? this.stateStore.removeLobbyPeer(roomId, peerId)
+        : this.stateStore.removeParticipant(roomId, peerId));
+    } else if (away && now.connected && now.connectionId !== conn.connectionId) {
+      await this.writePeerAway(roomId, now.participant, now.status === 'lobby', false);
+    }
+  }
+
+  private async writePeerAway(
+    roomId: string,
+    snapshot: ParticipantSnapshot,
+    waiting: boolean,
+    away: boolean,
+  ): Promise<void> {
+    const { away: _before, ...rest } = snapshot;
+    const peer: ParticipantSnapshot = away ? { ...rest, away: true } : rest;
+    if (waiting) {
+      await this.stateStore.upsertLobbyPeer(roomId, peer);
+      await this.publishLobbyPeerWaiting(roomId, peer);
+      return;
+    }
+    await this.stateStore.upsertParticipant(roomId, peer);
+    await this.publishPeerUpdated(roomId, peer);
+  }
+
+  private async publishPeerUpdated(roomId: string, peer: ParticipantSnapshot): Promise<void> {
+    await this.stateStore.publishRoomEvent(roomId, {
+      roomId,
+      event: 'peer.updated',
+      data: { peer },
+      excludePeerId: peer.peerId,
+    });
+  }
+
+  private async publishLobbyPeerWaiting(roomId: string, peer: ParticipantSnapshot): Promise<void> {
+    await this.stateStore.publishRoomEvent(roomId, {
+      roomId,
+      event: 'lobby.peerWaiting',
+      data: { peer },
+      audience: 'permission:room:lobby',
+    });
+  }
+
+  private notifyLobbyWaiting(
+    roomId: string,
+    participant: ParticipantSnapshot,
+    resumed: boolean,
+  ): void {
+    if (!this.options.events?.onLobbyPeerWaiting) return;
+    void Promise.resolve(
+      this.options.events.onLobbyPeerWaiting({ roomId, participant, resumed }),
+    ).catch(() => {});
+  }
+
+  /**
+   * Takes a person off the waiting list on the screens and tells the application why they left.
+   * `hostReason` is left out when they are still waiting, on a newer device.
+   */
+  private async publishLobbyPeerLeft(
+    roomId: string,
+    participant: ParticipantSnapshot,
+    reason: string,
+    hostReason?: LobbyLeftReason,
+  ): Promise<void> {
+    await this.stateStore.publishRoomEvent(roomId, {
+      roomId,
+      event: 'lobby.peerLeft',
+      data: { peerId: participant.peerId, reason },
+      audience: 'permission:room:lobby',
+    });
+    if (hostReason && this.options.events?.onLobbyPeerLeft) {
+      const { away: _away, ...person } = participant;
+      void Promise.resolve(
+        this.options.events.onLobbyPeerLeft({ roomId, participant: person, reason: hostReason }),
+      ).catch(() => {});
+    }
+  }
+
   private async expireDisconnectedSession(
     sessionId: string,
-    expectedConnectionId: string,
+    conn: ClientConnection,
   ): Promise<void> {
     if (this.closing) return;
     const session = await this.stateStore.getSession(sessionId);
     if (!session) return;
     // If client resumed on this or another pod, connectionId has changed -> do nothing!
-    if (session.connectionId !== expectedConnectionId || session.connected) {
+    if (session.connectionId !== conn.connectionId || session.connected) {
       return;
     }
-    await this.cleanupParticipant(session.roomId, session.peerId, session.sessionId, 'disconnect');
+    // The participant joined again from another device (possibly on another pod): their
+    // participant entry and media now belong to that session.
+    if (!(await this.isCurrentPeerSession(session))) {
+      return;
+    }
+    // 1000, 1001 and 1005 are a deliberate close: the page or app was closed. A line that broke has none.
+    const closedByPerson = [1000, 1001, 1005].includes(conn.closeCode ?? 1006);
+    await this.cleanupParticipant(
+      session.roomId,
+      session.peerId,
+      session.sessionId,
+      'disconnect',
+      closedByPerson ? 'closed' : 'connection_lost',
+    );
+  }
+
+  /** False once a newer join by the same participant took this session's place. */
+  private async isCurrentPeerSession(session: SessionRecord): Promise<boolean> {
+    const currentId = await this.stateStore.getPeerSessionId(session.roomId, session.peerId);
+    return currentId === session.sessionId;
   }
 
   private async attachLocalConnectionToRoom(roomId: string, connectionId: string): Promise<void> {
@@ -691,16 +940,46 @@ export class MeetingServer {
       if (!this.options.recorder) {
         this.lastActiveSpeakerByRoom.delete(roomId);
       }
-      const unsub = this.roomUnsubscribers.get(roomId);
-      if (unsub) {
-        this.roomUnsubscribers.delete(roomId);
-        try {
-          await unsub();
-        } catch {
-          // Ignore unsubscribe errors
-        }
-      }
+      await this.releaseRoomSubscriptionIfUnused(roomId);
     }
+  }
+
+  /** A pod running a room's recorder still needs its commands after its last socket leaves. */
+  private needsRoomSubscription(roomId: string): boolean {
+    if (this.roomLocalConnections.has(roomId)) return true;
+    for (const ownedRoomId of this.ownedRecordings.values()) {
+      if (ownedRoomId === roomId) return true;
+    }
+    return false;
+  }
+
+  private async releaseRoomSubscriptionIfUnused(roomId: string): Promise<void> {
+    if (this.needsRoomSubscription(roomId)) return;
+    const unsub = this.roomUnsubscribers.get(roomId);
+    if (!unsub) return;
+    this.roomUnsubscribers.delete(roomId);
+    try {
+      await unsub();
+    } catch {
+      // Ignore unsubscribe errors
+    }
+  }
+
+  private async takeRecordingOwnership(record: RoomRecordingRecord): Promise<void> {
+    record.ownerPodId = this.podId;
+    record.ownerSeenAt = Date.now();
+    this.ownedRecordings.set(record.recordingId, record.roomId);
+    this.recordingOwnedSince.set(record.recordingId, Date.now());
+    await this.stateStore.touchPod?.(this.podId, this.podGoneAfterMs());
+    await this.ensureRoomSubscription(record.roomId);
+  }
+
+  private async releaseRecordingOwnership(recordingId: string): Promise<void> {
+    const roomId = this.ownedRecordings.get(recordingId);
+    if (roomId === undefined) return;
+    this.ownedRecordings.delete(recordingId);
+    this.recordingOwnedSince.delete(recordingId);
+    await this.releaseRoomSubscriptionIfUnused(roomId);
   }
 
   private async ensureRoomSubscription(roomId: string): Promise<void> {
@@ -715,7 +994,7 @@ export class MeetingServer {
       const unsub = await this.stateStore.subscribeRoom(roomId, (envelope) => {
         void this.handleRoomEvent(envelope);
       });
-      if (this.closing || !this.roomLocalConnections.has(roomId)) {
+      if (this.closing || !this.needsRoomSubscription(roomId)) {
         await unsub();
         return;
       }
@@ -732,6 +1011,28 @@ export class MeetingServer {
 
   private async handleRoomEvent(envelope: RoomEventEnvelope): Promise<void> {
     if (this.closing) return;
+    if (envelope.control?.kind === 'recorderCmd') {
+      const ctrl = envelope.control;
+      if (ctrl.targetPodId !== this.podId || !this.options.recorder) return;
+      try {
+        if (ctrl.command === 'stop') {
+          await this.stopOwnedRecording(ctrl.recordingId, ctrl.reason ?? 'user');
+        } else if (ctrl.command === 'attach' && ctrl.producer) {
+          await this.options.recorder.attachProducer({
+            recordingId: ctrl.recordingId,
+            ...ctrl.producer,
+          });
+        } else if (ctrl.command === 'detach' && ctrl.producer) {
+          await this.options.recorder.detachProducer({
+            recordingId: ctrl.recordingId,
+            producerId: ctrl.producer.producerId,
+          });
+        }
+      } catch {
+        // Owning pod best-effort command execution
+      }
+      return;
+    }
     const connIds = this.roomLocalConnections.get(envelope.roomId);
     if (!connIds || connIds.size === 0) return;
 
@@ -745,32 +1046,13 @@ export class MeetingServer {
     if (envelope.control) {
       const ctrl = envelope.control;
 
-      if (ctrl.kind === 'recorderCmd') {
-        if (ctrl.targetPodId === this.podId && this.options.recorder) {
-          try {
-            if (ctrl.command === 'stop') {
-              await this.options.recorder.stopRecording(ctrl.recordingId, ctrl.reason ?? 'user');
-            } else if (ctrl.command === 'attach' && ctrl.producer) {
-              await this.options.recorder.attachProducer({
-                recordingId: ctrl.recordingId,
-                ...ctrl.producer,
-              });
-            } else if (ctrl.command === 'detach' && ctrl.producer) {
-              await this.options.recorder.detachProducer({
-                recordingId: ctrl.recordingId,
-                producerId: ctrl.producer.producerId,
-              });
-            }
-          } catch {
-            // Owning pod best-effort command execution
-          }
-        }
-        return;
-      }
-
       if (ctrl.kind === 'evictSession') {
         for (const conn of localConns) {
-          if (conn.peerId === ctrl.peerId && conn.connectionId !== ctrl.keepConnectionId) {
+          if (
+            conn.peerId === ctrl.peerId &&
+            conn.connectionId !== ctrl.keepConnectionId &&
+            (!ctrl.sessionId || conn.sessionId === ctrl.sessionId)
+          ) {
             conn.leftExplicitly = true;
             this.clearDisconnectTimer(conn.connectionId);
             await this.detachLocalConnectionFromRoom(envelope.roomId, conn.connectionId);
@@ -1089,7 +1371,7 @@ export class MeetingServer {
     if (!this.options.recorder) return;
     if (!record.ownerPodId || record.ownerPodId === this.podId) {
       if (command === 'stop') {
-        await this.options.recorder.stopRecording(record.recordingId, opts?.reason ?? 'user');
+        await this.stopOwnedRecording(record.recordingId, opts?.reason ?? 'user');
       } else if (command === 'attach' && opts?.producer) {
         await this.options.recorder.attachProducer({
           recordingId: record.recordingId,
@@ -1118,6 +1400,17 @@ export class MeetingServer {
         ...(opts?.producer ? { producer: opts.producer } : {}),
       },
     });
+  }
+
+  private async stopOwnedRecording(
+    recordingId: string,
+    reason: RecordingStopReason,
+  ): Promise<void> {
+    try {
+      await this.options.recorder?.stopRecording(recordingId, reason);
+    } finally {
+      await this.releaseRecordingOwnership(recordingId);
+    }
   }
 
   private async withRoomLifecycleLock<T>(roomId: string, fn: () => Promise<T>): Promise<T> {
@@ -1273,9 +1566,16 @@ export class MeetingServer {
       iceServers,
       recording: recording
         ? {
-            status: recording.status,
+            // Someone who joined a running recording is still to be asked, and isn't recorded until then
+            status:
+              recording.status === 'recording' &&
+              recording.requireConsent &&
+              !recording.consent?.responses[participant.peerId]
+                ? 'consent_pending'
+                : recording.status,
             recordingId: recording.recordingId,
             ...(recording.consent ? { consent: recording.consent } : {}),
+            ...(recording.automatic ? { automatic: true } : {}),
           }
         : { status: 'idle' },
       ...(conn.cryptoSession
@@ -1383,6 +1683,13 @@ export class MeetingServer {
         );
       case 'media.requestConsumerKeyFrame':
         return this.handleRequestConsumerKeyFrame(conn, payload as { consumerId: string });
+      case 'media.getProducerLoss':
+        return this.handleGetProducerLoss(conn, payload as { producerIds: string[] });
+      case 'media.setAudioOnly':
+        return this.handleSetAudioOnly(
+          conn,
+          payload as { audioOnly: boolean; reason: AudioOnlyReason },
+        );
 
       case 'chat.keyExchange':
         return this.handleChatKeyExchange(conn, payload as { clientPublicKey: string });
@@ -1514,7 +1821,8 @@ export class MeetingServer {
     }
 
     if ('denied' in authResult) {
-      throw new MeetProtocolError('UNAUTHORIZED', authResult.reason);
+      // `fromHost`: these are the application's words, so clients show them as written
+      throw new MeetProtocolError('UNAUTHORIZED', authResult.reason, { fromHost: true });
     }
 
     const isHostLobby = 'lobby' in authResult;
@@ -1559,9 +1867,7 @@ export class MeetingServer {
           throw new MeetProtocolError('ROOM_CLOSED', 'Room has been closed');
         }
         await this.pruneStaleParticipantsLocked(existing.roomId, peerId, now);
-        if (await this.shouldRecoverRoomMediaOnJoin(existing)) {
-          await this.recoverRoomRouterLocked(existing, authorized.region);
-        }
+        await this.ensureRoomMediaLocked(existing, authorized.region);
       } else {
         let created: { nodeId: string; routerId: string; rtpCapabilities: Record<string, unknown> };
         try {
@@ -1570,7 +1876,7 @@ export class MeetingServer {
             region: authorized.region,
           });
         } catch (err) {
-          if (err instanceof MeetProtocolError) throw err;
+          if (err instanceof MeetProtocolError && !this.isRecoverableMediaRouterError(err)) throw err;
           throw new MeetProtocolError(
             'MEDIA_WORKER_UNAVAILABLE',
             err instanceof Error ? err.message : 'Failed to allocate media router',
@@ -1612,7 +1918,9 @@ export class MeetingServer {
 
       if (!isHostLobby && this.options.maxParticipantsPerRoom !== undefined) {
         const existingParticipants = await this.stateStore.listParticipants(existing.roomId);
-        if (existingParticipants.length >= this.options.maxParticipantsPerRoom) {
+        // A participant switching devices takes over their own place
+        const others = existingParticipants.filter((p) => p.peerId !== peerId);
+        if (others.length >= this.options.maxParticipantsPerRoom) {
           throw new MeetProtocolError('ROOM_FULL', 'Room is full');
         }
       }
@@ -1635,6 +1943,9 @@ export class MeetingServer {
             reason: 'Replaced by new connection',
           },
         });
+        // Drop the old device's media and presence, so others never keep its frozen tile. Its
+        // session record stays until it expires: that is how a late resume learns the reason.
+        await this.releasePeerState(existing.roomId, peerId, 'replaced');
       }
 
       if (conn.closed) {
@@ -1672,7 +1983,7 @@ export class MeetingServer {
         lastSeenAt: now,
       };
       await Promise.all([
-        this.stateStore.setSession(sessionRecord),
+        this.stateStore.setSession(sessionRecord, undefined, true),
         status === 'joined'
           ? this.stateStore.upsertParticipant(existing.roomId, participant)
           : this.stateStore.upsertLobbyPeer(existing.roomId, participant),
@@ -1696,6 +2007,8 @@ export class MeetingServer {
         excludePeerId: peerId,
       });
       await this.notifyLateJoinerIfRecordingRequiresConsent(room.roomId, peerId);
+      void this.noticeLostRecording(room.roomId).catch(() => {});
+      void this.ensureAutomaticRecording(room.roomId, 'joined');
       if (this.options.events?.onParticipantJoined) {
         void Promise.resolve(
           this.options.events.onParticipantJoined({
@@ -1706,12 +2019,8 @@ export class MeetingServer {
         ).catch(() => {});
       }
     } else {
-      await this.stateStore.publishRoomEvent(room.roomId, {
-        roomId: room.roomId,
-        event: 'lobby.peerWaiting',
-        data: { peer: participant },
-        audience: 'permission:room:lobby',
-      });
+      await this.publishLobbyPeerWaiting(room.roomId, participant);
+      this.notifyLobbyWaiting(room.roomId, participant, false);
     }
 
     this.emitAudit({
@@ -1743,8 +2052,8 @@ export class MeetingServer {
       );
     }
 
-    const existingSession = await this.stateStore.getSession(payload.sessionId);
-    if (!existingSession || existingSession.roomId !== payload.roomId) {
+    const knownSession = await this.stateStore.getSession(payload.sessionId);
+    if (!knownSession || knownSession.roomId !== payload.roomId) {
       throw new MeetProtocolError('UNAUTHORIZED', 'Session not found or expired');
     }
 
@@ -1763,90 +2072,119 @@ export class MeetingServer {
     }
 
     if ('denied' in authResult) {
-      throw new MeetProtocolError('UNAUTHORIZED', authResult.reason);
+      // `fromHost`: these are the application's words, so clients show them as written
+      throw new MeetProtocolError('UNAUTHORIZED', authResult.reason, { fromHost: true });
     }
 
     const authorized: AuthorizedParticipant =
       'lobby' in authResult ? authResult.participant : authResult;
 
-    if (authorized.participantId !== existingSession.participantId) {
+    if (authorized.participantId !== knownSession.participantId) {
       throw new MeetProtocolError(
         'FORBIDDEN',
         'Session does not belong to the authenticated participant',
       );
     }
 
-    const refreshedParticipant: ParticipantSnapshot = {
-      ...existingSession.participant,
-      displayName: authorized.displayName,
-      permissions: [...authorized.permissions],
-      ...(authorized.role ? { role: authorized.role } : {}),
-      ...(authorized.avatarUrl ? { avatarUrl: authorized.avatarUrl } : {}),
-      ...(authorized.publicMetadata ? { publicMetadata: authorized.publicMetadata } : {}),
-    };
+    // Under the lock a join takes too: a device replaced while it resumes must not come back beside
+    // the newer one
+    const { existingSession, refreshedParticipant, wasAway } = await this.withRoomLifecycleLock(
+      room.roomId,
+      async () => {
+        const existingSession = await this.stateStore.getSession(payload.sessionId);
+        if (!existingSession) {
+          throw new MeetProtocolError('UNAUTHORIZED', 'Session not found or expired');
+        }
+        // A replaced device that comes back online must not take the call from the newer one
+        if (!(await this.isCurrentPeerSession(existingSession))) {
+          throw new MeetProtocolError('UNAUTHORIZED', 'Session was replaced by a newer join', {
+            reason: 'session_replaced',
+          });
+        }
 
-    let cryptoSession: ActiveCryptoSession | undefined;
-    if (payload.clientPublicKey && this.cryptoManager.mode !== 'disabled') {
-      cryptoSession = await this.cryptoManager.establishSession({
-        roomId: room.roomId,
-        sessionId: existingSession.sessionId,
-        clientPublicKey: payload.clientPublicKey,
-      });
-    }
-    if (conn.closed) {
-      throw new MeetProtocolError('UNAUTHORIZED', 'Connection closed during resume');
-    }
+        const refreshedParticipant: ParticipantSnapshot = {
+          ...existingSession.participant,
+          displayName: authorized.displayName,
+          permissions: [...authorized.permissions],
+          ...(authorized.role ? { role: authorized.role } : {}),
+          ...(authorized.avatarUrl ? { avatarUrl: authorized.avatarUrl } : {}),
+          ...(authorized.publicMetadata ? { publicMetadata: authorized.publicMetadata } : {}),
+        };
 
-    if (conn.joinTimer) {
-      clearTimeout(conn.joinTimer);
-      conn.joinTimer = undefined;
-    }
+        let cryptoSession: ActiveCryptoSession | undefined;
+        if (payload.clientPublicKey && this.cryptoManager.mode !== 'disabled') {
+          cryptoSession = await this.cryptoManager.establishSession({
+            roomId: room.roomId,
+            sessionId: existingSession.sessionId,
+            clientPublicKey: payload.clientPublicKey,
+          });
+        }
+        if (conn.closed) {
+          throw new MeetProtocolError('UNAUTHORIZED', 'Connection closed during resume');
+        }
 
-    // Cancel any lingering disconnect grace timer for the previous connection on this pod
-    this.clearDisconnectTimer(existingSession.connectionId);
+        if (conn.joinTimer) {
+          clearTimeout(conn.joinTimer);
+          conn.joinTimer = undefined;
+        }
 
-    // Evict previous live connection on any pod if still open
-    await this.stateStore.publishRoomEvent(room.roomId, {
-      roomId: room.roomId,
-      event: 'peer.updated',
-      data: { peerId: existingSession.peerId },
-      control: {
-        kind: 'evictSession',
-        peerId: existingSession.peerId,
-        keepConnectionId: conn.connectionId,
-        reason: 'Session resumed on another connection',
+        // Cancel any lingering disconnect grace timer for the previous connection on this pod
+        this.clearDisconnectTimer(existingSession.connectionId);
+
+        // Evict previous live connection on any pod if still open
+        await this.stateStore.publishRoomEvent(room.roomId, {
+          roomId: room.roomId,
+          event: 'peer.updated',
+          data: { peerId: existingSession.peerId },
+          control: {
+            kind: 'evictSession',
+            peerId: existingSession.peerId,
+            sessionId: existingSession.sessionId,
+            keepConnectionId: conn.connectionId,
+            reason: 'Session resumed on another connection',
+          },
+        });
+
+        if (conn.closed) {
+          throw new MeetProtocolError('UNAUTHORIZED', 'Connection closed during resume');
+        }
+
+        conn.roomId = room.roomId;
+        conn.sessionId = existingSession.sessionId;
+        conn.peerId = existingSession.peerId;
+        conn.participant = refreshedParticipant;
+        conn.state = existingSession.status;
+        conn.cryptoSession = cryptoSession;
+        conn.leftExplicitly = false;
+
+        await this.attachLocalConnectionToRoom(room.roomId, conn.connectionId);
+
+        const updatedSession: SessionRecord = {
+          ...existingSession,
+          participant: refreshedParticipant,
+          ...(authorized.opaqueMetadata ? { opaqueMetadata: authorized.opaqueMetadata } : {}),
+          podId: this.podId,
+          connectionId: conn.connectionId,
+          connected: true,
+          lastSeenAt: Date.now(),
+        };
+        const wasAway =
+          existingSession.status === 'joined' &&
+          (await this.stateStore.getParticipant(room.roomId, existingSession.peerId))?.away === true;
+        await Promise.all([
+          this.stateStore.setSession(updatedSession),
+          existingSession.status === 'joined'
+            ? this.stateStore.upsertParticipant(room.roomId, refreshedParticipant)
+            : this.stateStore.upsertLobbyPeer(room.roomId, refreshedParticipant),
+        ]);
+        return { existingSession, refreshedParticipant, wasAway };
       },
-    });
-
-    if (conn.closed) {
-      throw new MeetProtocolError('UNAUTHORIZED', 'Connection closed during resume');
+    );
+    if (existingSession.status === 'lobby') {
+      await this.publishLobbyPeerWaiting(room.roomId, refreshedParticipant);
+    } else if (wasAway) {
+      await this.publishPeerUpdated(room.roomId, refreshedParticipant);
     }
-
-    conn.roomId = room.roomId;
-    conn.sessionId = existingSession.sessionId;
-    conn.peerId = existingSession.peerId;
-    conn.participant = refreshedParticipant;
-    conn.state = existingSession.status;
-    conn.cryptoSession = cryptoSession;
-    conn.leftExplicitly = false;
-
-    await this.attachLocalConnectionToRoom(room.roomId, conn.connectionId);
-
-    const updatedSession: SessionRecord = {
-      ...existingSession,
-      participant: refreshedParticipant,
-      ...(authorized.opaqueMetadata ? { opaqueMetadata: authorized.opaqueMetadata } : {}),
-      podId: this.podId,
-      connectionId: conn.connectionId,
-      connected: true,
-      lastSeenAt: Date.now(),
-    };
-    await Promise.all([
-      this.stateStore.setSession(updatedSession),
-      existingSession.status === 'joined'
-        ? this.stateStore.upsertParticipant(room.roomId, refreshedParticipant)
-        : this.stateStore.upsertLobbyPeer(room.roomId, refreshedParticipant),
-    ]);
 
     if (conn.closed) {
       conn.leftExplicitly = true;
@@ -1854,7 +2192,9 @@ export class MeetingServer {
       throw new MeetProtocolError('UNAUTHORIZED', 'Connection closed during resume');
     }
 
-    if (this.options.events?.onParticipantJoined) {
+    if (existingSession.status === 'lobby') {
+      this.notifyLobbyWaiting(room.roomId, refreshedParticipant, true);
+    } else if (this.options.events?.onParticipantJoined) {
       void Promise.resolve(
         this.options.events.onParticipantJoined({
           roomId: room.roomId,
@@ -1862,6 +2202,11 @@ export class MeetingServer {
           resumed: true,
         }),
       ).catch(() => {});
+    }
+
+    if (existingSession.status === 'joined') {
+      void this.noticeLostRecording(room.roomId).catch(() => {});
+      void this.ensureAutomaticRecording(room.roomId, 'joined');
     }
 
     this.emitAudit({
@@ -1919,7 +2264,29 @@ export class MeetingServer {
     peerId: string,
     sessionId: string,
     reason: string,
+    lobbyReason: LobbyLeftReason = reason === 'leave' ? 'left' : 'connection_lost',
   ): Promise<void> {
+    const recording = await this.releasePeerState(roomId, peerId, reason, sessionId, lobbyReason);
+
+    // Re-evaluate pending recording consent if a peer left while consent was pending
+    if (recording && recording.status === 'consent_pending') {
+      await this.reevaluateRecordingConsentAfterLeave(roomId, peerId);
+    }
+
+    await this.teardownRoomIfEmpty(roomId);
+  }
+
+  /**
+   * Closes a peer's media and removes their participant/lobby entry, telling the room. Does not
+   * take the room lifecycle lock, so a join may call it while holding that lock.
+   */
+  private async releasePeerState(
+    roomId: string,
+    peerId: string,
+    reason: string,
+    sessionId?: string,
+    lobbyReason?: LobbyLeftReason,
+  ): Promise<RoomRecordingRecord | null> {
     // Batch all participant + media state reads in a single concurrent round-trip
     const [joinedParticipant, lobbyParticipant, producers, consumers, transports, recording] =
       await Promise.all([
@@ -2001,7 +2368,7 @@ export class MeetingServer {
       deleteMediaTask,
       this.stateStore.removeParticipant(roomId, peerId),
       this.stateStore.removeLobbyPeer(roomId, peerId),
-      this.stateStore.deleteSession(sessionId),
+      ...(sessionId ? [this.stateStore.deleteSession(sessionId)] : []),
       ...producers.map((producer) =>
         this.stateStore.publishRoomEvent(roomId, {
           roomId,
@@ -2016,6 +2383,8 @@ export class MeetingServer {
         roomId,
         event: 'peer.left',
         data: { peerId, participantId: participant.participantId, reason },
+        // With Redis this can arrive after the same participant's newer device has joined
+        excludePeerId: peerId,
       });
       if (this.options.events?.onParticipantLeft) {
         void Promise.resolve(
@@ -2024,11 +2393,14 @@ export class MeetingServer {
       }
     }
 
-    // Re-evaluate pending recording consent if a peer left while consent was pending
-    if (recording && recording.status === 'consent_pending') {
-      await this.reevaluateRecordingConsentAfterLeave(roomId, peerId);
+    if (!wasJoined && lobbyParticipant) {
+      await this.publishLobbyPeerLeft(roomId, lobbyParticipant, reason, lobbyReason);
     }
 
+    return recording;
+  }
+
+  private async teardownRoomIfEmpty(roomId: string): Promise<void> {
     // Tear down router & room state under lifecycle lock so concurrent joins cannot race (H9)
     await this.withRoomLifecycleLock(roomId, async () => {
       const [remainingParticipants, remainingLobby] = await Promise.all([
@@ -2042,6 +2414,7 @@ export class MeetingServer {
           const activeRec = await this.stateStore.getRecording(roomId);
           if (activeRec && ACTIVE_RECORDING_STATUSES.has(activeRec.status) && this.options.recorder) {
             if (activeRec.status === 'recording' || activeRec.status === 'starting') {
+              await this.markRecordingStopping(activeRec);
               await this.dispatchRecorderCommand(activeRec, 'stop', { reason: 'room_closed' }).catch(
                 () => {},
               );
@@ -2526,6 +2899,46 @@ export class MeetingServer {
 
   // --- Chat, Envelope Crypto & S3 File Uploads ---
 
+  /** Tells a client that sees packet loss whether it happened before the media server. */
+  private async handleGetProducerLoss(
+    conn: ClientConnection,
+    payload: { producerIds: string[] },
+  ): Promise<ProducerLossResult> {
+    const { media } = this.options;
+    const loss: Record<string, number> = {};
+    if (media.getProducerLoss) {
+      await Promise.all(
+        payload.producerIds.map(async (producerId) => {
+          const producer = await this.stateStore.getProducer(conn.roomId!, producerId);
+          if (!producer) return;
+          const pct = await media.getProducerLoss!({
+            nodeId: producer.mediaNodeId,
+            producerId,
+          }).catch(() => null); // Unknown, such as from a media worker older than this server
+          if (pct !== null) loss[producerId] = pct;
+        }),
+      );
+    }
+    return { loss };
+  }
+
+  private handleSetAudioOnly(
+    conn: ClientConnection,
+    payload: { audioOnly: boolean; reason: AudioOnlyReason },
+  ): { audioOnly: boolean } {
+    if (this.options.events?.onAudioOnlyChanged) {
+      void Promise.resolve(
+        this.options.events.onAudioOnlyChanged({
+          roomId: conn.roomId!,
+          participant: conn.participant!,
+          audioOnly: payload.audioOnly,
+          reason: payload.reason,
+        }),
+      ).catch(() => {});
+    }
+    return { audioOnly: payload.audioOnly };
+  }
+
   private async handleChatKeyExchange(
     conn: ClientConnection,
     payload: { clientPublicKey: string },
@@ -2687,6 +3100,7 @@ export class MeetingServer {
       roomId: conn.roomId!,
       limit: payload.limit,
       before: payload.before,
+      participant: conn.participant!,
     });
 
     if (conn.cryptoSession && this.cryptoManager.mode !== 'disabled') {
@@ -2704,6 +3118,7 @@ export class MeetingServer {
     return this.chatService.requestDownload({
       roomId: conn.roomId!,
       fileId: payload.fileId,
+      participant: conn.participant!,
     });
   }
 
@@ -2778,6 +3193,9 @@ export class MeetingServer {
   ): Promise<void> {
     if (!this.options.recorder) return;
     try {
+      // Checked before taking the lock, so a slow recorder start never delays the person joining
+      const latest = await this.stateStore.getRecording(roomId);
+      if (!latest?.requireConsent) return;
       await this.withRecordingLock(roomId, async () => {
         const record = await this.stateStore.getRecording(roomId);
         if (!record || !record.requireConsent) return;
@@ -2850,91 +3268,367 @@ export class MeetingServer {
     return this.withRecordingLock(roomId, async () => {
       const existing = await this.stateStore.getRecording(roomId);
       // Recover automatically if a prior stop got stuck > 30s (H11)
-      if (existing && existing.status === 'stopping' && Date.now() - existing.updatedAt > 30_000) {
-        existing.status = 'failed';
-        existing.updatedAt = Date.now();
-        await this.stateStore.setRecording(existing);
-      } else if (existing && ACTIVE_RECORDING_STATUSES.has(existing.status)) {
+      if (existing && ACTIVE_RECORDING_STATUSES.has(existing.status) && !isStuckStopping(existing)) {
         throw new MeetProtocolError('RECORDING_ALREADY_ACTIVE', 'Recording is already active');
       }
+      return this.beginRecordingLocked(room, {
+        requestedBy: conn.participant!,
+        requireConsent:
+          this.options.recording?.requireConsentByDefault ?? payload.requireConsent ?? true,
+        audioOnly: payload.audioOnly ?? this.options.recording?.defaultAudioOnly ?? false,
+        title: payload.title,
+        metadata: payload.metadata,
+        // In a room the server records, a restart by a participant is just as unstoppable
+        automatic: existing?.automatic === true,
+      });
+    });
+  }
 
-      const requireConsent =
-        payload.requireConsent ?? this.options.recording?.requireConsentByDefault ?? true;
-      const audioOnly =
-        payload.audioOnly ?? this.options.recording?.defaultAudioOnly ?? false;
+  /** Creates the record and starts capturing, or asks for consent first. Needs the recording lock. */
+  private async beginRecordingLocked(
+    room: RoomRecord,
+    params: {
+      requestedBy: ParticipantSnapshot | null;
+      requireConsent: boolean;
+      audioOnly: boolean;
+      title?: string;
+      metadata?: Record<string, unknown>;
+      automatic: boolean;
+      retryOf?: RoomRecordingRecord;
+    },
+  ) {
+    const { roomId } = room;
+    const { requestedBy, requireConsent, audioOnly } = params;
+    const participants = await this.stateStore.listParticipants(roomId);
+    // Whoever agreed to the recording this one replaces isn't asked twice in one call
+    const responses: Record<string, 'accepted' | 'declined'> = {};
+    for (const { peerId } of participants) {
+      if (params.retryOf?.consent?.responses[peerId] === 'accepted') responses[peerId] = 'accepted';
+    }
+    if (requestedBy) responses[requestedBy.peerId] = 'accepted';
+    const askedPeerIds = participants.map((p) => p.peerId).filter((id) => !responses[id]);
+    const mustAsk = requireConsent && askedPeerIds.length > 0;
+    const recordingId = `rec_${crypto.randomUUID().replace(/-/g, '')}`;
+    const now = Date.now();
 
-      const participants = await this.stateStore.listParticipants(roomId);
-      const otherPeers = participants.filter((p) => p.peerId !== conn.peerId);
-      const recordingId = `rec_${crypto.randomUUID().replace(/-/g, '')}`;
-      const now = Date.now();
+    const consent: RecordingConsentState = {
+      recordingId,
+      required: mustAsk,
+      requestedBy: requestedBy?.peerId ?? '',
+      requestedAt: now,
+      responses,
+    };
 
-      const consent: RecordingConsentState = {
-        recordingId,
-        required: requireConsent && otherPeers.length > 0,
-        requestedBy: conn.peerId!,
-        requestedAt: now,
-        responses: {
-          [conn.peerId!]: 'accepted',
-        },
-      };
+    const record: RoomRecordingRecord = {
+      recordingId,
+      roomId,
+      status: mustAsk ? 'consent_pending' : 'starting',
+      ownerPodId: this.podId,
+      requestedByPeerId: requestedBy?.peerId ?? '',
+      requestedByParticipantId: requestedBy?.participantId ?? '',
+      requestedByName: requestedBy?.displayName ?? '',
+      audioOnly,
+      requireConsent,
+      ...(params.title ? { title: params.title } : {}),
+      ...(params.metadata ? { metadata: params.metadata } : {}),
+      ...(params.automatic ? { automatic: true } : {}),
+      mediaNodeId: room.mediaNodeId,
+      routerId: room.routerId,
+      consent,
+      requiredConsentPeerIds: askedPeerIds,
+      startedAt: now,
+      updatedAt: now,
+    };
 
-      const record: RoomRecordingRecord = {
-        recordingId,
+    if (mustAsk) {
+      await this.stateStore.setRecording(record);
+      await this.stateStore.publishRoomEvent(roomId, {
         roomId,
-        status: requireConsent && otherPeers.length > 0 ? 'consent_pending' : 'starting',
-        ownerPodId: this.podId,
-        requestedByPeerId: conn.peerId!,
-        requestedByParticipantId: conn.participant!.participantId,
-        requestedByName: conn.participant!.displayName,
-        audioOnly,
-        requireConsent,
-        ...(payload.title ? { title: payload.title } : {}),
-        ...(payload.metadata ? { metadata: payload.metadata } : {}),
-        mediaNodeId: room.mediaNodeId,
-        routerId: room.routerId,
-        consent,
-        requiredConsentPeerIds: otherPeers.map((p) => p.peerId),
-        startedAt: now,
-        updatedAt: now,
-      };
-
-      if (record.status === 'consent_pending') {
-        await this.stateStore.setRecording(record);
-        await this.stateStore.publishRoomEvent(roomId, {
-          roomId,
-          event: 'recording.statusChanged',
-          data: {
-            recordingId,
-            status: 'consent_pending',
-            consent,
-          },
-        });
-        await this.stateStore.publishRoomEvent(roomId, {
-          roomId,
-          event: 'recording.consentRequired',
-          data: {
-            recordingId,
-            requestedBy: conn.peerId!,
-            requestedByName: conn.participant!.displayName,
-            audioOnly,
-            consent,
-          },
-          targetPeerIds: record.requiredConsentPeerIds,
-        });
-        return {
+        event: 'recording.statusChanged',
+        data: {
           recordingId,
-          status: 'consent_pending' as const,
+          status: 'consent_pending',
           consent,
-        };
+          ...(record.automatic ? { automatic: true } : {}),
+        },
+      });
+      await this.stateStore.publishRoomEvent(roomId, {
+        roomId,
+        event: 'recording.consentRequired',
+        data: {
+          recordingId,
+          requestedBy: record.requestedByPeerId,
+          requestedByName: record.requestedByName,
+          audioOnly,
+          consent,
+        },
+        targetPeerIds: record.requiredConsentPeerIds,
+      });
+      return { recordingId, status: 'consent_pending' as const, consent };
+    }
+
+    await this.startRecorderForRecord(record, params.retryOf);
+    return { recordingId, status: 'recording' as const, consent };
+  }
+
+  /**
+   * Starts, takes over or restarts the room's automatic recording when it should be running.
+   * Never throws: failures reach the application through `onRecordingInterrupted`.
+   */
+  private async ensureAutomaticRecording(
+    roomId: string,
+    trigger: 'admitted' | 'joined' | 'restart',
+  ): Promise<void> {
+    const setting = this.options.recording?.automatic;
+    if (!setting || !this.options.recorder || this.closing) return;
+    try {
+      const before = await this.stateStore.getRecording(roomId);
+      if (before?.automatic && ACTIVE_RECORDING_STATUSES.has(before.status)) return;
+
+      // Once the room has started recording automatically, its settings are on the record
+      let settings: AutomaticRecordingOptions | undefined;
+      if (before?.automatic) {
+        settings = before;
+      } else {
+        const participants = await this.stateStore.listParticipants(roomId);
+        const everyoneIn =
+          participants.length > 1 &&
+          participants.some((p) => !p.permissions.includes('room:lobby'));
+        if (trigger !== 'admitted' && !everyoneIn) return;
+        const decided =
+          typeof setting === 'function' ? await setting({ roomId, participants }) : setting;
+        if (!decided) return;
+        settings = decided === true ? {} : decided;
       }
 
-      await this.startRecorderForRecord(record);
-      return {
+      await this.withRecordingLock(roomId, async () => {
+        const room = await this.stateStore.getRoom(roomId);
+        if (!room || room.closed || room.mediaUnavailable || this.closing) return;
+        const existing = await this.stateStore.getRecording(roomId);
+        if (existing && ACTIVE_RECORDING_STATUSES.has(existing.status) && !isStuckStopping(existing)) {
+          if (existing.automatic || existing.status === 'stopping') return;
+          // Someone pressed Record before the patient came in: keep it, but nobody can stop it now
+          existing.automatic = true;
+          existing.updatedAt = Date.now();
+          await this.stateStore.setRecording(existing);
+          await this.stateStore.publishRoomEvent(roomId, {
+            roomId,
+            event: 'recording.statusChanged',
+            data: {
+              recordingId: existing.recordingId,
+              status: existing.status,
+              automatic: true,
+              ...(existing.consent ? { consent: existing.consent } : {}),
+            },
+          });
+          return;
+        }
+        if (existing?.automatic && existing.stopReason === 'consent_denied') return;
+
+        await this.beginRecordingLocked(room, {
+          requestedBy: null,
+          requireConsent: this.options.recording?.requireConsentByDefault ?? true,
+          audioOnly: settings.audioOnly ?? this.options.recording?.defaultAudioOnly ?? false,
+          title: settings.title,
+          metadata: settings.metadata,
+          automatic: true,
+          retryOf: existing?.automatic ? existing : undefined,
+        });
+      });
+    } catch (err) {
+      this.options.logger?.error?.('Automatic recording did not start', {
+        roomId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleSilentRecordingTrack(track: SilentRecordingTrack): Promise<void> {
+    const notify = this.options.events?.onRecordingTrackMissing;
+    if (!notify) return;
+    const { recordingId, roomId, peerId, kind, source } = track;
+    try {
+      const [record, participant] = await Promise.all([
+        this.stateStore.getRecording(roomId),
+        this.stateStore.getParticipant(roomId, peerId),
+      ]);
+      await notify({
+        roomId,
         recordingId,
-        status: 'recording' as const,
-        consent,
-      };
+        automatic: record?.recordingId === recordingId && record.automatic === true,
+        peerId,
+        participant,
+        kind,
+        source,
+      });
+    } catch (err) {
+      this.options.logger?.error?.('Could not report a track missing from the recording', {
+        recordingId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private notifyRecordingInterrupted(
+    record: RoomRecordingRecord,
+    reason: 'start_failed' | RecordingStopReason,
+    error?: string,
+  ): void {
+    if (!this.options.events?.onRecordingInterrupted) return;
+    void Promise.resolve(
+      this.options.events.onRecordingInterrupted({
+        roomId: record.roomId,
+        recordingId: record.recordingId,
+        automatic: record.automatic === true,
+        reason,
+        ...(error ? { error } : {}),
+      }),
+    ).catch(() => {});
+  }
+
+  /** Marks a recording that stopped under a room that is still open, and tells room and host. */
+  private async failInterruptedRecording(
+    record: RoomRecordingRecord,
+    stopReason: RecordingStopReason,
+  ): Promise<void> {
+    record.status = 'failed';
+    record.stopReason = stopReason;
+    record.updatedAt = Date.now();
+    await this.stateStore.setRecording(record);
+    await this.releaseRecordingOwnership(record.recordingId);
+    await this.stateStore.publishRoomEvent(record.roomId, {
+      roomId: record.roomId,
+      event: 'recording.statusChanged',
+      data: {
+        recordingId: record.recordingId,
+        status: 'failed',
+        stopReason,
+      },
     });
+    this.notifyRecordingInterrupted(record, stopReason);
+  }
+
+  /** So the recorder's own "captured" report isn't taken for an early stop. */
+  private async markRecordingStopping(record: RoomRecordingRecord): Promise<void> {
+    record.status = 'stopping';
+    record.updatedAt = Date.now();
+    await this.stateStore.setRecording(record);
+  }
+
+  /** On shutdown the recorder sessions of this pod end: say so, and let another pod start anew. */
+  private async handOverOwnedRecordings(): Promise<void> {
+    await Promise.all(
+      [...this.ownedRecordings].map(async ([recordingId, roomId]) => {
+        try {
+          const record = await this.stateStore.getRecording(roomId);
+          await this.options.recorder?.stopRecording(recordingId, 'server_lost');
+          if (
+            record?.recordingId === recordingId &&
+            (record.status === 'recording' || record.status === 'starting')
+          ) {
+            await this.failInterruptedRecording(record, 'server_lost');
+          }
+        } catch {
+          // Best-effort: another pod notices through `ownerSeenAt`
+        }
+      }),
+    );
+    this.ownedRecordings.clear();
+    this.recordingOwnedSince.clear();
+  }
+
+  private podGoneAfterMs(): number {
+    return this.options.recordingOwnerTimeoutMs ?? 6_000;
+  }
+
+  /** Says this pod is alive, and looks for recordings whose pod isn't. */
+  private async beat(): Promise<void> {
+    if (this.closing || this.beatRunning) return;
+    this.beatRunning = true;
+    try {
+      if (this.ownedRecordings.size > 0) {
+        await this.stateStore.touchPod?.(this.podId, this.podGoneAfterMs());
+      }
+      await Promise.all([
+        ...[...this.roomLocalConnections.keys()].map((roomId) =>
+          this.noticeLostRecording(roomId).catch(() => {}),
+        ),
+        ...[...this.ownedRecordings].map(([recordingId, roomId]) =>
+          this.stopRecordingTakenOver(recordingId, roomId).catch(() => {}),
+        ),
+      ]);
+    } catch {
+      // The state store is unreachable: the next beat tries again
+    } finally {
+      this.beatRunning = false;
+    }
+  }
+
+  /** The room's recording is run by a pod that is gone: set it to failed and start a new one. */
+  private async noticeLostRecording(roomId: string): Promise<void> {
+    if (!this.options.recorder || this.closing) return;
+    const record = await this.stateStore.getRecording(roomId);
+    if (record?.status !== 'recording' && record?.status !== 'starting') return;
+    if (await this.isRecordingLost(record)) await this.checkRoomRecording(roomId);
+  }
+
+  private async isRecordingLost(record: RoomRecordingRecord): Promise<boolean> {
+    if (record.ownerPodId === this.podId) return !this.ownedRecordings.has(record.recordingId);
+    // Set by every pod that says it is alive; without it the owner runs an older version
+    if (record.ownerSeenAt === undefined || !record.ownerPodId) return false;
+    if (this.stateStore.isPodAlive) return !(await this.stateStore.isPodAlive(record.ownerPodId));
+    return Date.now() - record.ownerSeenAt > this.staleThresholdMs();
+  }
+
+  /**
+   * This pod was cut off for so long that another one took the room's recording over. Ends the
+   * recorder session here, so the room isn't recorded twice.
+   */
+  private async stopRecordingTakenOver(recordingId: string, roomId: string): Promise<void> {
+    const ownedSince = this.recordingOwnedSince.get(recordingId) ?? Date.now();
+    if (Date.now() - ownedSince < this.podGoneAfterMs()) return;
+    const record = await this.stateStore.getRecording(roomId);
+    if (!record) return;
+    const takenOver =
+      record.recordingId !== recordingId ||
+      (record.status === 'failed' && record.stopReason === 'server_lost');
+    if (takenOver) await this.stopOwnedRecording(recordingId, 'server_lost');
+  }
+
+  /**
+   * Periodic check of one room's recording: keeps this pod's ownership fresh, notices a recording
+   * whose pod died, and retries an automatic recording that isn't running.
+   */
+  private async checkRoomRecording(roomId: string): Promise<void> {
+    if (!this.options.recorder || this.closing) return;
+    const seen = await this.stateStore.getRecording(roomId);
+    if (!seen) return;
+
+    if (seen.status === 'recording' || seen.status === 'starting') {
+      const owned = this.ownedRecordings.has(seen.recordingId);
+      if (!owned && !(await this.isRecordingLost(seen))) return;
+
+      await this.withRecordingLock(roomId, async () => {
+        const record = await this.stateStore.getRecording(roomId);
+        if (
+          record?.recordingId !== seen.recordingId ||
+          (record.status !== 'recording' && record.status !== 'starting')
+        ) {
+          return;
+        }
+        if (this.ownedRecordings.has(record.recordingId)) {
+          record.ownerSeenAt = Date.now();
+          await this.stateStore.setRecording(record);
+        } else if (await this.isRecordingLost(record)) {
+          await this.failInterruptedRecording(record, 'server_lost');
+        }
+      });
+      if (owned) return;
+    }
+
+    if (seen.automatic) {
+      await this.ensureAutomaticRecording(roomId, 'restart');
+    }
   }
 
   private async handleRecordingRespondConsent(
@@ -2955,6 +3649,8 @@ export class MeetingServer {
       }
       if (
         (record.status !== 'consent_pending' && record.status !== 'recording') ||
+        // Nobody was asked, so nobody can end the recording by declining
+        !record.requireConsent ||
         !record.consent
       ) {
         if (record.status === 'failed') {
@@ -2988,12 +3684,14 @@ export class MeetingServer {
 
         if (payload.decision === 'declined') {
           record.status = 'stopping';
+          record.stopReason = 'consent_denied';
           await this.stateStore.setRecording(record);
           await this.dispatchRecorderCommand(record, 'stop', { reason: 'consent_denied' }).catch(
             () => {},
           );
           record.status = 'failed';
           await this.stateStore.setRecording(record);
+          this.notifyRecordingInterrupted(record, 'consent_denied');
           await this.stateStore.publishRoomEvent(roomId, {
             roomId,
             event: 'recording.statusChanged',
@@ -3062,6 +3760,7 @@ export class MeetingServer {
 
       if (payload.decision === 'declined') {
         record.status = 'failed';
+        record.stopReason = 'consent_denied';
         await this.stateStore.setRecording(record);
         await this.stateStore.publishRoomEvent(roomId, {
           roomId,
@@ -3158,11 +3857,18 @@ export class MeetingServer {
     }
   }
 
-  private async startRecorderForRecord(record: RoomRecordingRecord): Promise<void> {
+  /**
+   * `retryOf` is an automatic recording that already stopped: when starting again fails too, it is
+   * put back and nothing is reported twice.
+   */
+  private async startRecorderForRecord(
+    record: RoomRecordingRecord,
+    retryOf?: RoomRecordingRecord,
+  ): Promise<void> {
     const recorder = this.options.recorder!;
     record.status = 'starting';
-    record.ownerPodId = this.podId;
     record.updatedAt = Date.now();
+    await this.takeRecordingOwnership(record);
     await this.stateStore.setRecording(record);
 
     const [room, participants, producers] = await Promise.all([
@@ -3188,6 +3894,7 @@ export class MeetingServer {
       '',
     );
 
+    let alreadyReported = false;
     try {
       const { recorderId } = await recorder.startRecording(
         {
@@ -3216,6 +3923,31 @@ export class MeetingServer {
         this.options.media,
       );
 
+      // The room can end, or move to another media worker, while the recorder is starting
+      const [roomNow, recordNow] = await Promise.all([
+        this.stateStore.getRoom(record.roomId),
+        this.stateStore.getRecording(record.roomId),
+      ]);
+      const ended = !roomNow || roomNow.closed;
+      const sameRecord = recordNow?.recordingId === record.recordingId;
+      // `recording` is the recorder's own report, which can overtake its answer
+      const stillWanted =
+        sameRecord && (recordNow.status === 'starting' || recordNow.status === 'recording');
+      if (ended || roomNow.routerId !== room.routerId || !stillWanted) {
+        // Reported once, below: not also as an early stop when the recorder says it captured
+        if (!ended && stillWanted) await this.markRecordingStopping(recordNow);
+        await recorder
+          .stopRecording(record.recordingId, ended ? 'room_closed' : 'media_node_lost')
+          .catch(() => {});
+        if (ended) {
+          await this.releaseRecordingOwnership(record.recordingId);
+          await this.stateStore.deleteRecording(record.roomId);
+          throw new RoomEndedDuringStartError();
+        }
+        alreadyReported = sameRecord && recordNow.status === 'failed';
+        throw new MeetProtocolError('INTERNAL_ERROR', 'Recording was interrupted while starting');
+      }
+
       record.status = 'recording';
       record.recorderId = recorderId;
       record.updatedAt = Date.now();
@@ -3230,9 +3962,32 @@ export class MeetingServer {
           recordingId: record.recordingId,
           status: 'recording',
           ...(record.consent ? { consent: record.consent } : {}),
+          ...(record.automatic ? { automatic: true } : {}),
         },
       });
+      if (this.options.events?.onRecordingStarted) {
+        void Promise.resolve(
+          this.options.events.onRecordingStarted({
+            roomId: record.roomId,
+            recordingId: record.recordingId,
+            automatic: record.automatic === true,
+          }),
+        ).catch(() => {});
+      }
+      await this.attachProducersMissedDuringStart(
+        record,
+        filteredProducers.map((p) => p.producerId),
+      );
     } catch (err) {
+      if (err instanceof RoomEndedDuringStartError) {
+        throw new MeetProtocolError('ROOM_CLOSED', 'Room has been closed');
+      }
+      await this.releaseRecordingOwnership(record.recordingId);
+      if (alreadyReported) throw err;
+      if (retryOf) {
+        await this.stateStore.setRecording({ ...retryOf, updatedAt: Date.now() });
+        throw err;
+      }
       const errorMessage = err instanceof Error ? err.message : 'Failed to start recording';
       record.status = 'failed';
       record.updatedAt = Date.now();
@@ -3263,9 +4018,29 @@ export class MeetingServer {
           }),
         ).catch(() => {});
       }
+      this.notifyRecordingInterrupted(record, 'start_failed', errorMessage);
       throw err instanceof MeetProtocolError
         ? err
         : new MeetProtocolError('INTERNAL_ERROR', 'Failed to start recording');
+    }
+  }
+
+  /** Tracks published while the recorder was starting saw no active recording to attach to. */
+  private async attachProducersMissedDuringStart(
+    record: RoomRecordingRecord,
+    attachedProducerIds: readonly string[],
+  ): Promise<void> {
+    const producers = await this.stateStore.listProducers(record.roomId);
+    const missed = producers.filter(
+      (p) =>
+        !attachedProducerIds.includes(p.producerId) &&
+        (!record.audioOnly || p.kind === 'audio') &&
+        (!record.requireConsent || record.consent?.responses[p.peerId] === 'accepted'),
+    );
+    for (const p of missed) {
+      await this.dispatchRecorderCommand(record, 'attach', {
+        producer: { producerId: p.producerId, peerId: p.peerId, kind: p.kind, source: p.source },
+      }).catch(() => {});
     }
   }
 
@@ -3286,6 +4061,12 @@ export class MeetingServer {
         (payload.recordingId && payload.recordingId !== record.recordingId)
       ) {
         throw new MeetProtocolError('RECORDING_NOT_ACTIVE', 'No active recording to stop');
+      }
+      if (record.automatic) {
+        throw new MeetProtocolError(
+          'RECORDING_AUTOMATIC',
+          'This room is recorded automatically until it ends',
+        );
       }
 
       if (record.status === 'consent_pending') {
@@ -3362,6 +4143,9 @@ export class MeetingServer {
 
   private async handleRecordingArtifact(rawArtifact: RecordingArtifact): Promise<void> {
     if (this.closing) return;
+    if (!ACTIVE_RECORDING_STATUSES.has(rawArtifact.status)) {
+      await this.releaseRecordingOwnership(rawArtifact.recordingId);
+    }
 
     // Cluster-wide deduplication so only ONE pod processes each (recordingId, status) artifact (H5)
     const dedupKey = `artifact:${rawArtifact.recordingId}:${rawArtifact.status}`;
@@ -3380,9 +4164,22 @@ export class MeetingServer {
         ? { ...rawArtifact, roomId: resolvedRoomId }
         : rawArtifact;
 
-    const current = await this.stateStore.getRecording(artifact.roomId);
+    const [current, artifactRoom] = await Promise.all([
+      this.stateStore.getRecording(artifact.roomId),
+      this.stateStore.getRoom(artifact.roomId),
+    ]);
+    let stoppedEarly = false;
     if (current && current.recordingId === artifact.recordingId) {
+      // That it runs is known from starting it, and may be outdated by now: it could be stopping
+      const saysItRuns = artifact.status === 'starting' || artifact.status === 'recording';
+      if (saysItRuns && ACTIVE_RECORDING_STATUSES.has(current.status)) return;
+      stoppedEarly =
+        (current.status === 'recording' || current.status === 'starting') &&
+        !ACTIVE_RECORDING_STATUSES.has(artifact.status) &&
+        !!artifactRoom &&
+        !artifactRoom.closed;
       current.status = artifact.status;
+      if (artifact.stopReason) current.stopReason = artifact.stopReason;
       current.updatedAt = Date.now();
       await this.stateStore.setRecording(current);
     }
@@ -3392,17 +4189,35 @@ export class MeetingServer {
         ? (artifact.failReason ?? artifact.stopReason ?? 'recording_failed')
         : artifact.failReason;
 
-    await this.stateStore.publishRoomEvent(artifact.roomId, {
-      roomId: artifact.roomId,
-      event: 'recording.statusChanged',
-      data: {
+    // A newer recording is running: a report about the earlier one must not end it on screens
+    const superseded =
+      current !== null &&
+      current.recordingId !== artifact.recordingId &&
+      ACTIVE_RECORDING_STATUSES.has(current.status);
+    if (!superseded) {
+      await this.stateStore.publishRoomEvent(artifact.roomId, {
         roomId: artifact.roomId,
-        recordingId: artifact.recordingId,
-        status: artifact.status,
-        ...(artifact.stopReason ? { stopReason: artifact.stopReason } : {}),
-        ...(errorMessage ? { failReason: errorMessage, error: errorMessage } : {}),
-      },
-    });
+        event: 'recording.statusChanged',
+        data: {
+          roomId: artifact.roomId,
+          recordingId: artifact.recordingId,
+          status: artifact.status,
+          ...(artifact.stopReason ? { stopReason: artifact.stopReason } : {}),
+          ...(errorMessage ? { failReason: errorMessage, error: errorMessage } : {}),
+        },
+      });
+    }
+
+    if (current && stoppedEarly) {
+      this.notifyRecordingInterrupted(
+        current,
+        artifact.stopReason ?? 'recorder_lost',
+        errorMessage,
+      );
+      if (current.automatic) {
+        void this.ensureAutomaticRecording(artifact.roomId, 'restart');
+      }
+    }
 
     if (artifact.status === 'failed') {
       if (this.options.events?.onRecordingFailed) {
@@ -3494,9 +4309,20 @@ export class MeetingServer {
           // Best-effort sweep per room; never disrupt active calls
         }
       }
+      // Not awaited: with the recorder down each attempt takes seconds, and rooms are independent
+      for (const roomId of new Set([...activeRoomIds, ...this.ownedRecordings.values()])) {
+        void this.checkRoomRecording(roomId).catch(() => {});
+      }
     } finally {
       this.staleSweepRunning = false;
     }
+  }
+
+  private staleThresholdMs(): number {
+    return (
+      this.options.staleSessionThresholdMs ??
+      Math.max(90_000, (this.options.disconnectGraceMs ?? 60_000) * 2)
+    );
   }
 
   /**
@@ -3510,11 +4336,12 @@ export class MeetingServer {
     excludePeerId: string,
     now: number,
   ): Promise<number> {
-    const staleThresholdMs =
-      this.options.staleSessionThresholdMs ??
-      Math.max(90_000, (this.options.disconnectGraceMs ?? 60_000) * 2);
-    const participants = await this.stateStore.listParticipants(roomId);
-    if (participants.length === 0) return 0;
+    const staleThresholdMs = this.staleThresholdMs();
+    const [participants, lobbyPeers] = await Promise.all([
+      this.stateStore.listParticipants(roomId),
+      this.stateStore.listLobbyPeers(roomId),
+    ]);
+    if (participants.length === 0 && lobbyPeers.length === 0) return 0;
 
     const liveLocalPeers = new Set<string>();
     const localIds = this.roomLocalConnections.get(roomId);
@@ -3535,6 +4362,16 @@ export class MeetingServer {
       if (!sess || now - sess.lastSeenAt > staleThresholdMs) {
         stalePeers.push({ peerId: p.peerId, sessionId: sessId });
       }
+    }
+
+    for (const p of lobbyPeers) {
+      if (p.peerId === excludePeerId || liveLocalPeers.has(p.peerId)) continue;
+      const sessId = await this.stateStore.getPeerSessionId(roomId, p.peerId);
+      const sess = sessId ? await this.stateStore.getSession(sessId) : null;
+      if (sess && now - sess.lastSeenAt <= staleThresholdMs) continue;
+      await this.stateStore.removeLobbyPeer(roomId, p.peerId);
+      if (sessId) await this.stateStore.deleteSession(sessId);
+      await this.publishLobbyPeerLeft(roomId, p, 'timeout', 'connection_lost');
     }
 
     if (stalePeers.length === 0) return 0;
@@ -3600,44 +4437,62 @@ export class MeetingServer {
     );
   }
 
-  private async shouldRecoverRoomMediaOnJoin(room: RoomRecord): Promise<boolean> {
-    if (room.mediaUnavailable) {
-      return true;
+  /**
+   * Checks that the room's media server still has the room before anyone is let into the call, and
+   * moves the room to another one if it hasn't. Throws `MEDIA_WORKER_UNAVAILABLE` when none can
+   * take it. Must be called under the room lock.
+   */
+  private async ensureRoomMediaLocked(room: RoomRecord, region?: string): Promise<void> {
+    if (!room.mediaUnavailable) {
+      const answer = await this.probeRoomRouter(room);
+      if (answer === 'ready') return;
+      if (answer === 'silent') {
+        let listed = true;
+        try {
+          const nodes = await this.options.media.listHealthyNodes();
+          listed = nodes.some((node) => node.nodeId === room.mediaNodeId);
+        } catch {
+          // Unknown: treat it as listed, so a call that may be running isn't moved
+        }
+        if (listed) {
+          // Too busy to answer, or gone moments ago. Moving the room could cut a running call, and
+          // once the server is known to be gone the room is moved anyway.
+          throw new MeetProtocolError(
+            'MEDIA_WORKER_UNAVAILABLE',
+            'The media server of this room does not answer',
+          );
+        }
+      }
     }
-    let healthyNodes: Array<{ nodeId: string }>;
     try {
-      healthyNodes = await this.options.media.listHealthyNodes();
-    } catch {
-      return false;
+      await this.recoverRoomRouterLocked(room, region);
+    } catch (err) {
+      if (err instanceof MeetProtocolError && !this.isRecoverableMediaRouterError(err)) throw err;
+      throw new MeetProtocolError('MEDIA_WORKER_UNAVAILABLE', 'No media server is available');
     }
-    if (healthyNodes.length === 0 || healthyNodes.some((n) => n.nodeId === room.mediaNodeId)) {
-      return false;
-    }
+  }
 
-    const participants = await this.stateStore.listParticipants(room.roomId);
-    if (participants.length === 0) {
-      return true;
-    }
-
-    // Node is absent from healthy list while participants exist: distinguish a live draining node
-    // (responds in ms) from a dead/restarted worker (times out).
+  /** `gone`: the media server answers but doesn't have the room, e.g. after its restart. */
+  private async probeRoomRouter(room: RoomRecord): Promise<'ready' | 'gone' | 'silent'> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const alive = await Promise.race([
+      return await Promise.race([
         this.options.media
           .getRouterRtpCapabilities({ nodeId: room.mediaNodeId, routerId: room.routerId })
-          .then(() => true)
-          .catch(() => false),
-        new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), 1_500);
-          if (typeof timer.unref === 'function') {
-            timer.unref();
-          }
+          .then(() => 'ready' as const)
+          .catch((err: unknown) =>
+            err instanceof MeetProtocolError &&
+            (err.code === 'MEDIA_WORKER_TIMEOUT' || err.code === 'MEDIA_WORKER_UNAVAILABLE')
+              ? ('silent' as const)
+              : ('gone' as const),
+          ),
+        new Promise<'silent'>((resolve) => {
+          timer = setTimeout(() => resolve('silent'), ROUTER_PROBE_TIMEOUT_MS);
+          timer.unref();
         }),
       ]);
-      return !alive;
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
     }
   }
 
@@ -3709,20 +4564,7 @@ export class MeetingServer {
       }
     }
 
-    if (recording && recording.mediaNodeId === oldNodeId && ACTIVE_RECORDING_STATUSES.has(recording.status)) {
-      recording.status = 'failed';
-      recording.updatedAt = Date.now();
-      await this.stateStore.setRecording(recording);
-      await this.stateStore.publishRoomEvent(roomId, {
-        roomId,
-        event: 'recording.statusChanged',
-        data: {
-          recordingId: recording.recordingId,
-          status: 'failed',
-          stopReason: 'media_node_lost',
-        },
-      });
-    }
+    await this.interruptRecordingOnLostNode(recording, oldNodeId);
 
     if (staleTransportIds.length > 0 || staleProducerIds.length > 0 || staleConsumerIds.length > 0) {
       await this.stateStore.publishRoomEvent(roomId, {
@@ -3738,7 +4580,20 @@ export class MeetingServer {
       });
     }
 
+    if (recording?.automatic) {
+      void this.ensureAutomaticRecording(roomId, 'restart');
+    }
+
     return next.rtpCapabilities;
+  }
+
+  private async interruptRecordingOnLostNode(
+    recording: RoomRecordingRecord | null,
+    lostNodeId: string,
+  ): Promise<void> {
+    if (!recording || !ACTIVE_RECORDING_STATUSES.has(recording.status)) return;
+    if (recording.mediaNodeId !== lostNodeId) return;
+    await this.failInterruptedRecording(recording, 'media_node_lost');
   }
 
   private async handleMediaNodeLost(nodeId: string): Promise<void> {
@@ -3775,6 +4630,10 @@ export class MeetingServer {
           room.mediaUnavailable = true;
           room.updatedAt = Date.now();
           await this.stateStore.setRoom(room);
+          await this.interruptRecordingOnLostNode(
+            await this.stateStore.getRecording(roomId),
+            nodeId,
+          );
           await this.stateStore.publishRoomEvent(roomId, {
             roomId,
             event: 'media.workerFailover',
@@ -3830,20 +4689,7 @@ export class MeetingServer {
           }
         }
 
-        if (recording && recording.mediaNodeId === nodeId && ACTIVE_RECORDING_STATUSES.has(recording.status)) {
-          recording.status = 'failed';
-          recording.updatedAt = Date.now();
-          await this.stateStore.setRecording(recording);
-          await this.stateStore.publishRoomEvent(roomId, {
-            roomId,
-            event: 'recording.statusChanged',
-            data: {
-              recordingId: recording.recordingId,
-              status: 'failed',
-              stopReason: 'media_node_lost',
-            },
-          });
-        }
+        await this.interruptRecordingOnLostNode(recording, nodeId);
 
         // Canonical WorkerFailoverEventSchema payload (H3)
         await this.stateStore.publishRoomEvent(roomId, {
@@ -3857,6 +4703,9 @@ export class MeetingServer {
             producers: [],
           },
         });
+        if (recording?.automatic) {
+          void this.ensureAutomaticRecording(roomId, 'restart');
+        }
       } catch {
         this.options.logger?.error?.('Media worker failover failed for room', {
           roomId,
@@ -3898,6 +4747,13 @@ export class MeetingServer {
     if (!lobbyPeer) {
       throw new MeetProtocolError('PEER_NOT_FOUND', 'Lobby peer not found');
     }
+    if (lobbyPeer.away) {
+      throw new MeetProtocolError('PEER_AWAY', 'This person has lost their connection');
+    }
+    await this.withRoomLifecycleLock(roomId, async () => {
+      const room = await this.getActiveRoom(roomId);
+      await this.ensureRoomMediaLocked(room);
+    });
 
     await this.stateStore.removeLobbyPeer(roomId, payload.peerId);
     await this.stateStore.upsertParticipant(roomId, lobbyPeer);
@@ -3929,6 +4785,7 @@ export class MeetingServer {
     });
 
     await this.notifyLateJoinerIfRecordingRequiresConsent(roomId, payload.peerId);
+    void this.ensureAutomaticRecording(roomId, 'admitted');
 
     if (this.options.events?.onParticipantJoined) {
       void Promise.resolve(
@@ -3967,6 +4824,7 @@ export class MeetingServer {
       audience: 'all',
       control: { kind: 'rejectLobby', peerId: payload.peerId },
     });
+    await this.publishLobbyPeerLeft(roomId, lobbyPeer, 'rejected', 'rejected');
 
     return { rejected: true, peerId: payload.peerId };
   }
@@ -4097,14 +4955,48 @@ export class MeetingServer {
     conn: ClientConnection,
   ): Promise<{ closed: true; roomId: string }> {
     const roomId = conn.roomId!;
-    const room = await this.getActiveRoom(roomId);
-    room.closed = true;
-    room.updatedAt = Date.now();
-    await this.stateStore.setRoom(room);
+    await this.getActiveRoom(roomId);
+    await this.endRoom(roomId, {
+      endedReason: 'moderator_closed',
+      eventData: { byPeerId: conn.peerId! },
+      socketReason: 'Room closed by moderator',
+    });
+    return { closed: true, roomId };
+  }
+
+  /**
+   * Ends a room for everyone from the application, such as when the session's time is up. Works on
+   * any pod. `closed` is false when the room isn't open (nobody joined, or it already ended). For
+   * five minutes nobody can join the ended room; after that, `authorizeJoin` decides.
+   */
+  async closeRoom(roomId: string, options?: CloseRoomOptions): Promise<{ closed: boolean }> {
+    const closed = await this.endRoom(roomId, {
+      endedReason: options?.reason ?? 'application_closed',
+      eventData: options?.reason ? { reason: options.reason } : {},
+      socketReason: 'Room closed by the application',
+    });
+    return { closed };
+  }
+
+  private async endRoom(
+    roomId: string,
+    how: { endedReason: string; eventData: Record<string, unknown>; socketReason: string },
+  ): Promise<boolean> {
+    // Under the lifecycle lock, so nobody slips in while it closes and it only ends once
+    const room = await this.withRoomLifecycleLock(roomId, async () => {
+      const current = await this.stateStore.getRoom(roomId);
+      if (!current || current.closed) return null;
+      current.closed = true;
+      current.updatedAt = Date.now();
+      await this.stateStore.setRoom(current);
+      return current;
+    });
+    if (!room) return false;
 
     const recording = await this.stateStore.getRecording(roomId);
     if (recording && ACTIVE_RECORDING_STATUSES.has(recording.status) && this.options.recorder) {
       if (recording.status === 'recording' || recording.status === 'starting') {
+        await this.markRecordingStopping(recording);
         await this.dispatchRecorderCommand(recording, 'stop', { reason: 'room_closed' }).catch(
           () => {},
         );
@@ -4136,9 +5028,9 @@ export class MeetingServer {
     await this.stateStore.publishRoomEvent(roomId, {
       roomId,
       event: 'room.closed',
-      data: { roomId, byPeerId: conn.peerId! },
+      data: { roomId, ...how.eventData },
       audience: 'all',
-      control: { kind: 'closeRoom', reason: 'Room closed by moderator' },
+      control: { kind: 'closeRoom', reason: how.socketReason },
     });
 
     // Purge ephemeral participants, media, chat, and verified files, then write a 5-min closed tombstone (H10)
@@ -4148,10 +5040,10 @@ export class MeetingServer {
 
     if (this.options.events?.onRoomEnded) {
       void Promise.resolve(
-        this.options.events.onRoomEnded({ roomId, reason: 'moderator_closed' }),
+        this.options.events.onRoomEnded({ roomId, reason: how.endedReason }),
       ).catch(() => {});
     }
 
-    return { closed: true, roomId };
+    return true;
   }
 }

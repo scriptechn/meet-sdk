@@ -45,6 +45,7 @@ export function HeaderBar({
   title,
   connectionState,
   connectedAt,
+  showTimer,
   locked,
   encryptionActive,
   layoutMode,
@@ -53,6 +54,7 @@ export function HeaderBar({
   readonly title: string;
   readonly connectionState: MeetingConnectionState;
   readonly connectedAt: number | null;
+  readonly showTimer: boolean;
   readonly locked: boolean;
   readonly encryptionActive: boolean;
   readonly layoutMode?: StageLayoutMode;
@@ -76,7 +78,7 @@ export function HeaderBar({
         <span className="meet-header__title" title={title}>
           {title}
         </span>
-        <CallTimer connectedAt={connectedAt} />
+        {showTimer && <CallTimer connectedAt={connectedAt} />}
         {encryptionActive && (
           <span
             className="meet-header__shield"

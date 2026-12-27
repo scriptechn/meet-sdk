@@ -36,6 +36,7 @@ export {
   runBeforeRecordingStartGuards,
   useActiveSpeaker,
   useAudioLevel,
+  useAudioOnly,
   useChat,
   useConsumerScore,
   useLocalMedia,
@@ -56,6 +57,7 @@ export type {
   ChatTypingPeer,
   GuardEvaluationResult,
   GuardResult,
+  MeetFormatters,
   MeetingPlugin,
   MeetingPluginCommands,
   MeetingPluginContext,
@@ -82,7 +84,11 @@ export type {
   ToolbarPlacement,
 } from '@scriptechn/meet-react-core';
 
-export type {
-  NetworkQualityLevel,
-  NetworkQualitySnapshot,
+export {
+  AUDIO_ONLY_CHANGED_EVENT,
+  UploadRejectedError,
+  isMeetSdkError,
+  type AudioOnlyChange,
+  type NetworkQualityLevel,
+  type NetworkQualitySnapshot,
 } from '@scriptechn/meet-client-core';

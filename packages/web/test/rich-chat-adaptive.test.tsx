@@ -4,6 +4,7 @@ import { Fragment, isValidElement, type Context, type ReactElement, type ReactNo
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   MeetClient,
+  UploadRejectedError,
   createInitialNetworkQuality,
   type MeetClientState,
   type NetworkQualitySnapshot,
@@ -12,22 +13,32 @@ import {
 } from '@scriptechn/meet-client-core';
 import {
   ALL_PERMISSIONS,
+  MeetProtocolError,
   type ChatMessage,
   type ClientAction,
   type ParticipantSnapshot,
 } from '@scriptechn/meet-protocol';
-import { createMeetingCommands, type MeetingPluginContext } from '@scriptechn/meet-react-core';
+import {
+  createMeetingCommands,
+  type MeetFormatters,
+  type MeetingPlugin,
+  type MeetingPluginContext,
+} from '@scriptechn/meet-react-core';
 import {
   LowDataModeBanner,
+  MeetThemeProvider,
   MeetingProvider,
   MeetingScreen,
   NetworkQualityBadge,
   VideoTile,
   arabicMeetLabels,
   createChatPlugin,
+  createParticipantsPlugin,
   createRecordingPlugin,
   defaultMeetLabels,
+  formatMeetLabel,
   useNetworkQuality,
+  type MeetLabels,
 } from '../src/index.js';
 import { DeviceMenu } from '../src/components/DeviceMenu.js';
 import {
@@ -83,6 +94,7 @@ function makePeer(
 function createClient(
   patch: Partial<MeetClientState> = {},
   transport = new RecordingTransport(),
+  uploadError?: Error,
 ): { client: MeetClient; transport: RecordingTransport } {
   const client = new MeetClient({
     transport,
@@ -90,6 +102,7 @@ function createClient(
     networkAdaptationPollIntervalMs: 0,
     enableEncryption: false,
     fileUploader: async ({ onProgress }) => {
+      if (uploadError) throw uploadError;
       onProgress(100, 100);
     },
   });
@@ -201,6 +214,7 @@ class InteractiveReactHarness {
   rootFiber: FiberNode | null = null;
   private activeFiber: FiberNode | null = null;
   private hookIndex = 0;
+  private nextId = 0;
   private readonly contextStacks = new Map<Context<any>, unknown[]>();
   private readonly pendingEffects: Array<{
     fiber: FiberNode;
@@ -248,6 +262,10 @@ class InteractiveReactHarness {
         return nextHook(() => ({ kind: 'ref', ref: { current: initialValue } })).ref as {
           current: T;
         };
+      },
+      useId(): string {
+        return nextHook(() => ({ kind: 'ref', ref: { current: `id-${++self.nextId}` } })).ref
+          .current as string;
       },
       useMemo<T>(factory: () => T, deps?: readonly unknown[]): T {
         const fiber = requireFiber();
@@ -1623,5 +1641,510 @@ describe('Adaptive media UI, low-data mode, preferred video peer, and audioOnly 
 
     harness.unmount();
     await client.destroy();
+  });
+});
+
+// ===========================================================================
+// Host-worded text, ending for everyone, audio only
+// ===========================================================================
+
+type Props = Record<string, any>;
+
+/** Renders the whole screen in a minimal page and hands over helpers to use it. */
+async function withMeetingScreen(
+  client: MeetClient,
+  props: Props,
+  run: (ui: {
+    harness: InteractiveReactHarness;
+    press: (attribute: string, value: string) => Promise<void>;
+    has: (attribute: string, value: string) => boolean;
+    text: () => string;
+  }) => Promise<void>,
+): Promise<void> {
+  const g = globalThis as Record<string, unknown>;
+  const { document: origDoc, window: origWin } = g;
+  const noListeners = { addEventListener() {}, removeEventListener() {} };
+  g.document = { fullscreenEnabled: false, fullscreenElement: null, ...noListeners };
+  g.window = noListeners;
+  const harness = new InteractiveReactHarness();
+  const find = (attribute: string, value: string) =>
+    harness.find((f) => typeof f.type === 'string' && f.props[attribute] === value);
+  try {
+    harness.render(<MeetingScreen client={client} keyboardShortcuts={false} {...props} />);
+    await flushMicrotasks();
+    await run({
+      harness,
+      has: (attribute, value) => find(attribute, value) !== undefined,
+      text: () => harness.textContent(),
+      press: async (attribute, value) => {
+        const target = find(attribute, value);
+        if (!target) throw new Error(`Nothing with ${attribute}="${value}"`);
+        (target.props.onClick as () => void)();
+        await flushMicrotasks(20);
+      },
+    });
+  } finally {
+    harness.unmount();
+    await client.destroy();
+    g.document = origDoc;
+    g.window = origWin;
+  }
+}
+
+describe('MS-08: end for everyone', () => {
+  const inCall = (permissions: ParticipantSnapshot['permissions']): Partial<MeetClientState> => {
+    const me = makePeer('p0', 'Alice', permissions);
+    return { connectionState: 'connected', roomId: 'room-1', me, participants: { p0: me } };
+  };
+
+  test('with room:close, the leave button offers both and ending asks first', async () => {
+    const { client, transport } = createClient(inCall([...ALL_PERMISSIONS]));
+    const closeRequests = () => transport.requests.filter((r) => r.action === 'moderator.closeRoom');
+    let left = 0;
+    await withMeetingScreen(client, { onLeave: () => void (left += 1) }, async (ui) => {
+      expect(ui.has('data-control', 'end-for-everyone')).toBe(false);
+      await ui.press('data-control', 'leave-menu');
+      expect(ui.has('data-control', 'leave')).toBe(true);
+      await ui.press('data-control', 'end-for-everyone');
+      expect(ui.text()).toContain(defaultMeetLabels.endForEveryoneBody);
+      expect(closeRequests()).toHaveLength(0);
+
+      await ui.press('data-action', 'cancel');
+      expect(ui.has('data-confirm-dialog', 'true')).toBe(false);
+      expect(closeRequests()).toHaveLength(0);
+
+      await ui.press('data-control', 'leave-menu');
+      await ui.press('data-control', 'end-for-everyone');
+      await ui.press('data-action', 'confirm');
+      expect(ui.has('data-confirm-dialog', 'true')).toBe(false);
+      expect(closeRequests()).toHaveLength(1);
+      expect(left).toBe(1);
+    });
+  });
+
+  test("a refusal keeps the call and shows the host's label", async () => {
+    const transport = new RecordingTransport();
+    transport.handler = (action) => {
+      if (action === 'moderator.closeRoom') throw new MeetProtocolError('FORBIDDEN', 'Missing permission');
+      return {};
+    };
+    const { client } = createClient(inCall([...ALL_PERMISSIONS]), transport);
+    let left = 0;
+    const props = { onLeave: () => void (left += 1), labels: { actionFailed: 'تعذر الإجراء' } };
+    await withMeetingScreen(client, props, async (ui) => {
+      await ui.press('data-control', 'leave-menu');
+      await ui.press('data-control', 'end-for-everyone');
+      await ui.press('data-action', 'confirm');
+      expect(ui.text()).toContain('تعذر الإجراء');
+      expect(ui.text()).not.toContain('Missing permission');
+      expect(left).toBe(0);
+    });
+  });
+
+  test('without room:close there is only leaving, in one press', async () => {
+    const { client, transport } = createClient(inCall(['media:audio', 'room:moderate']));
+    let left = 0;
+    await withMeetingScreen(client, { onLeave: () => void (left += 1) }, async (ui) => {
+      expect(ui.has('data-control', 'leave-menu')).toBe(false);
+      await ui.press('data-control', 'leave');
+      expect(left).toBe(1);
+      expect(transport.requests.some((r) => r.action === 'moderator.closeRoom')).toBe(false);
+    });
+  });
+});
+
+describe("MS-13: failures in the host's words", () => {
+  const labels = {
+    joinFailed: 'تعذر الانضمام',
+    joinRoomFull: 'الزيارة ممتلئة',
+    joinRoomLocked: 'الزيارة مقفلة',
+    mediaActionFailed: 'تعذر تشغيل الجهاز',
+  };
+
+  test("joining: the SDK's error becomes the label, the host's own keeps its message", async () => {
+    const failWith = async (error: Error) => {
+      const { client } = createClient({ connectionState: 'idle' });
+      let shown = '';
+      const onJoin = async () => {
+        throw error;
+      };
+      await withMeetingScreen(client, { labels, onJoin, prejoinPreview: false }, async (ui) => {
+        await ui.press('data-action', 'join-meeting');
+        shown = ui.text();
+      });
+      return shown;
+    };
+    const sdk = await failWith(new MeetProtocolError('INTERNAL_ERROR', 'session.join timed out'));
+    expect(sdk).toContain('تعذر الانضمام');
+    expect(sdk).not.toContain('timed out');
+    const full = await failWith(new MeetProtocolError('ROOM_FULL', 'Room is full'));
+    expect(full).toContain('الزيارة ممتلئة');
+    expect(full).not.toContain('Room is full');
+    expect(await failWith(new Error('الموعد لم يبدأ بعد'))).toContain('الموعد لم يبدأ بعد');
+  });
+
+  test('a join refused by the host server shows its words, before and after the call', async () => {
+    const error = {
+      code: 'UNAUTHORIZED' as const,
+      message: 'انتهت الزيارة',
+      details: { fromHost: true },
+    };
+    for (const connectionState of ['idle', 'ended'] as const) {
+      const fromHost = createClient({ connectionState, error, endedReason: 'UNAUTHORIZED' }).client;
+      await withMeetingScreen(fromHost, { labels, prejoinPreview: false }, async (ui) => {
+        expect(ui.text()).toContain('انتهت الزيارة');
+      });
+      const fromSdk = createClient({
+        connectionState,
+        error: { code: 'UNAUTHORIZED', message: 'Invalid join token' },
+        endedReason: 'UNAUTHORIZED',
+      }).client;
+      await withMeetingScreen(fromSdk, { labels, prejoinPreview: false }, async (ui) => {
+        expect(ui.text()).toContain('تعذر الانضمام');
+        expect(ui.text()).not.toContain('Invalid join token');
+      });
+    }
+  });
+
+  test('a locked room says so, before and after the join screen', async () => {
+    for (const connectionState of ['idle', 'ended'] as const) {
+      const { client } = createClient({
+        connectionState,
+        error: { code: 'ROOM_LOCKED', message: 'Room is locked' },
+        endedReason: 'ROOM_LOCKED',
+      });
+      await withMeetingScreen(client, { labels, prejoinPreview: false }, async (ui) => {
+        expect(ui.text()).toContain('الزيارة مقفلة');
+        expect(ui.text()).not.toContain('Room is locked');
+      });
+    }
+  });
+
+  test('a camera the browser refuses says so in the labels', async () => {
+    const me = makePeer('p0', 'Alice');
+    const { client } = createClient({ connectionState: 'connected', me, participants: { p0: me } });
+    client.enableCam = async () => {
+      throw new DOMException('Permission denied', 'NotAllowedError');
+    };
+    await withMeetingScreen(client, { labels: { cameraBlocked: 'الكاميرا محظورة' } }, async (ui) => {
+      await ui.press('data-control', 'cam');
+      expect(ui.text()).toContain('الكاميرا محظورة');
+      expect(ui.text()).not.toContain('Permission denied');
+    });
+  });
+
+  test('someone reconnecting in the waiting room is shown as away and cannot be admitted', async () => {
+    const me = makePeer('p0', 'Alice');
+    const waiting = makePeer('w1', 'Sam', []);
+    const { client } = createClient({
+      connectionState: 'connected',
+      me,
+      participants: { p0: me },
+      lobbyPeers: { w1: { ...waiting, away: true } },
+    });
+    const plugin = createParticipantsPlugin();
+    const Panel = plugin.panels![0]!.component;
+    const harness = new InteractiveReactHarness();
+    harness.render(
+      <MeetingProvider client={client} plugins={[plugin]}>
+        <Panel ctx={makePluginCtx(client, 'participants')} pluginId={plugin.id} panelId="participants" />
+      </MeetingProvider>,
+    );
+    const admit = () => harness.find((f) => f.props['data-action'] === 'lobby-admit')!.props;
+    expect(admit().disabled).toBe(true);
+    expect(harness.textContent()).toContain(defaultMeetLabels.reconnecting);
+    client.store.setState((prev) => ({ ...prev, lobbyPeers: { w1: waiting } }));
+    expect(admit().disabled).toBe(false);
+    expect(harness.textContent()).not.toContain(defaultMeetLabels.reconnecting);
+    harness.unmount();
+    await client.destroy();
+  });
+});
+
+describe('MS-11 and MS-12: chat files and times', () => {
+  async function chatPanel(
+    ui: { formatters?: MeetFormatters; labels?: Partial<MeetLabels> },
+    uploadError?: Error,
+  ) {
+    const transport = new RecordingTransport();
+    transport.handler = (action) =>
+      action === 'chat.requestUpload'
+        ? {
+            fileId: 'f1',
+            storageKey: 'k',
+            uploadUrl: 'https://files.example.test/f1',
+            method: 'PUT',
+            headers: {},
+            expiresAt: Date.now() + 60_000,
+          }
+        : {};
+    const me = makePeer('p0', 'Alice');
+    const { client } = createClient(
+      {
+        connectionState: 'connected',
+        roomId: 'room-1',
+        me,
+        participants: { p0: me },
+        messages: [
+          {
+            messageId: 'm1',
+            roomId: 'room-1',
+            senderPeerId: 'p1',
+            senderParticipantId: 'user-p1',
+            senderDisplayName: 'Sam',
+            text: 'hello',
+            attachments: [
+              {
+                fileId: 'f0',
+                fileName: 'scan.pdf',
+                mimeType: 'application/pdf',
+                size: 42_000,
+                storageKey: 'k0',
+                uploadedBy: 'user-p1',
+                uploadedAt: 1700000000000,
+              },
+            ],
+            createdAt: 1700000000000,
+          },
+        ],
+      },
+      transport,
+      uploadError,
+    );
+    const plugin = createChatPlugin({ autoLoadHistory: false });
+    const ChatPanel = plugin.panels![0]!.component;
+    const harness = new InteractiveReactHarness();
+    harness.render(
+      <MeetThemeProvider {...ui}>
+        <MeetingProvider client={client} plugins={[plugin]}>
+          <ChatPanel ctx={makePluginCtx(client, 'chat')} pluginId={plugin.id} panelId="chat" />
+        </MeetingProvider>
+      </MeetThemeProvider>,
+    );
+    const sendFile = async () => {
+      const file = new File([new Uint8Array([1])], 'virus.exe', { type: 'application/x-msdownload' });
+      (harness.find((f) => f.type === 'textarea')!.props.onPaste as (ev: unknown) => void)({
+        preventDefault() {},
+        clipboardData: { files: [file], items: [] },
+      });
+      (harness.find((f) => f.type === 'form')!.props.onSubmit as (ev: unknown) => void)({
+        preventDefault() {},
+      });
+      await flushMicrotasks(30);
+      return {
+        alert: harness.textContent(harness.find((f) => f.props.role === 'alert')),
+        card: harness.textContent(harness.find((f) => 'data-upload-id' in f.props)),
+      };
+    };
+    const close = async () => {
+      harness.unmount();
+      await client.destroy();
+    };
+    return { harness, sendFile, close };
+  }
+
+  const refusal = new UploadRejectedError(
+    415,
+    JSON.stringify({ code: 'file_type_not_allowed', message: 'نوع الملف غير مسموح' }),
+  );
+
+  test("a refused file shows the host's reason, or its label, never the raw answer", async () => {
+    const uploadError = (e: UploadRejectedError) => (e.data as { message?: string } | undefined)?.message;
+    const labels = { chatUploadFailed: 'تعذر رفع الملف', chatUploadFailedStatus: 'فشل' };
+
+    const explained = await chatPanel({ labels, formatters: { uploadError } }, refusal);
+    expect(await explained.sendFile()).toMatchObject({
+      alert: expect.stringContaining('نوع الملف غير مسموح'),
+      card: expect.stringContaining('نوع الملف غير مسموح'),
+    });
+    await explained.close();
+
+    const labelled = await chatPanel({ labels }, refusal);
+    const shown = await labelled.sendFile();
+    expect(shown.alert).toContain('تعذر رفع الملف');
+    expect(shown.card).toContain('فشل');
+    expect(shown.alert + shown.card).not.toMatch(/HTTP|415|file_type/);
+    await labelled.close();
+  });
+
+  test('MS-19: a failed upload can be taken away', async () => {
+    const panel = await chatPanel({}, refusal);
+    await panel.sendFile();
+    const card = () => panel.harness.find((f) => 'data-upload-id' in f.props);
+    expect(card()).toBeDefined();
+    const remove = formatMeetLabel(defaultMeetLabels.chatRemoveAttachment, { file: 'virus.exe' });
+    const buttons = panel.harness.findAll(
+      (f) => f.type === 'button' && f.props['aria-label'] === remove,
+    );
+    (buttons[0]!.props.onClick as () => void)();
+    await flushMicrotasks(20);
+    expect(card()).toBeUndefined();
+    await panel.close();
+  });
+
+  test("times and sizes go through the host's formatters", async () => {
+    const plain = await chatPanel({});
+    expect(plain.harness.textContent()).toContain('41.0 KB');
+    await plain.close();
+
+    const formatted = await chatPanel({
+      formatters: {
+        time: (ts) => `الساعة ${new Date(ts).toISOString().slice(11, 16)}`,
+        fileSize: (bytes) => `${Math.round(bytes / 1024)} ك.ب`,
+      },
+    });
+    const text = formatted.harness.textContent();
+    expect(text).toContain('الساعة 22:13');
+    expect(text).toContain('41 ك.ب');
+    expect(text).not.toContain('KB');
+    await formatted.close();
+  });
+});
+
+describe('MS-03 and MS-04 on the call screen', () => {
+  test('the banner says why there is no video, and brings it back', async () => {
+    const me = makePeer('p0', 'Alice');
+    const { client } = createClient({
+      connectionState: 'connected',
+      roomId: 'room-1',
+      me,
+      participants: { p0: me },
+    });
+    await withMeetingScreen(client, {}, async (ui) => {
+      expect(ui.has('data-low-data-banner', 'true')).toBe(false);
+      client.store.setState((prev) => ({
+        ...prev,
+        audioOnly: { active: true, reason: 'network' as const },
+      }));
+      expect(ui.has('data-audio-only-reason', 'network')).toBe(true);
+      expect(ui.text()).toContain(defaultMeetLabels.audioOnlyBanner);
+      expect(ui.has('data-audio-only', 'true')).toBe(true);
+    });
+    const chosen = createClient({
+      connectionState: 'connected',
+      roomId: 'room-1',
+      me,
+      participants: { p0: me },
+    }).client;
+    await chosen.setAudioOnly(true);
+    await withMeetingScreen(chosen, {}, async (ui) => {
+      expect(ui.has('data-audio-only-reason', 'user')).toBe(true);
+      expect(ui.text()).not.toContain(defaultMeetLabels.audioOnlyBanner);
+      await ui.press('data-action', 'resume-video');
+      expect(chosen.getSnapshot().audioOnly.active).toBe(false);
+      expect(ui.has('data-low-data-banner', 'true')).toBe(false);
+    });
+  });
+
+  test('an automatic recording has no stop button, whatever the permissions', async () => {
+    const me = makePeer('p0', 'Alice');
+    const recording = { status: 'recording' as const, recordingId: 'rec-1' };
+    const { client } = createClient({
+      connectionState: 'connected',
+      me,
+      participants: { p0: me },
+      recording: { ...recording, automatic: true },
+    });
+    await withMeetingScreen(client, {}, async (ui) => {
+      expect(ui.has('data-toolbar-item', 'recording')).toBe(false);
+      expect(ui.has('data-recording-badge', 'recording')).toBe(true);
+      client.store.setState((prev) => ({ ...prev, recording }));
+      expect(ui.has('data-toolbar-item', 'recording')).toBe(true);
+    });
+  });
+});
+
+describe('MS-18: the host decides what the call screen shows', () => {
+  const inCall = (extra: Partial<MeetClientState> = {}): Partial<MeetClientState> => {
+    const me = makePeer('p0', 'Alice');
+    return { connectionState: 'connected', roomId: 'room-1', me, participants: { p0: me }, ...extra };
+  };
+
+  test('the clock follows the session, or is not there at all, during and after the call', async () => {
+    const running = createClient(inCall()).client;
+    const sessionStartedAt = new Date(Date.now() - 754_000);
+    await withMeetingScreen(running, { sessionStartedAt }, async (ui) => {
+      expect(ui.text()).toMatch(/12:3[45]/);
+    });
+
+    const hidden = createClient(inCall()).client;
+    await withMeetingScreen(hidden, { showCallTimer: false }, async (ui) => {
+      expect(ui.has('role', 'timer')).toBe(false);
+      hidden.store.setState((prev) => ({ ...prev, connectionState: 'ended' as const }));
+      await flushMicrotasks(20);
+      expect(ui.has('data-slot-container', 'postcall')).toBe(true);
+      expect(ui.text()).not.toContain(defaultMeetLabels.duration);
+    });
+  });
+
+  test('a panel marked as not closable has no close button', async () => {
+    const panelPlugin = (closable?: boolean): MeetingPlugin => ({
+        id: 'host:record',
+        panels: [
+          {
+            id: 'record',
+            title: 'Record',
+            component: () => <p>Notes</p>,
+            ...(closable === undefined ? {} : { closable }),
+          },
+        ],
+        toolbar: [
+          {
+            id: 'record',
+            label: 'Record',
+            placement: 'primary',
+            order: 1,
+            onPress: (ctx) => ctx.commands.openPanel('record'),
+          },
+        ],
+      });
+    for (const [closable, expected] of [[undefined, true], [false, false]] as const) {
+      const { client } = createClient(inCall());
+      await withMeetingScreen(client, { plugins: [panelPlugin(closable)] }, async (ui) => {
+        await ui.press('data-toolbar-item', 'record');
+        expect(ui.text()).toContain('Notes');
+        expect(ui.has('aria-label', defaultMeetLabels.closePanel)).toBe(expected);
+      });
+    }
+  });
+
+  test('buttons announce their key only when it works', async () => {
+    for (const keyboardShortcuts of [true, false]) {
+      const { client } = createClient(inCall());
+      await withMeetingScreen(client, { keyboardShortcuts }, async (ui) => {
+        expect(ui.has('aria-keyshortcuts', 'M')).toBe(keyboardShortcuts);
+        expect(ui.has('aria-keyshortcuts', 'V')).toBe(keyboardShortcuts);
+        expect(ui.has('aria-keyshortcuts', 'C')).toBe(keyboardShortcuts);
+      });
+    }
+  });
+});
+
+describe('MS-23: someone whose connection dropped', () => {
+  test('their tile says so instead of a still picture, until they are back', async () => {
+    const me = makePeer('p0', 'Alice');
+    const other = makePeer('p1', 'Sam');
+    const { client } = createClient({
+      connectionState: 'connected',
+      roomId: 'room-1',
+      me,
+      participants: { p0: me, p1: other },
+    });
+    const setAway = (away: boolean) =>
+      client.store.setState((prev) => ({
+        ...prev,
+        participants: { ...prev.participants, p1: away ? { ...other, away } : other },
+      }));
+    await withMeetingScreen(client, { labels: { connectionLost: 'انقطع' } }, async (ui) => {
+      expect(ui.has('data-away', 'true')).toBe(false);
+      setAway(true);
+      await flushMicrotasks(20);
+      expect(ui.has('data-away', 'true')).toBe(true);
+      expect(ui.has('aria-label', 'Sam, انقطع')).toBe(true);
+      setAway(false);
+      await flushMicrotasks(20);
+      expect(ui.has('data-away', 'true')).toBe(false);
+      expect(ui.text()).not.toContain('انقطع');
+    });
   });
 });

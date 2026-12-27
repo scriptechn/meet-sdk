@@ -754,13 +754,16 @@
 /* --- Lobby and post-call --------------------------------------------------- */
 
 .meet-card {
+  --meet-card-gutter: 24px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 20px;
-  width: 100%;
+  /* The gutter is part of the width, so the card never overflows a narrow page */
+  width: calc(100% - 2 * var(--meet-card-gutter));
+  min-width: 0;
   max-width: 560px;
-  margin: 24px;
+  margin: var(--meet-card-gutter);
   padding: 32px;
   border: 1px solid var(--meet-border);
   border-radius: var(--meet-radius-xl);
@@ -818,8 +821,8 @@
 }
 
 .meet-postcall > .meet-card {
+  --meet-card-gutter: 0px;
   max-width: none;
-  margin: 0;
 }
 
 .meet-summary {
@@ -849,7 +852,7 @@
 .meet-stage {
   position: relative;
   isolation: isolate;
-  container: meet-stage / inline-size;
+  container: meet-stage / size;
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
@@ -1620,6 +1623,46 @@
   gap: 8px;
 }
 
+/* --- Confirmation dialog --------------------------------------------------- */
+
+.meet-dialog {
+  width: min(400px, calc(100vw - 32px));
+  margin: auto;
+  padding: 22px;
+  border: 1px solid var(--meet-border);
+  border-radius: var(--meet-radius-xl);
+  background: var(--meet-surface);
+  color: var(--meet-text);
+  box-shadow: var(--meet-shadow);
+}
+
+.meet-dialog[open] {
+  animation: meet-rise 160ms var(--meet-ease);
+}
+
+.meet-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.meet-dialog__title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.meet-dialog__body {
+  margin: 8px 0 20px;
+  color: var(--meet-text-muted);
+  font-size: 14px;
+}
+
+.meet-dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 /* --- Floating plugin layer ------------------------------------------------- */
 
 .meet-floating {
@@ -1787,7 +1830,7 @@
 .meet-split__chevron {
   display: grid;
   place-items: center;
-  width: 22px;
+  width: 24px;
   height: 44px;
   margin-inline-start: -2px;
   padding: 0;
@@ -1865,6 +1908,11 @@
 }
 
 /* --- Popovers and menus ---------------------------------------------------- */
+
+/* Never taller than the room above the bar, so every row can be scrolled to */
+.meet-dock .meet-popover {
+  max-height: min(420px, 100cqh - var(--meet-chrome-bottom));
+}
 
 .meet-popover {
   position: absolute;
@@ -3030,6 +3078,15 @@ button.meet-file:hover:not(:disabled) {
   min-width: 0;
 }
 
+.meet-person--away .meet-avatar {
+  opacity: 0.5;
+}
+
+.meet-person__status {
+  color: var(--meet-text-muted);
+  font-size: 12px;
+}
+
 .meet-person__name {
   overflow: hidden;
   font-weight: 600;
@@ -3205,6 +3262,20 @@ button.meet-file:hover:not(:disabled) {
   .meet-dock__divider {
     display: none;
   }
+
+  /* Menus open over the middle of the bar: beside their own button they run off a narrow screen */
+  .meet-dock .meet-split {
+    position: static;
+  }
+
+  .meet-dock .meet-popover {
+    bottom: calc(100% + 8px);
+    inset-inline: auto;
+    left: 50%;
+    width: min(320px, 100cqi - 16px);
+    max-width: none;
+    translate: -50% 0;
+  }
 }
 
 @container meet-root (max-width: 900px) {
@@ -3235,7 +3306,7 @@ button.meet-file:hover:not(:disabled) {
   }
 
   .meet-card {
-    margin: 16px;
+    --meet-card-gutter: 16px;
     padding: 24px 20px;
   }
 

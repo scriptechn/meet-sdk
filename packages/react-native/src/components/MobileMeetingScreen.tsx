@@ -14,13 +14,15 @@ import type { AudioRoute } from '@scriptechn/meet-react-native-callkit';
 import {
   MeetingInternalContext,
   MeetingProvider,
-  PluginGuardRejectedError,
   PluginSlot,
+  describeFailure,
+  describeMeetingError,
   useLocalMedia,
   useMeeting,
   useParticipants,
   usePluginContext,
   usePluginRegistry,
+  type MeetFormatters,
   type MeetingPlugin,
   type PluginErrorFallback,
 } from '@scriptechn/meet-react-core';
@@ -40,13 +42,21 @@ import {
 import { ActionButton, FILL, Notice } from '../ui.js';
 import { AudioRouteSheet } from './AudioRouteSheet.js';
 import {
+  EndCallSheet,
   MeetingDock,
   MeetingTopBar,
   MobileLowDataBanner,
+  RecordingChipContext,
   SafeFrame,
   type MobileSafeAreaInsets,
 } from './MeetingChrome.js';
-import { LobbyView, PostCallView, PrejoinView, type PreviewMediaAdapter } from './MeetingPhases.js';
+import {
+  LobbyView,
+  PostCallView,
+  PrejoinView,
+  type MobileDeviceChoices,
+  type PreviewMediaAdapter,
+} from './MeetingPhases.js';
 import { MeetingStage } from './MeetingStage.js';
 import {
   resolveEffectiveLayoutMode,
@@ -63,21 +73,6 @@ import type { MobileVideoRenderParams, NitroRTCVideoViewProps } from './MobileVi
 
 const ACTION_ERROR_MS = 6_000;
 
-/**
- * Socket, media server and runtime failures, whose messages are written for logs. Every other
- * code (room locked, not authorised, ...) carries a server message worth showing.
- */
-const TECHNICAL_ERRORS: ReadonlySet<string> = new Set([
-  'INTERNAL_ERROR',
-  'CONNECTION_FAILED',
-  'REQUEST_TIMEOUT',
-  'TRANSPORT_CLOSED',
-  'RECONNECT_EXHAUSTED',
-  'MEDIA_WORKER_UNAVAILABLE',
-  'MEDIA_WORKER_TIMEOUT',
-  'MEDIA_WORKER_ERROR',
-]);
-
 export interface MobileMeetingScreenProps {
   /** Optional `MeetClient`: when supplied, `<MobileMeetingScreen />` wraps itself in `<MeetingProvider>`. */
   readonly client?: MeetClient;
@@ -91,6 +86,8 @@ export interface MobileMeetingScreenProps {
   readonly brand?: MobileMeetBrandConfig;
   /** Copy overrides for wording or localisation. Merged over `theme.labels`. */
   readonly labels?: Partial<MobileMeetLabels>;
+  /** How chat times, file sizes and refused files are written, in the app's language and digits. */
+  readonly formatters?: MeetFormatters;
   /** Mirrors the layout. Leave undefined to follow the app's `I18nManager` direction. */
   readonly rtl?: boolean;
   /** Title shown in the top bar (falls back to the brand name, then `roomId`). */
@@ -109,6 +106,16 @@ export interface MobileMeetingScreenProps {
   readonly defaultLayoutMode?: MobileStageLayoutMode;
   /** Called whenever the user toggles between Gallery and Speaker layout. */
   readonly onLayoutModeChange?: (mode: MobileStageLayoutMode) => void;
+  /**
+   * Shows the button that switches between Gallery and Speaker (default: `true`, from two people
+   * on). Turn it off in a call of two to leave the title more room.
+   */
+  readonly showLayoutToggle?: boolean;
+  /**
+   * Shows the recording chip in the top bar (default: `true`). Turn it off only when you show
+   * another sign that the call is being recorded.
+   */
+  readonly showRecordingChip?: boolean;
   /**
    * Insets from `react-native-safe-area-context`'s `useSafeAreaInsets()` (or Unistyles `rt.insets`).
    * Applied as padding on a plain `View` (never React Native's deprecated `SafeAreaView`) so
@@ -156,14 +163,8 @@ export interface MobileMeetingScreenProps {
 
 type ScreenInnerProps = Omit<
   MobileMeetingScreenProps,
-  'client' | 'plugins' | 'metadata' | 'theme' | 'brand' | 'labels' | 'rtl'
+  'client' | 'plugins' | 'metadata' | 'theme' | 'brand' | 'labels' | 'formatters' | 'rtl'
 >;
-
-function describeError(err: unknown, fallback: string): string {
-  // Guard errors prefix the plugin id for logs; people only need the reason.
-  if (err instanceof PluginGuardRejectedError) return err.reason;
-  return err instanceof Error && err.message ? err.message : fallback;
-}
 
 function useHeight(initial: number): [number, (event: RNLayoutEvent) => void] {
   const [height, setHeight] = useState(initial);
@@ -183,6 +184,8 @@ function MobileMeetingScreenInner({
   layoutMode: controlledLayoutMode,
   defaultLayoutMode = 'auto',
   onLayoutModeChange,
+  showLayoutToggle = true,
+  showRecordingChip = true,
   safeAreaInsets,
   previewMediaAdapter,
   joinOptions,
@@ -213,6 +216,7 @@ function MobileMeetingScreenInner({
 
   const [audioSheetVisible, setAudioSheetVisible] = useState(false);
   const [toolsVisible, setToolsVisible] = useState(false);
+  const [endSheetVisible, setEndSheetVisible] = useState(false);
   const [internalLayoutMode, setInternalLayoutMode] =
     useState<MobileStageLayoutMode>(defaultLayoutMode);
   const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
@@ -224,10 +228,16 @@ function MobileMeetingScreenInner({
   const [actionError, setActionError] = useState<string | null>(null);
   const [topHeight, onTopLayout] = useHeight(72);
   const [bottomHeight, onBottomLayout] = useHeight(90);
-  /** Media to switch on once the host admits the mobile participant from the lobby. */
-  const pendingLobbyMediaRef = useRef<{ audio: boolean; video: boolean } | null>(null);
+  const devices = useMemo<MobileDeviceChoices>(
+    () => ({ micOn, camOn, setMicOn, setCamOn }),
+    [micOn, camOn],
+  );
 
   const connectionState = meeting.connectionState;
+  // Someone not let in yet keeps the waiting room while their line comes back
+  const wasInLobby = useRef(false);
+  const waitingInLobby =
+    connectionState === 'lobby' || (connectionState === 'reconnecting' && wasInLobby.current);
 
   useEffect(() => {
     if (!actionError) return;
@@ -262,6 +272,20 @@ function MobileMeetingScreenInner({
     // Cosmetic for the call itself, so a native failure must not interrupt the meeting.
     callKitInstance.setSessionPhase(callId, 'joined').catch(() => undefined);
   }, [joinedOutsideCallKit, callKitInstance, callId]);
+
+  // The other direction: when the server ends the meeting (closed, removed, taken over by another
+  // device) or the connection is lost for good, nobody hung up, so the system call must be ended
+  // here. Otherwise its notification and the phone's call state outlive the meeting.
+  const endReason = meeting.error ? 'failed' : 'remote-ended';
+  const previousConnectionState = useRef(connectionState);
+  useEffect(() => {
+    const previous = previousConnectionState.current;
+    previousConnectionState.current = connectionState;
+    // Only as the meeting ends: a host may already have started the next call for a rejoin.
+    if (connectionState !== 'ended' || previous === 'ended') return;
+    if (!callKitInstance || !callId || systemPhase === undefined || systemPhase === 'ended') return;
+    callKitInstance.end(callId, endReason).catch(() => undefined);
+  }, [connectionState, callKitInstance, callId, systemPhase, endReason]);
 
   const remoteParticipants = useMemo(
     () => participants.filter((p) => p.peerId !== me?.peerId),
@@ -323,13 +347,17 @@ function MobileMeetingScreenInner({
     [audioRoutes, currentAudioRouteId, audioSession],
   );
 
-  const runControl = async (key: string, action: () => Promise<unknown>) => {
+  const runControl = async (
+    key: string,
+    action: () => Promise<unknown>,
+    failure = labels.mediaActionFailed,
+  ) => {
     setPending((prev) => new Set(prev).add(key));
     setActionError(null);
     try {
       await action();
-    } catch (err) {
-      setActionError(describeError(err, labels.mediaActionFailed));
+    } catch {
+      setActionError(failure);
     } finally {
       setPending((prev) => {
         const next = new Set(prev);
@@ -352,23 +380,38 @@ function MobileMeetingScreenInner({
     runControl('hold', () =>
       callKitBinding ? callKitBinding.setHeld(false) : meeting.setHeld(false),
     );
-  const handleDisableLowDataMode = useCallback(
-    () => meeting.client.setLowDataMode(false),
-    [meeting.client],
-  );
+  const handleResumeVideo = useCallback(async () => {
+    const { audioOnly, networkQuality } = meeting.client.getSnapshot();
+    if (audioOnly.active) await meeting.client.setAudioOnly(false);
+    if (networkQuality.lowDataMode) await meeting.client.setLowDataMode(false);
+  }, [meeting.client]);
 
-  const handleLeave = () =>
-    runControl('leave', async () => {
-      try {
-        await callKitBinding?.leave('local-ended');
-      } finally {
-        // The system call may be gone, or may never have owned the join. Leave regardless so
-        // the microphone and camera can't stay live behind a closed screen.
-        const state = meeting.client.getSnapshot().connectionState;
-        if (state !== 'ended' && state !== 'idle') await meeting.leave('user_left');
-        onLeave?.();
-      }
-    });
+  const leaveCall = async (reason: string) => {
+    try {
+      await callKitBinding?.leave('local-ended');
+    } finally {
+      // The system call may be gone, or may never have owned the join. Leave regardless so
+      // the microphone and camera can't stay live behind a closed screen.
+      const state = meeting.client.getSnapshot().connectionState;
+      if (state !== 'ended' && state !== 'idle') await meeting.leave(reason);
+      onLeave?.();
+    }
+  };
+  const handleLeave = () => runControl('leave', () => leaveCall('user_left'), labels.actionFailed);
+  const handleEndForAll = () =>
+    runControl(
+      'leave',
+      async () => {
+        try {
+          await meeting.closeRoom();
+        } finally {
+          setEndSheetVisible(false);
+        }
+        await leaveCall('room_closed');
+      },
+      labels.actionFailed,
+    );
+  const canCloseRoom = me?.permissions.includes('room:close') ?? false;
 
   const runJoin = async (action: () => void | Promise<unknown>) => {
     setJoiningBusy(true);
@@ -376,7 +419,7 @@ function MobileMeetingScreenInner({
     try {
       await action();
     } catch (err) {
-      setJoinError(describeError(err, labels.joinFailed));
+      setJoinError(describeFailure(err, labels.joinFailed));
     } finally {
       setJoiningBusy(false);
     }
@@ -387,28 +430,33 @@ function MobileMeetingScreenInner({
       const options = joinOptions && { ...joinOptions, audio: micOn, video: camOn };
       if (onJoin) await onJoin(options);
       else if (options) await meeting.join(options);
-      if (meeting.client.getSnapshot().connectionState === 'lobby' && (micOn || camOn)) {
-        pendingLobbyMediaRef.current = { audio: micOn, video: camOn };
-      }
     });
   const handleRejoin = () => (onRejoin ? runJoin(onRejoin) : handleJoin());
 
   const enableLocalMic = localMedia.enableMic;
   const enableLocalCam = localMedia.enableCam;
+  // Let in from the waiting room: the call starts with what its switches were set to
   useEffect(() => {
-    if (connectionState === 'ended') pendingLobbyMediaRef.current = null;
-    const queued = pendingLobbyMediaRef.current;
-    if (connectionState !== 'connected' || !queued) return;
-    pendingLobbyMediaRef.current = null;
+    const admitted = wasInLobby.current && connectionState === 'connected';
+    wasInLobby.current = waitingInLobby;
+    if (!admitted) return;
     void (async () => {
       try {
-        if (queued.audio) await enableLocalMic();
-        if (queued.video) await enableLocalCam();
-      } catch (err) {
-        setActionError(describeError(err, labels.mediaActionFailed));
+        if (micOn) await enableLocalMic();
+        if (camOn) await enableLocalCam();
+      } catch {
+        setActionError(labels.mediaActionFailed);
       }
     })();
-  }, [connectionState, enableLocalMic, enableLocalCam, labels.mediaActionFailed]);
+  }, [
+    connectionState,
+    waitingInLobby,
+    micOn,
+    camOn,
+    enableLocalMic,
+    enableLocalCam,
+    labels.mediaActionFailed,
+  ]);
 
   const participantsPanelId = registry.panels.find(
     (panel) => (panel as LocalizedByLabel).labelKey === 'participantsTitle',
@@ -435,14 +483,11 @@ function MobileMeetingScreenInner({
         testID={`${testID}-prejoin`}
         insets={safeAreaInsets}
         title={headerTitle}
-        micOn={micOn}
-        camOn={camOn}
+        devices={devices}
         noiseSuppressionEnabled={localMedia.noiseSuppressionEnabled}
         joining={joiningBusy}
         error={joinError ?? actionError}
         previewAdapter={previewMediaAdapter}
-        onToggleMic={() => setMicOn((value) => !value)}
-        onToggleCam={() => setCamOn((value) => !value)}
         onToggleNoiseSuppression={() => void handleToggleNoiseSuppression()}
         onJoin={canJoin ? () => void handleJoin() : undefined}
         onCancel={onCancelJoin}
@@ -452,26 +497,51 @@ function MobileMeetingScreenInner({
     );
   }
 
-  if (connectionState === 'lobby') {
+  const audioSheet = (
+    <AudioRouteSheet
+      visible={audioSheetVisible}
+      onClose={closeAudioSheet}
+      callKit={callKit?.callKit}
+      callId={callKit?.callId}
+      routes={audioRoutes}
+      currentRouteId={currentAudioRouteId}
+      onSelectRoute={onSelectAudioRoute}
+      bottomInset={safeAreaInsets?.bottom}
+    />
+  );
+
+  if (waitingInLobby) {
     return (
-      <LobbyView
-        {...slotErrors}
-        testID={`${testID}-lobby`}
-        insets={safeAreaInsets}
-        title={headerTitle}
-        onLeave={() => void handleLeave()}
-      />
+      <View style={styles.screen}>
+        <LobbyView
+          {...slotErrors}
+          testID={`${testID}-lobby`}
+          insets={safeAreaInsets}
+          title={headerTitle}
+          devices={devices}
+          reconnecting={connectionState === 'reconnecting'}
+          leaving={pending.has('leave')}
+          error={actionError}
+          previewAdapter={previewMediaAdapter}
+          currentRoute={currentRoute}
+          onOpenAudio={openAudioSheet}
+          onLeave={() => void handleLeave()}
+          renderVideo={renderVideo}
+          videoViewComponent={videoViewComponent}
+        />
+        {audioSheet}
+      </View>
     );
   }
 
   if (connectionState === 'ended') {
     const { error } = meeting;
     const endedError =
-      error && TECHNICAL_ERRORS.has(error.code)
-        ? clock
-          ? labels.connectionLost
-          : labels.joinFailed
-        : (error?.message ?? null);
+      error &&
+      describeMeetingError(
+        error,
+        labels.endedReason(error.code) ?? (clock ? labels.connectionLost : labels.joinFailed),
+      );
     return (
       <PostCallView
         {...slotErrors}
@@ -482,8 +552,11 @@ function MobileMeetingScreenInner({
         endedReason={meeting.endedReason}
         errorMessage={endedError}
         rejoining={joiningBusy}
-        // A failed rejoin already replaces `meeting.error`; only guard rejections need a notice.
-        rejoinError={joinError !== meeting.error?.message ? joinError : null}
+        // A failed rejoin already replaces `meeting.error`; only the host's own errors and guard
+        // rejections need a notice.
+        rejoinError={
+          joinError !== endedError && joinError !== labels.joinFailed ? joinError : null
+        }
         onRejoin={canJoin || onRejoin ? () => void handleRejoin() : undefined}
         onDone={onPostCallDone ?? onLeave}
       />
@@ -568,26 +641,28 @@ function MobileMeetingScreenInner({
 
       <View style={styles.top} pointerEvents="box-none" onLayout={onTopLayout}>
         <SafeFrame insets={safeAreaInsets} edges={['top']}>
-          <MeetingTopBar
-            {...slotErrors}
-            title={headerTitle}
-            statusText={statusText}
-            startedAt={clock?.startedAt ?? null}
-            encrypted={meeting.encryptionActive}
-            currentRoute={currentRoute}
-            onOpenAudio={openAudioSheet}
-            onOpenTools={openTools}
-            effectiveLayout={effectiveLayout}
-            showLayoutToggle={participants.length >= 2}
-            onToggleLayout={handleToggleLayout}
-          />
+          <RecordingChipContext.Provider value={showRecordingChip}>
+            <MeetingTopBar
+              {...slotErrors}
+              title={headerTitle}
+              statusText={statusText}
+              startedAt={clock?.startedAt ?? null}
+              encrypted={meeting.encryptionActive}
+              currentRoute={currentRoute}
+              onOpenAudio={openAudioSheet}
+              onOpenTools={openTools}
+              effectiveLayout={effectiveLayout}
+              showLayoutToggle={showLayoutToggle && participants.length >= 2}
+              onToggleLayout={handleToggleLayout}
+            />
+          </RecordingChipContext.Provider>
           <View style={styles.banners} pointerEvents="box-none" testID="slot-banner-top">
             {connectionState === 'reconnecting' && (
               <Notice tone="warning" testID="mobile-reconnecting-banner">
                 {labels.reconnectingBanner}
               </Notice>
             )}
-            <MobileLowDataBanner onResumeVideo={handleDisableLowDataMode} />
+            <MobileLowDataBanner onResumeVideo={handleResumeVideo} />
             {actionError && (
               <Notice tone="danger" testID="mobile-action-error">
                 {actionError}
@@ -615,7 +690,7 @@ function MobileMeetingScreenInner({
             onToggleNoiseSuppression={() => void handleToggleNoiseSuppression()}
             onOpenAudio={openAudioSheet}
             onOpenTools={openTools}
-            onEndCall={() => void handleLeave()}
+            onEndCall={canCloseRoom ? () => setEndSheetVisible(true) : () => void handleLeave()}
           />
         </SafeFrame>
       </View>
@@ -632,14 +707,17 @@ function MobileMeetingScreenInner({
         fallback={pluginErrorFallback}
       />
 
-      <AudioRouteSheet
-        visible={audioSheetVisible}
-        onClose={closeAudioSheet}
-        callKit={callKit?.callKit}
-        callId={callKit?.callId}
-        routes={audioRoutes}
-        currentRouteId={currentAudioRouteId}
-        onSelectRoute={onSelectAudioRoute}
+      {audioSheet}
+
+      <EndCallSheet
+        visible={endSheetVisible && canCloseRoom}
+        busy={pending.has('leave')}
+        onClose={() => setEndSheetVisible(false)}
+        onLeave={() => {
+          setEndSheetVisible(false);
+          void handleLeave();
+        }}
+        onEndForAll={() => void handleEndForAll()}
         bottomInset={safeAreaInsets?.bottom}
       />
 
@@ -678,13 +756,20 @@ export function MobileMeetingScreen(props: MobileMeetingScreenProps): ReactNode 
     theme,
     brand,
     labels,
+    formatters,
     rtl,
     onPluginError,
     ...innerProps
   } = props;
 
   const screen = (
-    <MobileMeetThemeProvider theme={theme} brand={brand} labels={labels} rtl={rtl}>
+    <MobileMeetThemeProvider
+      theme={theme}
+      brand={brand}
+      labels={labels}
+      formatters={formatters}
+      rtl={rtl}
+    >
       <MobileMeetingScreenInner {...innerProps} onPluginError={onPluginError} />
     </MobileMeetThemeProvider>
   );

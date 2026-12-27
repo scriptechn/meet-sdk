@@ -65,6 +65,8 @@ jobs:
           PORT: "3001"
           HOST: 127.0.0.1
         run: |
+          # On 127.0.0.1 Chrome sends the call over TCP, where it can't simulate a weak network
+          export MEDIASOUP_ANNOUNCED_IP="$(hostname -I | awk '{print $1}')"
           bun run --cwd apps/example-nestjs-api src/main.ts &
           API_PID=$!
           trap "kill $API_PID 2>/dev/null || true" EXIT
@@ -79,7 +81,7 @@ jobs:
       - name: Live Redis multi-pod + remote MediaWorker integration test
         env:
           REDIS_TEST_URL: redis://127.0.0.1:6379
-        run: bun test apps/example-nestjs-api/test/redis-multipod.integration.test.ts
+        run: bun test apps/example-nestjs-api/test/redis-multipod.integration.test.ts apps/example-nestjs-api/test/client-server-wire.integration.test.ts
 
       - name: Validate production Docker Compose stack
         run: |

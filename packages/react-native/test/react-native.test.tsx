@@ -21,8 +21,10 @@ import {
   type MediaTransportLike,
   type SignalingConnectionState,
   type SignalingTransport,
+  UploadRejectedError,
   type UploadInput,
 } from '@scriptechn/meet-client-core';
+import { MeetProtocolError } from '@scriptechn/meet-protocol';
 import type {
   AttachmentDescriptor,
   ClientAction,
@@ -67,6 +69,7 @@ import {
   useMobileMeetTheme,
   useNetworkQuality,
   type DeepFilterNoiseSuppressorLike,
+  type MeetFormatters,
   type MeetingPlugin,
   type MobileUploadInput,
   type NetInfoLike,
@@ -106,6 +109,7 @@ interface HookSlot {
 }
 
 interface ComponentRecord {
+  unmounted?: boolean;
   type: unknown;
   hooks: HookSlot[];
   classInstance?: Component<Record<string, unknown>, Record<string, unknown>>;
@@ -166,6 +170,7 @@ function createTestRenderer(initialElement: ReactElement) {
   }
 
   function cleanupRecord(record: ComponentRecord): void {
+    record.unmounted = true;
     for (const slot of record.hooks) {
       if (typeof slot.cleanup === 'function') {
         try {
@@ -370,6 +375,8 @@ function createTestRenderer(initialElement: ReactElement) {
             typeof initial === 'function' ? (initial as () => T)() : initial,
           );
           const setState = (next: T | ((prev: T) => T)) => {
+            // Like React: nothing happens once the component is gone
+            if (activeRecord.unmounted) return;
             const resolved =
               typeof next === 'function'
                 ? (next as (prev: T) => T)(slot.value as T)
@@ -854,6 +861,47 @@ describe('createNitroWebRTCMediaAdapter', () => {
     expect(capturedDeviceOptions[1]!.handlerName).toBe('Chrome111');
     expect(device1.handlerName).toBe('Chrome111');
     expect(device2.handlerName).toBe('Chrome111');
+  });
+
+  test('asks Android for the permission that matches the requested media', async () => {
+    let answered = Promise.resolve();
+    const requested: Array<{ camera: boolean; microphone: boolean }> = [];
+    const adapter = createNitroWebRTCMediaAdapter({
+      createDevice: createFakeDevice([]).factory,
+      nitroWebRTC: {
+        MediaDevices: {
+          // Same argument order as the native module
+          async requestPermissions(camera: boolean, microphone: boolean) {
+            requested.push({ camera, microphone });
+            await answered;
+          },
+        },
+      },
+      mediaDevices: {
+        async getUserMedia() {
+          return createFakeStream([createFakeTrack('audio', 'mic-1')]);
+        },
+      },
+    });
+
+    await adapter.getUserMedia({ video: true });
+    await adapter.getUserMedia({ audio: true });
+    expect(requested).toEqual([
+      { camera: true, microphone: false },
+      { camera: false, microphone: true },
+    ]);
+
+    // Android drops a second question asked while the first is on the screen
+    requested.length = 0;
+    let answer!: () => void;
+    answered = new Promise((resolve) => (answer = resolve));
+    void adapter.requestPermissions?.({ video: true });
+    const second = adapter.requestPermissions?.({ audio: true });
+    await tick();
+    expect(requested).toEqual([{ camera: true, microphone: false }]);
+    answer();
+    await second;
+    expect(requested).toHaveLength(2);
   });
 
   test('wires DeepFilterNet3 NoiseSuppressor attach/detach on live toggle AND deferred attach', async () => {
@@ -1394,6 +1442,60 @@ describe('Built-in mobile plugins', () => {
     await client.destroy();
   });
 
+  test('MS-09: loads earlier messages when the chat opens, once per call', async () => {
+    const transport = new FakeTransport();
+    let historyCalls = 0;
+    transport.onRequest('chat.getHistory', () => {
+      historyCalls += 1;
+      return {
+        messages: [
+          {
+            messageId: 'm-old',
+            roomId: 'visit-101',
+            senderPeerId: 'peer-patient',
+            senderParticipantId: 'pat-1',
+            senderDisplayName: 'Sam',
+            text: 'Sent before you joined',
+            attachments: [],
+            createdAt: 1_700_000_000_000,
+          },
+        ],
+      };
+    });
+    const client = new MeetClient({ transport, heartbeatIntervalMs: 0, enableEncryption: false });
+    const doctor = makeDoctor();
+    client.store.setState({
+      connectionState: 'connected',
+      roomId: 'visit-101',
+      me: doctor,
+      participants: { [doctor.peerId]: doctor },
+    });
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={[createMobileChatPlugin({ placement: 'primary' })]}
+      />,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(historyCalls).toBe(0);
+
+    (findByTestId(renderer.getTree(), 'mobile-toolbar-plugin-chat-toggle')!.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(historyCalls).toBe(1);
+    expect(collectText(renderer.getTree())).toContain('Sent before you joined');
+
+    client.store.setState({ connectionState: 'reconnecting' });
+    await new Promise((r) => setTimeout(r, 10));
+    client.store.setState({ connectionState: 'connected' });
+    await new Promise((r) => setTimeout(r, 10));
+    // The client itself fetches what was missed, so the chat doesn't ask again
+    expect(historyCalls).toBe(1);
+    expect(client.getSnapshot().messages).toHaveLength(1);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
   test('displays live upload progress and cancels in-flight S3 upload from mobile chat panel', async () => {
     const transport = new FakeTransport();
     transport.onRequest('chat.requestUpload', () => ({
@@ -1901,7 +2003,9 @@ describe('AudioRouteSheet & CallKit binding', () => {
     expect(client.getSnapshot().connectionState).toBe('connected');
 
     // 4. Pressing End Call routes through CallKit end('local-ended')
-    (findByTestId(renderer.getTree(), 'mobile-toolbar-end-call')!.props.onPress as () => void)();
+    // (this doctor may also end the call for everyone, so they choose first)
+    press(renderer, 'mobile-toolbar-end-call');
+    press(renderer, 'mobile-leave-call-btn');
     await new Promise((r) => setTimeout(r, 15));
     expect(callKitCommands).toContain('end:local-ended');
 
@@ -2683,6 +2787,10 @@ describe('Pre-join and post-call', () => {
     expect(collectText(findByTestId(renderer.getTree(), 'mobile-prejoin-error'))).toBe(
       'Please accept first.',
     );
+    // Beside the buttons, where it shows however long the content above is
+    const [scrolled] = findNodes(renderer.getTree(), (node) => node.type === 'RNScrollView');
+    expect(scrolled).toBeDefined();
+    expect(findByTestId(scrolled ?? null, 'mobile-prejoin-error')).toBeNull();
 
     press(renderer, 'mobile-prejoin-cancel-btn');
     expect(joins.splice(0)).toEqual(['cancelled']);
@@ -2709,9 +2817,29 @@ describe('Pre-join and post-call', () => {
     expect(text()).toContain(DEFAULT_MOBILE_MEET_LABELS.joinFailed);
     expect(text()).not.toContain('1006');
 
-    client.store.setState({ error: { code: 'ROOM_LOCKED', message: 'This room is locked.' } });
-    expect(text()).toContain('This room is locked.');
+    // The SDK's own reasons are in the app's words, the host server's reasons stay as written
+    client.store.setState({ error: { code: 'ROOM_LOCKED', message: 'Room is locked' } });
+    expect(text()).toContain('This call is locked.');
+    expect(text()).not.toContain('Room is locked');
+    client.store.setState({
+      error: {
+        code: 'FORBIDDEN',
+        message: 'Your visit starts at 10:00',
+        details: { fromHost: true },
+      },
+    });
+    expect(text()).toContain('Your visit starts at 10:00');
 
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('MS-10: says the call moved when another device replaced this one', async () => {
+    const { client } = createCallClient(makePatient());
+    const renderer = createTestRenderer(<MobileMeetingScreen client={client} title="Cardiology" />);
+    client.store.setState({ connectionState: 'ended', endedReason: 'replaced' });
+    await tick();
+    expect(collectText(renderer.getTree())).toContain('You joined this call from another device.');
     renderer.unmount();
     await client.destroy();
   });
@@ -2782,6 +2910,7 @@ describe('Pre-join and post-call', () => {
       }
     };
     const phases: string[] = [];
+    const ends: string[] = [];
     const callKit = {
       getCall: () => snapshot,
       getAudioSessionState: () => ({ active: true, availableRoutes: [], owner: 'callkit', revision: 1 }),
@@ -2794,6 +2923,11 @@ describe('Pre-join and post-call', () => {
       setSessionPhase: async (_id: string, session: CallSnapshot['session']) => {
         phases.push(session);
         emit('session', { session });
+        return { snapshot, changed: true };
+      },
+      end: async (_id: string, reason: string) => {
+        ends.push(reason);
+        emit('system', { system: 'ended' });
         return { snapshot, changed: true };
       },
     } as unknown as MeetCallKit;
@@ -2816,6 +2950,15 @@ describe('Pre-join and post-call', () => {
     emit('system', { system: 'ended', endReason: 'local-ended' });
     await tick();
     expect(client.getSnapshot().connectionState).toBe('ended');
+    expect(ends).toEqual([]);
+
+    // The next call: here the server ends the meeting, so the system call has to follow it
+    client.store.setState({ connectionState: 'connected', endedReason: null });
+    emit('system', { system: 'accepted', session: 'joined' });
+    await tick();
+    client.store.setState({ connectionState: 'ended', endedReason: 'replaced' });
+    await tick();
+    expect(ends).toEqual(['remote-ended']);
 
     renderer.unmount();
     await client.destroy();
@@ -3257,6 +3400,7 @@ describe('Arabic mobile label pack', () => {
     expect(arabicMobileMeetLabels.endedReason('user_left')).not.toBeNull();
     expect(arabicMobileMeetLabels.endedReason('kicked')).not.toBeNull();
     expect(arabicMobileMeetLabels.endedReason('lobby_rejected')).not.toBeNull();
+    expect(arabicMobileMeetLabels.endedReason('replaced')).not.toBeNull();
     expect(arabicMobileMeetLabels.endedReason('unknown_reason')).toBeNull();
     expect(arabicMobileMeetLabels.chatReplyingTo('د. سارة')).toContain('د. سارة');
     expect(arabicMobileMeetLabels.chatAttachmentCount(1).length).toBeGreaterThan(0);
@@ -3636,6 +3780,632 @@ describe('Adaptive media, network quality & audioOnly recording', () => {
     expect(findByTestId(renderer.getTree(), `tile-avatar-${doctor.peerId}`)).toBeNull();
     expect(findByTestId(renderer.getTree(), `tile-muted-${doctor.peerId}`)).toBeNull();
 
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+describe('Call audio on the phone', () => {
+  function createAudioSession(log: string[]) {
+    return {
+      async configure() {
+        log.push('configure');
+      },
+      async setActive(active: boolean) {
+        log.push(`active:${active}`);
+      },
+    };
+  }
+
+  test('leaves call mode when the call ends, and enters it again for the next one', async () => {
+    const log: string[] = [];
+    const adapter = createNitroWebRTCMediaAdapter({
+      createDevice: createFakeDevice([]).factory,
+      nitroWebRTC: { AudioSession: createAudioSession(log) },
+      mediaDevices: {
+        async getUserMedia(constraints) {
+          return createFakeStream([createFakeTrack(constraints.audio ? 'audio' : 'video')]);
+        },
+      },
+    });
+
+    // The camera preview before a call must not interrupt other apps' sound
+    await adapter.getUserMedia({ video: true });
+    await adapter.releaseAudioSession!();
+    expect(log).toEqual([]);
+
+    await adapter.getUserMedia({ audio: true });
+    await adapter.getUserMedia({ audio: true });
+    expect(log).toEqual(['configure', 'active:true']);
+
+    await adapter.releaseAudioSession!();
+    await adapter.releaseAudioSession!();
+    expect(log).toEqual(['configure', 'active:true', 'active:false']);
+
+    // Ending one call and starting the next at once keeps the order
+    log.length = 0;
+    await adapter.getUserMedia({ audio: true });
+    void adapter.releaseAudioSession!();
+    await adapter.getUserMedia({ audio: true });
+    expect(log).toEqual([
+      'configure', 'active:true', 'active:false', 'configure', 'active:true',
+    ]);
+    await adapter.dispose();
+    expect(log.at(-1)).toBe('active:false');
+  });
+
+  test('a session that refuses to change never fails the capture', async () => {
+    const adapter = createNitroWebRTCMediaAdapter({
+      createDevice: createFakeDevice([]).factory,
+      nitroWebRTC: {
+        AudioSession: {
+          async setActive() {
+            throw new Error('CallKit owns the audio session');
+          },
+        },
+      },
+      mediaDevices: {
+        async getUserMedia() {
+          return createFakeStream([createFakeTrack('audio')]);
+        },
+      },
+    });
+    expect((await adapter.getUserMedia({ audio: true })).getAudioTracks()).toHaveLength(1);
+    await adapter.releaseAudioSession!();
+  });
+});
+
+describe('MS-08: End for everyone', () => {
+  test('asks first, then closes the room; leaving alone stays one tap further', async () => {
+    const { client, transport } = createCallClient(makeDoctor(), [makePatient()]);
+    let left = 0;
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen client={client} onLeave={() => { left += 1; }} />,
+    );
+    const has = (testID: string) => findByTestId(renderer.getTree(), testID) !== null;
+    const closed = () => transport.requests.filter((r) => r.action === 'moderator.closeRoom').length;
+
+    press(renderer, 'mobile-toolbar-end-call');
+    await tick();
+    press(renderer, 'mobile-end-for-all-btn');
+    expect(collectText(renderer.getTree())).toContain(DEFAULT_MOBILE_MEET_LABELS.endForAllMessage);
+    expect(closed()).toBe(0);
+
+    press(renderer, 'mobile-end-for-all-cancel-btn');
+    expect(has('mobile-leave-call-btn')).toBe(true);
+    expect(closed()).toBe(0);
+
+    press(renderer, 'mobile-end-for-all-btn');
+    press(renderer, 'mobile-end-for-all-confirm-btn');
+    await tick(20);
+    expect(closed()).toBe(1);
+    expect(client.getSnapshot().connectionState).toBe('ended');
+    expect(left).toBe(1);
+
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('a server that refuses keeps the call and says so in our words', async () => {
+    const { client, transport } = createCallClient(makeDoctor(), [makePatient()]);
+    transport.onRequest('moderator.closeRoom', () => {
+      throw new MeetProtocolError('FORBIDDEN', 'Missing permission room:close');
+    });
+    const renderer = createTestRenderer(<MobileMeetingScreen client={client} />);
+    press(renderer, 'mobile-toolbar-end-call');
+    await tick();
+    press(renderer, 'mobile-end-for-all-btn');
+    press(renderer, 'mobile-end-for-all-confirm-btn');
+    await tick(20);
+    expect(client.getSnapshot().connectionState).toBe('connected');
+    expect(collectText(findByTestId(renderer.getTree(), 'mobile-action-error'))).toBe(
+      DEFAULT_MOBILE_MEET_LABELS.actionFailed,
+    );
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('someone without room:close never sees it, and leaves with one tap', async () => {
+    const { client, transport } = createCallClient(makePatient(), [makeDoctor()]);
+    const renderer = createTestRenderer(<MobileMeetingScreen client={client} />);
+    press(renderer, 'mobile-toolbar-end-call');
+    await tick(20);
+    expect(findByTestId(renderer.getTree(), 'mobile-end-for-all-btn')).toBeNull();
+    expect(client.getSnapshot().connectionState).toBe('ended');
+    expect(transport.requests.some((r) => r.action === 'moderator.closeRoom')).toBe(false);
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+describe('MS-04: audio only on a weak network', () => {
+  test('says why there is no video, and one tap brings it back', async () => {
+    const { client } = createCallClient(makePatient(), [makeDoctor()]);
+    const renderer = createTestRenderer(<MobileMeetingScreen client={client} />);
+    const text = () => collectText(renderer.getTree());
+    expect(text()).not.toContain(DEFAULT_MOBILE_MEET_LABELS.audioOnlyBanner);
+
+    client.store.setState({ audioOnly: { active: true, reason: 'network' } });
+    expect(text()).toContain(DEFAULT_MOBILE_MEET_LABELS.audioOnlyBanner);
+
+    const chosen: boolean[] = [];
+    const original = client.setAudioOnly.bind(client);
+    client.setAudioOnly = async (enabled) => {
+      chosen.push(enabled);
+      await original(enabled);
+    };
+    const button = findNodes(
+      renderer.getTree(),
+      (node) =>
+        typeof node.props.onPress === 'function' &&
+        collectText(node).includes(DEFAULT_MOBILE_MEET_LABELS.resumeVideo),
+    )[0]!;
+    (button.props.onPress as () => void)();
+    await tick(20);
+    expect(chosen).toEqual([false]);
+    expect(client.getSnapshot().audioOnly.active).toBe(false);
+    expect(text()).not.toContain(DEFAULT_MOBILE_MEET_LABELS.audioOnlyBanner);
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+describe('MS-11, MS-12 and MS-13: the host app decides the words', () => {
+  function openChat(uploader: () => Promise<void>, formatters?: MeetFormatters) {
+    const transport = new FakeTransport();
+    transport.onRequest('chat.requestUpload', () => ({
+      fileId: 'f-1',
+      storageKey: 'rooms/visit-101/scan.png',
+      uploadUrl: 'https://clinic.example/upload',
+      method: 'PUT',
+      headers: {},
+      expiresAt: Date.now() + 60_000,
+    }));
+    transport.onRequest('chat.getHistory', () => ({
+      messages: [
+        {
+          messageId: 'm-1',
+          roomId: 'visit-101',
+          senderPeerId: 'peer-pat',
+          senderParticipantId: 'pat-1',
+          senderDisplayName: 'Sam',
+          text: 'My results',
+          attachments: [
+            {
+              fileId: 'f-0',
+              fileName: 'lab.pdf',
+              mimeType: 'application/pdf',
+              size: 2048,
+              storageKey: 'k',
+              uploadedBy: 'pat-1',
+              uploadedAt: 1_700_000_000_000,
+            },
+          ],
+          createdAt: 1_700_000_000_000,
+        },
+      ],
+    }));
+    const client = new MeetClient({
+      transport,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+      fileUploader: uploader,
+    });
+    const doctor = makeDoctor();
+    client.store.setState({
+      connectionState: 'connected',
+      roomId: 'visit-101',
+      me: doctor,
+      participants: { [doctor.peerId]: doctor },
+    });
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        formatters={formatters}
+        plugins={[
+          createMobileChatPlugin({
+            placement: 'primary',
+            pickFile: async () => ({
+              name: 'scan.png',
+              type: 'image/png',
+              size: 1024,
+              data: new Uint8Array(1024),
+            }),
+          }),
+        ]}
+      />,
+    );
+    press(renderer, 'mobile-toolbar-plugin-chat-toggle');
+    return { client, renderer, text: () => collectText(renderer.getTree()) };
+  }
+
+  async function sendFile(renderer: ReturnType<typeof createTestRenderer>) {
+    press(renderer, 'mobile-chat-attach-btn');
+    await tick();
+    press(renderer, 'mobile-chat-send-btn');
+    await tick(20);
+  }
+
+  const refuse = async () => {
+    throw new UploadRejectedError(415, '{"error":{"code":"file_type_not_allowed"}}');
+  };
+
+  test('writes times, sizes and a refused file the way the host does', async () => {
+    const seen: UploadRejectedError[] = [];
+    const { client, renderer, text } = openChat(refuse, {
+      time: (at) => `at ${at}`,
+      fileSize: (bytes) => `${bytes} octets`,
+      uploadError: (error) => {
+        seen.push(error);
+        const data = error.data as { error: { code: string } };
+        return data.error.code === 'file_type_not_allowed' ? 'Send a photo or a PDF.' : undefined;
+      },
+    });
+    await tick();
+    expect(text()).toContain('at 1700000000000');
+    expect(text()).toContain('2048 octets');
+
+    await sendFile(renderer);
+    expect(seen[0]!.status).toBe(415);
+    expect(text()).toContain('Send a photo or a PDF.');
+    expect(text()).not.toContain('file_type_not_allowed');
+    expect(text()).not.toContain('HTTP');
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('without a callback a refused file shows the upload label, never the answer', async () => {
+    const { client, renderer, text } = openChat(refuse);
+    await tick();
+    await sendFile(renderer);
+    expect(text()).toContain(DEFAULT_MOBILE_MEET_LABELS.uploadFailed);
+    expect(text()).not.toContain('file_type_not_allowed');
+    expect(text()).not.toContain('HTTP');
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('someone reconnecting in the waiting room is shown as away and cannot be admitted', async () => {
+    const { client } = createCallClient(makeDoctor());
+    const waiting = makePatient('peer-waiting');
+    client.store.setState({ lobbyPeers: { [waiting.peerId]: { ...waiting, away: true } } });
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={[createMobileParticipantsPlugin({ placement: 'primary' })]}
+      />,
+    );
+    press(renderer, 'mobile-toolbar-plugin-participants-toggle');
+    const row = () => findByTestId(renderer.getTree(), `mobile-lobby-peer-${waiting.peerId}`)!;
+    const admit = () =>
+      findNodes(
+        row(),
+        (node) => node.props.accessibilityLabel === `${DEFAULT_MOBILE_MEET_LABELS.admit}, ${waiting.displayName}`,
+      )[0]!;
+    expect(collectText(row())).toContain(DEFAULT_MOBILE_MEET_LABELS.reconnecting);
+    expect(admit().props.disabled).toBe(true);
+
+    client.store.setState({ lobbyPeers: { [waiting.peerId]: waiting } });
+    expect(collectText(row())).not.toContain(DEFAULT_MOBILE_MEET_LABELS.reconnecting);
+    expect(admit().props.disabled).toBeFalsy();
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+describe('MS-03: automatic recording', () => {
+  test('has nothing to press while the server records', async () => {
+    const { client } = createCallClient(makeDoctor(), [makePatient()]);
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={[createMobileRecordingPlugin({ placement: 'primary' })]}
+      />,
+    );
+    const button = () => findByTestId(renderer.getTree(), 'mobile-recording-action-btn');
+    press(renderer, 'mobile-toolbar-plugin-recording-toggle');
+    client.store.setState({ recording: { status: 'recording', recordingId: 'r', automatic: true } });
+    expect(button()).toBeNull();
+    client.store.setState({ recording: { status: 'recording', recordingId: 'r' } });
+    expect(button()).not.toBeNull();
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+describe('MS-16: the waiting room', () => {
+  const joinOptions = { roomId: 'visit-101', token: 'tok', audio: true, video: true };
+
+  function openLobby() {
+    const { client } = createCallClient(null);
+    const started: string[] = [];
+    client.enableMic = async () => void started.push('mic');
+    client.enableCam = async () => void started.push('cam');
+    const captured: MediaTrackLike[] = [];
+    const asked: unknown[] = [];
+    const seen: Array<{ micOn: boolean; camOn: boolean }> = [];
+    const Reader = ({ extra }: { extra?: unknown }) => {
+      const { micOn, camOn } = extra as { micOn: boolean; camOn: boolean };
+      seen.push({ micOn, camOn });
+      return <Text testID="host-content">{`${micOn} ${camOn}`}</Text>;
+    };
+    const slot = [{ id: 'reader', component: Reader }];
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        joinOptions={joinOptions}
+        previewMediaAdapter={{
+          getUserMedia: async () => {
+            const track = createFakeTrack('video', `own-${captured.length}`);
+            captured.push(track);
+            return createFakeStream([track]);
+          },
+          requestPermissions: async (devices) => void asked.push(devices),
+        }}
+        plugins={[{ id: 'host', slots: { 'prejoin.content': slot, 'lobby.content': slot } }]}
+      />,
+    );
+    const has = (id: string) => findByTestId(renderer.getTree(), id) !== null;
+    return { client, started, captured, asked, renderer, has };
+  }
+
+  test('asks for the microphone while they wait, and only if it is on', async () => {
+    const { client, asked, renderer } = openLobby();
+    await tick();
+    press(renderer, 'mobile-prejoin-mic');
+    client.store.setState({ connectionState: 'joining' });
+    client.store.setState({ connectionState: 'lobby' });
+    await tick();
+    expect(asked).toEqual([]);
+    press(renderer, 'mobile-lobby-mic');
+    await tick();
+    expect(asked).toEqual([{ audio: true }]);
+    renderer.unmount();
+  });
+
+  test('has the switches, starting as they were left, and the call starts with what they are', async () => {
+    const { client, started, captured, renderer, has } = openLobby();
+    await tick();
+    const hostContent = () => collectText(findByTestId(renderer.getTree(), 'host-content'));
+    expect(hostContent()).toBe('true true');
+    press(renderer, 'mobile-prejoin-mic');
+    expect(hostContent()).toBe('false true');
+
+    client.store.setState({ connectionState: 'joining' });
+    client.store.setState({ connectionState: 'lobby' });
+    await tick();
+    expect(has('mobile-lobby-preview-tile')).toBe(true);
+    expect(has('mobile-lobby-audio-route')).toBe(true);
+    expect(hostContent()).toBe('false true');
+    expect(started).toEqual([]);
+
+    // The line drops before they are let in: they keep the waiting room
+    client.store.setState({ connectionState: 'reconnecting' });
+    expect(has('mobile-meeting-screen-lobby')).toBe(true);
+    expect(has('mobile-lobby-reconnecting')).toBe(true);
+    client.store.setState({ connectionState: 'lobby' });
+    expect(has('mobile-lobby-reconnecting')).toBe(false);
+
+    press(renderer, 'mobile-lobby-mic');
+    press(renderer, 'mobile-lobby-cam');
+    expect(has('mobile-lobby-preview-tile')).toBe(false);
+    expect(captured.every((track) => track.readyState === 'ended')).toBe(true);
+    expect(started).toEqual([]);
+
+    client.store.setState({ connectionState: 'connected' });
+    await tick();
+    expect(started).toEqual(['mic']);
+
+    // A drop during the call shows the call, and starts nothing again
+    client.store.setState({ connectionState: 'reconnecting' });
+    expect(has('mobile-meeting-screen-lobby')).toBe(false);
+    client.store.setState({ connectionState: 'connected' });
+    await tick();
+    expect(started).toEqual(['mic']);
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('let in while the line was down, the camera is released and then started for the call', async () => {
+    const { client, started, captured, renderer } = openLobby();
+    client.store.setState({ connectionState: 'lobby' });
+    await tick();
+    client.enableCam = async () => {
+      started.push(captured.every((track) => track.readyState === 'ended') ? 'cam' : 'busy');
+    };
+    client.store.setState({ connectionState: 'reconnecting' });
+    client.store.setState({ connectionState: 'connected' });
+    await tick();
+    expect(started).toEqual(['mic', 'cam']);
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('the own picture is never sharp, and the preview leaves room on a short phone', async () => {
+    const { client, renderer } = openLobby();
+    await tick();
+    const height = () => {
+      const { style } = findByTestId(renderer.getTree(), 'mobile-prejoin-preview')!.props;
+      return flattenStyle(style).height as number;
+    };
+    const scroll = findNodes(renderer.getTree(), (node) => Boolean(node.props.contentContainerStyle && node.props.onLayout))[0]!;
+    const layout = (h: number) =>
+      (scroll.props.onLayout as (e: unknown) => void)({ nativeEvent: { layout: { width: 360, height: h, x: 0, y: 0 } } });
+    layout(560);
+    expect(height()).toBeLessThan(270);
+    layout(900);
+    expect(height()).toBe(340);
+
+    client.store.setState({ connectionState: 'lobby' });
+    await tick();
+    const tile = () => findByTestId(renderer.getTree(), 'mobile-lobby-preview-tile')!;
+    const video = () => findNodes(tile(), (node) => String(node.props.testID ?? '').startsWith('video-track-placeholder'));
+    expect(video()).toHaveLength(0);
+    (tile().props.onLayout as (e: unknown) => void)({ nativeEvent: { layout: { width: 140, height: 140, x: 0, y: 0 } } });
+    expect(video()).toHaveLength(1);
+    const small = findNodes(tile(), (node) => 'transform' in flattenStyle(node.props.style))[0]!;
+    expect(small.props.style).toMatchObject({ width: 10, height: 10, transform: [{ scale: 14 }] });
+    renderer.unmount();
+    await client.destroy();
+  });
+});
+
+describe('MS-16 and MS-23: who is paused or away', () => {
+  test('shows their initials and says why, instead of a black or still picture', async () => {
+    const patient = makePatient();
+    const { client } = createCallClient(makeDoctor(), [patient]);
+    const renderer = createTestRenderer(<MobileMeetingScreen client={client} />);
+    const track = createFakeTrack('video', 'remote');
+    const show = (paused: boolean, away?: boolean) => {
+      const peer = { ...patient, ...(away ? { away } : {}) };
+      client.store.setState((prev) => ({
+        ...prev,
+        participants: { ...prev.participants, [peer.peerId]: peer },
+        remoteStreamsByPeer: {
+          [peer.peerId]: {
+            video: {
+              consumerId: 'c1', producerId: 'p1', peerId: peer.peerId, kind: 'video', source: 'webcam',
+              track, stream: createFakeStream([track]), paused, producerPaused: false,
+            },
+          },
+        } as never,
+      }));
+      return collectText(findByTestId(renderer.getTree(), `tile-avatar-${peer.peerId}`));
+    };
+    expect(show(false)).toBe('');
+    expect(show(true)).toContain(DEFAULT_MOBILE_MEET_LABELS.videoPaused);
+    expect(show(false, true)).toContain(DEFAULT_MOBILE_MEET_LABELS.participantAway);
+    expect(findByTestId(renderer.getTree(), `tile-muted-${patient.peerId}`)).toBeNull();
+    expect(show(false)).toBe('');
+    renderer.unmount();
+    await client.destroy();
+  });
+
+  test('the host can leave the title more room', async () => {
+    const { client } = createCallClient(makeDoctor(), [makePatient()]);
+    client.store.setState({ recording: { status: 'recording' } });
+    for (const hidden of [false, true]) {
+      const renderer = createTestRenderer(
+        <MobileMeetingScreen
+          client={client}
+          plugins={[createMobileRecordingPlugin()]}
+          {...(hidden ? { showRecordingChip: false, showLayoutToggle: false } : {})}
+        />,
+      );
+      const has = (id: string) => findByTestId(renderer.getTree(), id) !== null;
+      expect(has('mobile-recording-header-badge')).toBe(!hidden);
+      expect(has('mobile-recording-fallback-pill')).toBe(false);
+      expect(has('mobile-header-layout-toggle')).toBe(!hidden);
+      renderer.unmount();
+    }
+    await client.destroy();
+  });
+});
+
+describe('MS-19: the chat on the phone', () => {
+  test('one cancelled file leaves the others, a retry clears failed cards, and the badge is spoken', async () => {
+    const transport = new FakeTransport();
+    let asked = 0;
+    transport.onRequest('chat.requestUpload', () => ({
+      fileId: `f-${++asked}`, storageKey: 'k', uploadUrl: 'https://clinic.example/upload', method: 'PUT',
+      headers: {}, expiresAt: Date.now() + 60_000,
+    }));
+    transport.onRequest('chat.getHistory', () => ({ messages: [] }));
+    const sent: Array<Record<string, unknown>> = [];
+    transport.onRequest('chat.send', (data) => {
+      sent.push(data as Record<string, unknown>);
+      return {};
+    });
+    let mode: 'hang' | 'fail' | 'ok' = 'hang';
+    const client = new MeetClient({
+      transport,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+      fileUploader: ({ signal }) =>
+        mode === 'ok'
+          ? Promise.resolve()
+          : mode === 'fail'
+            ? Promise.reject(new Error('refused'))
+            : new Promise((_, reject) =>
+                signal.addEventListener('abort', () => reject(Object.assign(new Error('x'), { name: 'AbortError' }))),
+              ),
+    });
+    const doctor = makeDoctor();
+    const patient = makePatient();
+    client.store.setState({
+      connectionState: 'connected', roomId: 'visit-101', me: doctor,
+      participants: { [doctor.peerId]: doctor, [patient.peerId]: patient },
+    });
+    const opened: unknown[] = [];
+    const renderer = createTestRenderer(
+      <MobileMeetingScreen
+        client={client}
+        plugins={[
+          createMobileChatPlugin({
+            placement: 'primary',
+            openUrl: (_url, attachment, context) => void opened.push([attachment.fileName, context.source]),
+            pickFile: async () =>
+              ['a.pdf', 'b.pdf'].map((name) => ({
+                name, type: 'application/pdf', size: 4, data: new Uint8Array(4),
+              })),
+          }),
+        ]}
+      />,
+    );
+    const tree = () => renderer.getTree();
+    const toggle = () => findByTestId(tree(), 'mobile-toolbar-plugin-chat-toggle')!;
+    transport.onRequest('chat.requestDownload', () => ({ downloadUrl: 'https://clinic.example/d', expiresAt: 0 }));
+    client.store.setState({
+      messages: [
+        {
+          messageId: 'm1', roomId: 'visit-101', senderPeerId: patient.peerId, senderParticipantId: 'p',
+          senderDisplayName: 'Sam', createdAt: Date.now(),
+          attachments: [
+            { fileId: 'f0', fileName: 'Evening routine.pdf', mimeType: 'application/pdf', size: 9, storageKey: 'k', uploadedBy: 'p', uploadedAt: 1 },
+          ],
+        },
+        {
+          messageId: 'm2', roomId: 'visit-101', senderPeerId: patient.peerId, senderParticipantId: 'p',
+          senderDisplayName: 'Sam', createdAt: Date.now() + 1, text: 'this one', attachments: [],
+          replyTo: { messageId: 'm1', senderDisplayName: 'Sam', attachmentCount: 1, attachmentName: 'Evening routine.pdf' },
+        },
+      ],
+    });
+    expect(toggle().props.accessibilityLabel).toBe('Chat, 2');
+    press(renderer, 'mobile-toolbar-plugin-chat-toggle');
+    await tick();
+    expect(collectText(findByTestId(tree(), 'mobile-chat-quote-m2'))).toContain('Evening routine.pdf');
+    press(renderer, 'mobile-chat-attachment-f0');
+    await tick();
+    expect(opened).toEqual([['Evening routine.pdf', 'file']]);
+
+    const staged = () =>
+      findNodes(tree(), (node) => /^mobile-chat-staged-remove-/.test(String(node.props.testID ?? ''))).map(
+        (node) => node.props.accessibilityLabel,
+      );
+    const cards = () => Object.values(client.getSnapshot().uploads).map((u) => `${u.fileName} ${u.status}`);
+
+    press(renderer, 'mobile-chat-attach-btn');
+    await tick();
+    press(renderer, 'mobile-chat-send-btn');
+    await tick();
+    Object.values(client.getSnapshot().uploads)[0]!.cancel();
+    await tick();
+    expect(staged()).toEqual(['Remove b.pdf']);
+    expect(findByTestId(tree(), 'mobile-chat-upload-tray')).toBeNull();
+
+    mode = 'fail';
+    press(renderer, 'mobile-chat-send-btn');
+    await tick();
+    expect(staged()).toEqual(['Remove b.pdf']);
+    expect(cards()).toContain('b.pdf failed');
+    mode = 'ok';
+    press(renderer, 'mobile-chat-send-btn');
+    await tick(20);
+    expect(sent).toHaveLength(1);
+    expect(staged()).toEqual([]);
+    expect(cards().filter((card) => card.endsWith('failed'))).toEqual([]);
+    expect(findByTestId(tree(), 'mobile-chat-upload-tray')).toBeNull();
     renderer.unmount();
     await client.destroy();
   });
