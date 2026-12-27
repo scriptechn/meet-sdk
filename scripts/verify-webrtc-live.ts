@@ -811,6 +811,7 @@ async function runDroppedConnectionCheck() {
     await joinPeer(patient.peer, 'Patient', visitId);
     await waitFor(doctor.peer, 'the patient in the call', seen);
     for (const { peer } of [doctor, patient]) {
+      await waitFor(peer, 'the call screen', `document.querySelector('[data-toolbar-item="chat"]')`);
       await click(peer, '[data-toolbar-item="chat"]');
       await waitFor(peer, 'the chat', `document.querySelector('.meet-chat__input')`);
     }
