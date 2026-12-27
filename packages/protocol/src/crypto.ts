@@ -2,7 +2,8 @@ import { z } from 'zod';
 
 /**
  * Client <-> Server app-layer envelope encryption using ECDH (P-256) + HKDF-SHA256 + AES-256-GCM.
- * Works identically on Node 22+, Bun, modern browsers, and React Native (with WebCrypto subtle polyfill).
+ * Works identically on Node 22+, Bun, modern browsers, and React Native, which has no WebCrypto of its
+ * own: there `@scriptechn/meet-react-native/encryption` supplies one through `setEnvelopeCrypto`.
  *
  * This protects chat & plugin message payloads inside WebSocket frames so reverse proxies and WAF logs
  * never see plaintext PHI, while allowing the host's backend callbacks to receive decrypted messages.
@@ -21,12 +22,37 @@ export type EncryptedEnvelope = z.infer<typeof EncryptedEnvelopeSchema>;
 
 const HKDF_INFO = new TextEncoder().encode('scriptechn-meet-sdk-envelope-v1');
 
-function getSubtle(): SubtleCrypto {
-  const subtle = globalThis.crypto?.subtle;
-  if (!subtle) {
+/** The part of WebCrypto that envelopes need. */
+export interface EnvelopeCrypto {
+  readonly subtle: Pick<
+    SubtleCrypto,
+    'generateKey' | 'exportKey' | 'importKey' | 'deriveBits' | 'deriveKey' | 'encrypt' | 'decrypt'
+  >;
+  getRandomValues(array: Uint8Array): Uint8Array;
+}
+
+let suppliedCrypto: EnvelopeCrypto | null = null;
+
+/** Supplies WebCrypto on a runtime without it. `null` goes back to `globalThis.crypto`. */
+export function setEnvelopeCrypto(crypto: EnvelopeCrypto | null): void {
+  suppliedCrypto = crypto;
+}
+
+/** Whether envelopes can be encrypted on this runtime. */
+export function hasEnvelopeCrypto(): boolean {
+  return Boolean(suppliedCrypto ?? globalThis.crypto?.subtle);
+}
+
+function getCrypto(): EnvelopeCrypto {
+  if (suppliedCrypto) return suppliedCrypto;
+  if (!globalThis.crypto?.subtle) {
     throw new Error('WebCrypto subtle API is required for envelope encryption');
   }
-  return subtle;
+  return globalThis.crypto as EnvelopeCrypto;
+}
+
+function getSubtle(): EnvelopeCrypto['subtle'] {
+  return getCrypto().subtle;
 }
 
 export function toBase64Url(bytes: Uint8Array): string {
@@ -108,7 +134,7 @@ export async function encryptEnvelope<T>(params: {
 }): Promise<EncryptedEnvelope> {
   const subtle = getSubtle();
   const iv = new Uint8Array(12);
-  globalThis.crypto.getRandomValues(iv);
+  getCrypto().getRandomValues(iv);
 
   const plaintext = new TextEncoder().encode(JSON.stringify(params.payload));
   const aadBytes = params.aad ? new TextEncoder().encode(params.aad) : undefined;

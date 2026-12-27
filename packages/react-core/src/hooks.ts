@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo } from 'react';
 import type {
+  AudioOnlyState,
   FileUploadEntry,
   MeetClient,
   MeetClientState,
@@ -67,6 +68,8 @@ const selectChatSlice = (state: MeetClientState) => ({
 const selectRecording = (state: MeetClientState): MeetingRecordingState => state.recording;
 
 const selectActiveSpeaker = (state: MeetClientState): string | null => state.activeSpeakerPeerId;
+
+const selectAudioOnly = (state: MeetClientState): AudioOnlyState => state.audioOnly;
 
 const selectNetworkQuality = (state: MeetClientState): NetworkQualitySnapshot =>
   state.networkQuality;
@@ -279,6 +282,7 @@ export interface UseChatResult {
   readonly sendMessage: MeetingPluginContext['commands']['sendChatMessage'];
   readonly sendTyping: MeetingPluginContext['commands']['sendTyping'];
   readonly uploadFile: MeetingPluginContext['commands']['uploadFile'];
+  readonly dismissUpload: MeetingPluginContext['commands']['dismissUpload'];
   readonly getDownloadUrl: MeetingPluginContext['commands']['getAttachmentDownloadUrl'];
   readonly loadHistory: MeetingPluginContext['commands']['getChatHistory'];
 }
@@ -306,6 +310,7 @@ export function useChat(): UseChatResult {
       sendMessage: commands.sendChatMessage,
       sendTyping: commands.sendTyping,
       uploadFile: commands.uploadFile,
+      dismissUpload: commands.dismissUpload,
       getDownloadUrl: commands.getAttachmentDownloadUrl,
       loadHistory: commands.getChatHistory,
     }),
@@ -336,6 +341,24 @@ export function useRecording(): UseRecordingResult {
 }
 
 // --- Fine-Grained High-Performance Tile & Badge Hooks ---
+
+export interface UseAudioOnlyResult extends AudioOnlyState {
+  /** Turning it off overrules the SDK's own switch for a minute. */
+  readonly setAudioOnly: MeetingPluginContext['commands']['setAudioOnly'];
+}
+
+/**
+ * Whether the call runs on audio only, and why: `network` when the SDK switched by itself on a weak
+ * connection, `user` when it was asked to.
+ */
+export function useAudioOnly(): UseAudioOnlyResult {
+  const { commands } = useMeetingInternalContext();
+  const audioOnly = useMeetSelector(selectAudioOnly);
+  return useMemo(
+    () => ({ ...audioOnly, setAudioOnly: commands.setAudioOnly }),
+    [audioOnly, commands],
+  );
+}
 
 /** Subscribes ONLY to `state.activeSpeakerPeerId`. */
 export function useActiveSpeaker(): string | null {

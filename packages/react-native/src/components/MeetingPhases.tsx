@@ -13,6 +13,7 @@ import type {
   MediaTrackLike,
 } from '@scriptechn/meet-client-core';
 import type { ParticipantSnapshot } from '@scriptechn/meet-protocol';
+import type { AudioRoute } from '@scriptechn/meet-react-native-callkit';
 import {
   PluginSlot,
   type PluginErrorFallback,
@@ -28,6 +29,7 @@ import {
   useMobileMeetTheme,
 } from '../theme.js';
 import { ActionButton, ControlButton, FILL, Notice } from '../ui.js';
+import { audioRouteIcon, formatAudioRouteLabel } from './AudioRouteSheet.js';
 import { SafeFrame, type MobileSafeAreaInsets } from './MeetingChrome.js';
 import {
   MobileVideoTile,
@@ -35,7 +37,10 @@ import {
   type NitroRTCVideoViewProps,
 } from './MobileVideoTile.js';
 
-export type PreviewMediaAdapter = Pick<MediaEngineAdapter, 'getUserMedia'>;
+/** Part of the pre-join screen, without its buttons, that the camera preview takes. */
+const PREVIEW_SHARE = 0.46;
+
+export type PreviewMediaAdapter = Pick<MediaEngineAdapter, 'getUserMedia' | 'requestPermissions'>;
 
 interface PhaseSlotProps {
   readonly insets?: MobileSafeAreaInsets;
@@ -50,12 +55,15 @@ function PhaseFrame({
   testID,
   centered = false,
   footer,
+  onViewportHeight,
   children,
 }: {
   readonly insets?: MobileSafeAreaInsets;
   readonly testID: string;
   readonly centered?: boolean;
   readonly footer?: ReactNode;
+  /** Told how much shows without scrolling. */
+  readonly onViewportHeight?: (height: number) => void;
   readonly children: ReactNode;
 }): ReactNode {
   const styles = useStyles();
@@ -68,6 +76,9 @@ function PhaseFrame({
         contentContainerStyle={[styles.content, centered && styles.contentCentered]}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
+        onLayout={
+          onViewportHeight && ((event) => onViewportHeight(event.nativeEvent.layout.height))
+        }
       >
         {(brand.logo || brand.name) && (
           <View style={[styles.brand, centered && styles.brandCentered]} testID="mobile-brand">
@@ -87,14 +98,47 @@ function PhaseSlot({
   testID,
   pluginErrorFallback,
   onPluginError,
+  extra,
 }: Pick<PhaseSlotProps, 'pluginErrorFallback' | 'onPluginError' | 'testID'> & {
   readonly slotId: SlotId;
+  readonly extra?: MobileDeviceChoices;
 }): ReactNode {
   const styles = useStyles();
   return (
     <View style={styles.slot} testID={testID}>
-      <PluginSlot slotId={slotId} fallback={pluginErrorFallback} onError={onPluginError} />
+      <PluginSlot
+        slotId={slotId}
+        extra={extra}
+        fallback={pluginErrorFallback}
+        onError={onPluginError}
+      />
     </View>
+  );
+}
+
+/**
+ * How the switches stand, given to plugins in `prejoin.content` and `lobby.content` as `extra`.
+ */
+export interface MobileDeviceChoices {
+  readonly micOn: boolean;
+  readonly camOn: boolean;
+  readonly setMicOn: (on: boolean) => void;
+  readonly setCamOn: (on: boolean) => void;
+}
+
+/** The person's own picture before the call. */
+function usePreviewSelf(): ParticipantSnapshot {
+  const { labels } = useMobileMeetTheme();
+  return useMemo<ParticipantSnapshot>(
+    () => ({
+      peerId: 'prejoin-preview',
+      participantId: 'prejoin-preview',
+      displayName: labels.you,
+      role: '',
+      permissions: [],
+      joinedAt: 0,
+    }),
+    [labels.you],
   );
 }
 
@@ -143,14 +187,11 @@ function useCameraPreview(adapter: PreviewMediaAdapter | undefined, enabled: boo
 
 export interface PrejoinViewProps extends PhaseSlotProps {
   readonly title: string;
-  readonly micOn: boolean;
-  readonly camOn: boolean;
+  readonly devices: MobileDeviceChoices;
   readonly noiseSuppressionEnabled: boolean;
   readonly joining: boolean;
   readonly error: string | null;
   readonly previewAdapter?: PreviewMediaAdapter;
-  readonly onToggleMic: () => void;
-  readonly onToggleCam: () => void;
   readonly onToggleNoiseSuppression: () => void;
   /** Omitted when the host drives joining itself. */
   readonly onJoin?: () => void;
@@ -162,14 +203,11 @@ export interface PrejoinViewProps extends PhaseSlotProps {
 
 export function PrejoinView({
   title,
-  micOn,
-  camOn,
+  devices,
   noiseSuppressionEnabled,
   joining,
   error,
   previewAdapter,
-  onToggleMic,
-  onToggleCam,
   onToggleNoiseSuppression,
   onJoin,
   onCancel,
@@ -182,18 +220,13 @@ export function PrejoinView({
 }: PrejoinViewProps): ReactNode {
   const styles = useStyles();
   const { tokens, labels } = useMobileMeetTheme();
+  const { micOn, camOn, setMicOn, setCamOn } = devices;
   const preview = useCameraPreview(previewAdapter, camOn);
-
-  const self = useMemo<ParticipantSnapshot>(
-    () => ({
-      peerId: 'prejoin-preview',
-      participantId: 'prejoin-preview',
-      displayName: labels.you,
-      role: '',
-      permissions: [],
-      joinedAt: 0,
-    }),
-    [labels.you],
+  const self = usePreviewSelf();
+  const [viewportHeight, setViewportHeight] = useState<number | null>(null);
+  // Leaves room under it for the host's content and for errors, also on a short phone
+  const previewHeight = Math.round(
+    Math.min(340, Math.max(200, (viewportHeight ?? 560) * PREVIEW_SHARE)),
   );
 
   const slateText = !camOn
@@ -208,9 +241,16 @@ export function PrejoinView({
     <PhaseFrame
       insets={insets}
       testID={testID}
+      onViewportHeight={setViewportHeight}
       footer={
-        (onJoin || onCancel) && (
+        (onJoin || onCancel || error) && (
           <View style={styles.footerStack}>
+            {/* Down here, because the content above may be scrolled away from its end */}
+            {error && (
+              <Notice tone="danger" testID="mobile-prejoin-error">
+                {error}
+              </Notice>
+            )}
             {onJoin && (
               <ActionButton
                 label={joining ? labels.joining : labels.join}
@@ -239,7 +279,7 @@ export function PrejoinView({
         <Text style={styles.subtitle}>{labels.prejoinSubtitle}</Text>
       </View>
 
-      <View style={styles.preview} testID="mobile-prejoin-preview">
+      <View style={[styles.preview, { height: previewHeight }]} testID="mobile-prejoin-preview">
         {preview.track ? (
           <MobileVideoTile
             peer={self}
@@ -272,14 +312,14 @@ export function PrejoinView({
               icon={micOn ? 'mic' : 'mic-off'}
               label={micOn ? labels.muteMic : labels.unmuteMic}
               tone={micOn ? 'neutral' : 'off'}
-              onPress={onToggleMic}
+              onPress={() => setMicOn(!micOn)}
               testID="mobile-prejoin-mic"
             />
             <ControlButton
               icon={camOn ? 'camera' : 'camera-off'}
               label={camOn ? labels.stopCamera : labels.startCamera}
               tone={camOn ? 'neutral' : 'off'}
-              onPress={onToggleCam}
+              onPress={() => setCamOn(!camOn)}
               testID="mobile-prejoin-cam"
             />
             <ControlButton
@@ -301,29 +341,61 @@ export function PrejoinView({
       <PhaseSlot
         slotId="prejoin.content"
         testID="slot-prejoin-content"
+        extra={devices}
         pluginErrorFallback={pluginErrorFallback}
         onPluginError={onPluginError}
       />
-
-      {error && (
-        <Notice tone="danger" testID="mobile-prejoin-error">
-          {error}
-        </Notice>
-      )}
     </PhaseFrame>
   );
 }
 
+export interface LobbyViewProps extends PhaseSlotProps {
+  readonly title: string;
+  readonly devices: MobileDeviceChoices;
+  /** The line is down. The person keeps their place while it comes back. */
+  readonly reconnecting?: boolean;
+  readonly leaving?: boolean;
+  readonly error?: string | null;
+  readonly previewAdapter?: PreviewMediaAdapter;
+  readonly currentRoute?: AudioRoute;
+  readonly onOpenAudio: () => void;
+  readonly onLeave: () => void;
+  readonly renderVideo?: (params: MobileVideoRenderParams) => ReactNode;
+  readonly videoViewComponent?: ComponentType<NitroRTCVideoViewProps>;
+}
+
+/**
+ * Waiting room. Shows the person's own camera, blurred, and the switches their call will start
+ * with. Nothing is sent before they are let in: the picture comes from a preview of its own.
+ */
 export function LobbyView({
   title,
+  devices,
+  reconnecting = false,
+  leaving = false,
+  error = null,
+  previewAdapter,
+  currentRoute,
+  onOpenAudio,
   onLeave,
+  renderVideo,
+  videoViewComponent,
   insets,
   pluginErrorFallback,
   onPluginError,
   testID,
-}: PhaseSlotProps & { readonly title: string; readonly onLeave: () => void }): ReactNode {
+}: LobbyViewProps): ReactNode {
   const styles = useStyles();
   const { tokens, labels } = useMobileMeetTheme();
+  const { micOn, camOn, setMicOn, setCamOn } = devices;
+  const preview = useCameraPreview(previewAdapter, camOn);
+  const self = usePreviewSelf();
+
+  // Asked while they wait. Otherwise the question covers the call the moment it starts.
+  useEffect(() => {
+    if (micOn) previewAdapter?.requestPermissions?.({ audio: true }).catch(() => undefined);
+  }, [micOn, previewAdapter]);
+
   return (
     <PhaseFrame
       centered
@@ -333,23 +405,83 @@ export function LobbyView({
         <ActionButton
           tone="secondary"
           label={labels.leaveLobby}
+          busy={leaving}
           onPress={onLeave}
           testID="mobile-lobby-leave-btn"
         />
       }
     >
-      <View style={styles.emblem}>
-        <MeetIcon name="clock" size={30} color={tokens.colors.accentText} />
-      </View>
+      {reconnecting && (
+        <Notice tone="warning" testID="mobile-lobby-reconnecting">
+          {labels.lobbyReconnecting}
+        </Notice>
+      )}
+      {error && (
+        <Notice tone="danger" testID="mobile-lobby-error">
+          {error}
+        </Notice>
+      )}
+      {preview.track ? (
+        <View style={styles.lobbyPreview} testID="mobile-lobby-preview">
+          <MobileVideoTile
+            peer={self}
+            videoTrack={preview.track}
+            videoStream={preview.stream}
+            isLocal
+            blurred
+            isAudioMuted={!micOn}
+            style={styles.previewTile}
+            renderVideo={renderVideo}
+            videoViewComponent={videoViewComponent}
+            slotErrorFallback={pluginErrorFallback}
+            onPluginError={onPluginError}
+            testID="mobile-lobby-preview-tile"
+          />
+        </View>
+      ) : (
+        <View style={styles.emblem}>
+          <MeetIcon name="clock" size={30} color={tokens.colors.accentText} />
+        </View>
+      )}
       <View style={[styles.heading, styles.headingCentered]}>
         <Text style={[styles.title, styles.centerText]} accessibilityRole="header">
           {labels.lobbyTitle}
         </Text>
         <Text style={[styles.subtitle, styles.centerText]}>{labels.lobbyMessage(title)}</Text>
       </View>
+      <View style={[styles.previewDock, styles.lobbyDock]}>
+        <ControlButton
+          icon={micOn ? 'mic' : 'mic-off'}
+          label={micOn ? labels.muteMic : labels.unmuteMic}
+          tone={micOn ? 'neutral' : 'off'}
+          onPress={() => setMicOn(!micOn)}
+          testID="mobile-lobby-mic"
+        />
+        <ControlButton
+          icon={camOn ? 'camera' : 'camera-off'}
+          label={camOn ? labels.stopCamera : labels.startCamera}
+          tone={camOn ? 'neutral' : 'off'}
+          onPress={() => setCamOn(!camOn)}
+          testID="mobile-lobby-cam"
+        />
+        <ControlButton
+          icon={audioRouteIcon(currentRoute?.kind)}
+          label={
+            currentRoute
+              ? `${labels.chooseAudioOutput}, ${formatAudioRouteLabel(currentRoute, labels)}`
+              : labels.chooseAudioOutput
+          }
+          onPress={onOpenAudio}
+          testID="mobile-lobby-audio-route"
+        />
+      </View>
+      {camOn && preview.failed && (
+        <Text style={[styles.noiseHint, styles.lobbyHint]}>{labels.prejoinCameraUnavailable}</Text>
+      )}
       <PhaseSlot
         slotId="lobby.content"
         testID="slot-lobby-content"
+        extra={devices}
         pluginErrorFallback={pluginErrorFallback}
         onPluginError={onPluginError}
       />
@@ -398,8 +530,13 @@ export function PostCallView({
       insets={insets}
       testID={testID}
       footer={
-        (onRejoin || onDone) && (
+        (onRejoin || onDone || rejoinError) && (
           <View style={styles.footerStack}>
+            {rejoinError && (
+              <Notice tone="danger" testID="mobile-postcall-error">
+                {rejoinError}
+              </Notice>
+            )}
             {onDone && (
               <ActionButton label={labels.done} onPress={onDone} testID="mobile-postcall-done-btn" />
             )}
@@ -450,12 +587,6 @@ export function PostCallView({
         pluginErrorFallback={pluginErrorFallback}
         onPluginError={onPluginError}
       />
-
-      {rejoinError && (
-        <Notice tone="danger" testID="mobile-postcall-error">
-          {rejoinError}
-        </Notice>
-      )}
     </PhaseFrame>
   );
 }
@@ -495,7 +626,6 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
   centerText: { textAlign: 'center' },
 
   preview: {
-    height: 340,
     borderRadius: radii.sheet,
     overflow: 'hidden',
     backgroundColor: colors.stage,
@@ -526,6 +656,17 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
     textAlign: 'center',
     marginTop: -6,
   },
+
+  lobbyPreview: {
+    alignSelf: 'center',
+    width: 132,
+    height: 176,
+    borderRadius: radii.large,
+    overflow: 'hidden',
+    backgroundColor: colors.stage,
+  },
+  lobbyDock: { alignSelf: 'center' },
+  lobbyHint: { marginTop: 0 },
 
   slot: { gap: 12 },
 

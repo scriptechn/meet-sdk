@@ -50,6 +50,8 @@ export interface VideoTileProps {
   readonly micMuted?: boolean;
   readonly camOff?: boolean;
   readonly paused?: boolean;
+  /** This person's connection dropped and may come back: says so instead of a still picture. */
+  readonly away?: boolean;
   readonly isActiveSpeaker?: boolean;
   readonly isPinned?: boolean;
   readonly onTogglePin?: () => void;
@@ -169,6 +171,7 @@ export const VideoTile = memo(function VideoTile({
   micMuted = false,
   camOff = false,
   paused = false,
+  away = false,
   isActiveSpeaker = false,
   isPinned = false,
   onTogglePin,
@@ -186,7 +189,8 @@ export const VideoTile = memo(function VideoTile({
   const [portraitSource, setPortraitSource] = useState(false);
   const [hasFrame, setHasFrame] = useState(false);
 
-  const showVideo = Boolean(stream) && !camOff && !paused;
+  const showVideo = Boolean(stream) && !camOff && !paused && !away;
+  const slateStatus = away ? labels.connectionLost : paused ? labels.videoPaused : null;
 
   // Attach MediaStream to the underlying <video> element without recreating the stream
   useEffect(() => {
@@ -279,6 +283,7 @@ export const VideoTile = memo(function VideoTile({
       data-screen-share={isScreenShare ? 'true' : 'false'}
       data-speaking={isActiveSpeaker ? 'true' : 'false'}
       data-pinned={isPinned ? 'true' : 'false'}
+      data-away={away ? 'true' : undefined}
     >
       {consumerId && <ViewportReporter consumerId={consumerId} containerRef={containerRef} />}
 
@@ -300,7 +305,9 @@ export const VideoTile = memo(function VideoTile({
           className="meet-tile__slate"
           role="img"
           aria-label={
-            paused ? labels.videoPaused : formatMeetLabel(labels.cameraOffFor, { name: displayName })
+            slateStatus
+              ? `${displayName}, ${slateStatus}`
+              : formatMeetLabel(labels.cameraOffFor, { name: displayName })
           }
         >
           {avatarUrl ? (
@@ -310,7 +317,7 @@ export const VideoTile = memo(function VideoTile({
               {getInitials(displayName)}
             </div>
           )}
-          {paused && <span className="meet-tile__slate-status">{labels.videoPaused}</span>}
+          {slateStatus && <span className="meet-tile__slate-status">{slateStatus}</span>}
         </div>
       )}
 
@@ -318,6 +325,13 @@ export const VideoTile = memo(function VideoTile({
         <p className="meet-tile__starting" role="status">
           {labels.screenStarting}
         </p>
+      )}
+
+      {/* Always there, so a screen reader hears the change */}
+      {!isLocal && !isScreenShare && (
+        <span className="meet-sr-only" role="status">
+          {away ? `${displayName}, ${labels.connectionLost}` : ''}
+        </span>
       )}
 
       {onActivate && (
@@ -373,7 +387,7 @@ export const VideoTile = memo(function VideoTile({
       </div>
 
       <div className="meet-tile__nameplate">
-        {micMuted && (
+        {micMuted && !away && (
           <span
             className="meet-tile__muted-badge"
             role="img"
@@ -383,14 +397,14 @@ export const VideoTile = memo(function VideoTile({
             <MicOffIcon size={14} />
           </span>
         )}
-        {!isScreenShare && !micMuted && (
+        {!isScreenShare && !micMuted && !away && (
           <VoiceLevelBars peerId={peerId} muted={micMuted} isActiveSpeaker={isActiveSpeaker} />
         )}
         <bdi className="meet-tile__name">{visibleName}</bdi>
         {role && !isScreenShare && (
           <span className="meet-tile__role">{formatRole(role, roleLabels)}</span>
         )}
-        {quality && (
+        {quality && !away && (
           <span
             className={`meet-quality meet-quality--${quality.tone}`}
             role="img"

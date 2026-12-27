@@ -597,8 +597,9 @@ describe('WebSocketSignalingTransport', () => {
     expect(await reqP).toEqual({ pong: true });
 
     // Timeout enforcement
-    const timeoutP = transport.request('session.heartbeat', {}, 30);
+    const timeoutP = transport.request('chat.typing', { isTyping: true }, 30);
     await expect(timeoutP).rejects.toBeInstanceOf(SignalingError);
+    expect(transport.state).toBe('connected');
 
     // Event emission + unsubscribe cleanup
     const events: ServerEventName[] = [];
@@ -617,8 +618,42 @@ describe('WebSocketSignalingTransport', () => {
     sockets[1]!.triggerOpen();
     expect(transport.state).toBe('connected');
 
+    // A page kept in memory after leaving it hangs up, and reconnects if its person comes back
+    const hidePage = (persisted: boolean) =>
+      globalThis.dispatchEvent(Object.assign(new Event('pagehide'), { persisted }));
+    hidePage(false);
+    expect(transport.state).toBe('connected');
+    hidePage(true);
+    expect(transport.state).toBe('reconnecting');
+    await sleep(45);
+    expect(sockets.length).toBe(3);
+    sockets[2]!.triggerOpen();
+    expect(transport.state).toBe('connected');
+
+    // A heartbeat that is only slow proves nothing: something else was heard, or it had to wait
+    const slow = transport.request('session.heartbeat', {}, 30).catch(() => 'late');
+    sockets[2]!.triggerMessage({ type: 'evt', event: 'room.lockChanged', data: { locked: true } });
+    expect(await slow).toBe('late');
+    const before = transport.request('chat.typing', { isTyping: true }, 60).catch(() => 'late');
+    expect(await transport.request('session.heartbeat', {}, 30).catch(() => 'late')).toBe('late');
+    expect(transport.state).toBe('connected');
+    await before;
+
+    // One with no answer and nothing heard: the network is gone, though the socket is still open
+    await expect(transport.request('session.heartbeat', {}, 30)).rejects.toBeInstanceOf(SignalingError);
+    expect(transport.state).toBe('reconnecting');
+    expect(sockets[2]!.readyState).toBe(3);
+    await sleep(45);
+    expect(sockets.length).toBe(4);
+    sockets[3]!.triggerOpen();
+    expect(transport.state).toBe('connected');
+
     // Close & zero leaked handlers
     transport.dispose();
+    const closedSocket = sockets[3]! as FakeWs & { closes?: number };
+    closedSocket.close = () => void (closedSocket.closes = 1);
+    hidePage(true);
+    expect(closedSocket.closes).toBeUndefined();
     unsubState();
     expect(transport.state).toBe('closed');
     expect(sockets[1]!.onmessage).toBeNull();
@@ -713,6 +748,37 @@ describe('MeetClient state machine & hold/resume', () => {
     ]);
 
     unsub();
+    await client.destroy();
+  });
+
+  test('a new join shows nothing of the call before it', async () => {
+    const transport = new MockSignalingTransport();
+    const media = new MockMediaHarness();
+    wireStandardMediaHandlers(transport, {
+      joinSnapshot: () =>
+        makeSnapshot({ recording: { status: 'recording', recordingId: 'rec_1' } }),
+    });
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+    await client.join({ roomId: 'room-42', token: 'jwt' });
+    expect(client.getSnapshot().recording.status).toBe('recording');
+    expect(Object.keys(client.getSnapshot().participants).length).toBeGreaterThan(0);
+    await client.leave();
+
+    const joining = client.join({ roomId: 'room-43', token: 'jwt' });
+    const { connectionState, participants, recording, messages, me } = client.getSnapshot();
+    expect({ connectionState, participants, recording, messages, me }).toEqual({
+      connectionState: 'joining',
+      participants: {},
+      recording: { status: 'idle' },
+      messages: [],
+      me: null,
+    });
+    await joining;
     await client.destroy();
   });
 });
@@ -1246,6 +1312,14 @@ describe('Recording, Moderation & Lobby Actions', () => {
       },
     });
     expect(client.getSnapshot().recording.status).toBe('consent_pending');
+    // Someone else's answer leaves the question open here
+    const answered = { recordingId: 'rec-1', required: true, requestedBy: 'x', requestedAt: 1 };
+    transport.emitEvent('recording.statusChanged', {
+      recordingId: 'rec-1',
+      status: 'recording',
+      consent: { ...answered, responses: { 'peer-other': 'accepted' } },
+    });
+    expect(client.getSnapshot().recording.status).toBe('consent_pending');
     await client.respondRecordingConsent('rec-1', 'accepted');
     transport.emitEvent('recording.statusChanged', { recordingId: 'rec-1', status: 'recording' });
     expect(client.getSnapshot().recording.status).toBe('recording');
@@ -1287,6 +1361,321 @@ describe('Recording, Moderation & Lobby Actions', () => {
     );
 
     await client.destroy();
+  });
+
+  test('MS-13/MS-03: someone who left the waiting room disappears, someone reconnecting is away, and an automatic recording is known as one', async () => {
+    const transport = new MockSignalingTransport();
+    wireStandardMediaHandlers(transport);
+    transport.onRequest('session.join', () =>
+      makeSnapshot({ recording: { status: 'recording', recordingId: 'rec-1', automatic: true } }),
+    );
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: new MockMediaHarness().adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+    await client.join({ roomId: 'room-42', token: 'tok' });
+    expect(client.getSnapshot().recording.automatic).toBe(true);
+
+    const waiting = {
+      peerId: 'peer-lobby-1',
+      participantId: 'user-lobby-1',
+      displayName: 'Waiting Sam',
+      role: 'patient',
+      permissions: [],
+      joinedAt: 1700000000000,
+    };
+    transport.emitEvent('lobby.peerWaiting', { peer: waiting });
+    expect(client.getSnapshot().lobbyPeers['peer-lobby-1']!.away).toBeFalsy();
+    transport.emitEvent('lobby.peerWaiting', { peer: { ...waiting, away: true } });
+    expect(client.getSnapshot().lobbyPeers['peer-lobby-1']!.away).toBe(true);
+    transport.emitEvent('lobby.peerWaiting', { peer: waiting });
+    expect(client.getSnapshot().lobbyPeers['peer-lobby-1']!.away).toBeFalsy();
+    transport.emitEvent('lobby.peerLeft', { peerId: 'peer-lobby-1' });
+    expect(client.getSnapshot().lobbyPeers).toEqual({});
+    await client.destroy();
+  });
+
+  test('a camera refused while joining stops the microphone and leaves the room', async () => {
+    const transport = new MockSignalingTransport();
+    wireStandardMediaHandlers(transport);
+    const media = new MockMediaHarness();
+    let released = 0;
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: {
+        ...media.adapter,
+        getUserMedia: async (constraints) => {
+          if (constraints.video) throw new Error('Permission denied');
+          return media.adapter.getUserMedia(constraints);
+        },
+        releaseAudioSession: () => {
+          released += 1;
+        },
+      },
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+
+    await expect(
+      client.join({ roomId: 'room-42', token: 'tok', audio: true, video: true }),
+    ).rejects.toThrow('Permission denied');
+    await sleep(5);
+    expect(media.createdTracks).toHaveLength(1);
+    expect(media.createdTracks[0]!.stopped).toBe(true);
+    expect(transport.requests.some((r) => r.action === 'session.leave')).toBe(true);
+    expect(client.getSnapshot().connectionState).toBe('ended');
+    expect(client.getSnapshot().error).not.toBeNull();
+    expect(released).toBe(1);
+    await client.destroy();
+  });
+
+  test('MS-17: a camera or microphone that ends up unused is switched off again', async () => {
+    const start = async (join: Record<string, unknown> = {}) => {
+      const transport = new MockSignalingTransport();
+      wireStandardMediaHandlers(transport);
+      const media = new MockMediaHarness();
+      const client = new MeetClient({
+        transport,
+        mediaAdapter: media.adapter,
+        heartbeatIntervalMs: 0,
+        enableEncryption: false,
+      });
+      await client.join({ roomId: 'room-42', token: 'tok', ...join });
+      return { transport, media, client };
+    };
+
+    for (const kind of ['audio', 'video', 'screen'] as const) {
+      const turnOn = (client: MeetClient) =>
+        kind === 'audio'
+          ? client.enableMic()
+          : kind === 'video'
+            ? client.enableCam()
+            : client.startScreenShare();
+
+      // Sending it fails
+      const refused = await start();
+      refused.transport.onRequest('media.produce', () => {
+        throw new Error('refused');
+      });
+      await expect(turnOn(refused.client)).rejects.toThrow('refused');
+      expect(refused.media.createdTracks.map((t) => t.stopped)).toEqual([true]);
+      expect(refused.client.getSnapshot().camOff).toBe(true);
+      await refused.client.destroy();
+
+      // The person leaves while it starts
+      const left = await start();
+      let answer: () => void = () => {};
+      left.transport.onRequest(
+        'media.produce',
+        () => new Promise((resolve) => (answer = () => resolve({ producerId: 'late' }))),
+      );
+      const starting = turnOn(left.client);
+      await sleep(2);
+      await left.client.leave();
+      answer();
+      await starting;
+      expect(left.media.createdTracks.map((t) => t.stopped)).toEqual([true]);
+      expect(left.media.sendTransports[0]!.produced.every((p) => p.closed)).toBe(true);
+      expect(left.client.getSnapshot().localTracks.webcam).toBeNull();
+      await left.client.destroy();
+    }
+
+    // Switched off while it starts, and two requests at once open the camera once
+    const { transport, media, client } = await start();
+    const first = client.enableCam();
+    const second = client.enableCam();
+    await client.disableCam();
+    await Promise.all([first, second]);
+    expect(media.createdTracks.map((t) => t.stopped)).toEqual([true]);
+    expect(client.getSnapshot().camOff).toBe(true);
+    const sent = transport.requests.filter((r) => r.action === 'media.produce').length;
+    const closed = transport.requests.filter((r) => r.action === 'media.closeProducer').length;
+    expect(closed).toBe(sent);
+
+    await client.enableCam();
+    expect(client.getSnapshot().camOff).toBe(false);
+    expect(media.createdTracks.at(-1)!.stopped).toBeFalsy();
+    await client.destroy();
+  });
+
+  test('MS-19: messages sent while the line was down show after it is back, and only those', async () => {
+    const transport = new MockSignalingTransport();
+    wireStandardMediaHandlers(transport);
+    const joined = ME_PARTICIPANT.joinedAt;
+    const message = (id: string, createdAt: number) => ({
+      messageId: id,
+      roomId: 'room-42',
+      senderPeerId: 'peer-remote',
+      senderParticipantId: 'user-pt-2',
+      senderDisplayName: 'Patient Sam',
+      text: id,
+      attachments: [],
+      createdAt,
+    });
+    let history = [message('before-joining', joined - 1000)];
+    let failing = false;
+    transport.onRequest('chat.getHistory', ({ limit, before = Infinity }) => {
+      if (failing) throw new Error('unavailable');
+      return { messages: history.filter((m) => m.createdAt < before).slice(-limit) };
+    });
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: new MockMediaHarness().adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+    const announced: string[] = [];
+    client.on('chat.message', (data) => {
+      announced.push((data as { messageId: string }).messageId);
+    });
+    const drop = async () => {
+      transport.setState('reconnecting');
+      transport.setState('connected');
+      await sleep(10);
+    };
+    const shown = () => client.getSnapshot().messages.map((m) => m.messageId);
+
+    await client.join({ roomId: 'room-42', token: 'tok' });
+    history.push(message('missed-1', joined + 1000));
+    await drop();
+    expect(shown()).toEqual(['missed-1']);
+
+    // A catch-up that fails is made up for at the next one, even after a newer message
+    failing = true;
+    history.push(message('missed-2', joined + 2000));
+    await drop();
+    expect(shown()).toEqual(['missed-1']);
+    history.push(message('live', joined + 3000));
+    transport.emitEvent('chat.message', history.at(-1));
+    failing = false;
+    await drop();
+    expect(shown()).toEqual(['missed-1', 'missed-2', 'live']);
+    expect(announced).toEqual(['missed-1', 'live', 'missed-2']);
+
+    // More than one page
+    history = [
+      ...history,
+      ...Array.from({ length: 450 }, (_, i) => message(`m${i}`, joined + 4000 + Math.floor(i / 3))),
+    ];
+    await drop();
+    expect(shown()).toHaveLength(453);
+    await client.destroy();
+  });
+
+  test('MS-16: the host decides which name this viewer sees, everywhere', async () => {
+    const transport = new MockSignalingTransport();
+    wireStandardMediaHandlers(transport);
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: new MockMediaHarness().adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+      participantName: ({ participantId }) => {
+        if (participantId === 'broken') throw new Error('lookup failed');
+        return participantId === 'user-pt-2' ? 'سام' : undefined;
+      },
+    });
+    await client.join({ roomId: 'room-42', token: 'tok' });
+    const names = () => client.getSnapshot().participants;
+    expect(names()['peer-remote']!.displayName).toBe('سام');
+    expect(names()['peer-me']!.displayName).toBe('Dr. Ada');
+
+    transport.emitEvent('peer.updated', { peer: { ...REMOTE_PARTICIPANT, away: true } });
+    expect(names()['peer-remote']).toMatchObject({ displayName: 'سام', away: true });
+    transport.emitEvent('lobby.peerWaiting', {
+      peer: { ...REMOTE_PARTICIPANT, peerId: 'p3', participantId: 'broken', displayName: 'Kim' },
+    });
+    expect(client.getSnapshot().lobbyPeers.p3!.displayName).toBe('Kim');
+
+    const base = { roomId: 'room-42', attachments: [], createdAt: 1700000002000 };
+    transport.emitEvent('chat.message', {
+      ...base,
+      messageId: 'm1',
+      senderPeerId: 'peer-remote',
+      senderParticipantId: 'user-pt-2',
+      senderDisplayName: 'Patient Sam',
+      text: 'hi',
+    });
+    await sleep(1);
+    transport.emitEvent('chat.message', {
+      ...base,
+      messageId: 'm2',
+      senderPeerId: 'peer-me',
+      senderParticipantId: 'user-dr-1',
+      senderDisplayName: 'Dr. Ada',
+      text: 'hello',
+      replyTo: { messageId: 'm1', senderDisplayName: 'Patient Sam' },
+    });
+    await sleep(1);
+    const [first, second] = client.getSnapshot().messages;
+    expect(first!.senderDisplayName).toBe('سام');
+    expect(second!.senderDisplayName).toBe('Dr. Ada');
+    expect(second!.replyTo!.senderDisplayName).toBe('سام');
+
+    transport.emitEvent('chat.typing', {
+      peerId: 'peer-remote',
+      displayName: 'Patient Sam',
+      isTyping: true,
+    });
+    expect(client.getSnapshot().typingPeers['peer-remote']!.displayName).toBe('سام');
+    await client.destroy();
+  });
+
+  test('MS-19: a file that failed can be taken off the list', async () => {
+    const transport = new MockSignalingTransport();
+    wireStandardMediaHandlers(transport);
+    transport.onRequest('chat.requestUpload', () => {
+      throw new Error('refused');
+    });
+    const client = new MeetClient({
+      transport,
+      mediaAdapter: new MockMediaHarness().adapter,
+      heartbeatIntervalMs: 0,
+      enableEncryption: false,
+    });
+    await client.join({ roomId: 'room-42', token: 'tok' });
+    const file = { name: 'a.pdf', type: 'application/pdf', size: 1, data: new Uint8Array(1) };
+    const failed = client.uploadFile(file);
+    await expect(failed.promise).rejects.toThrow('refused');
+    client.dismissUpload(failed.uploadId);
+    expect(client.getSnapshot().uploads).toEqual({});
+
+    const running = client.uploadFile(file);
+    client.dismissUpload(running.uploadId);
+    await expect(running.promise).rejects.toThrow();
+    expect(client.getSnapshot().uploads).toEqual({});
+    await client.destroy();
+  });
+
+  test('gives the phone its normal sound back when the call ends, whoever ends it', async () => {
+    for (const end of ['leave', 'closed'] as const) {
+      const transport = new MockSignalingTransport();
+      wireStandardMediaHandlers(transport);
+      const order: string[] = [];
+      const media = new MockMediaHarness();
+      const client = new MeetClient({
+        transport,
+        mediaAdapter: {
+          ...media.adapter,
+          releaseAudioSession: async () => {
+            order.push(media.createdTracks.every((t) => t.stopped) ? 'after tracks' : 'too early');
+            throw new Error('ignored');
+          },
+        },
+        heartbeatIntervalMs: 0,
+        enableEncryption: false,
+      });
+      await client.join({ roomId: 'room-42', token: 'tok', audio: true });
+      expect(order).toEqual([]);
+      if (end === 'leave') await client.leave();
+      else transport.emitEvent('room.closed', { reason: 'room_closed' });
+      await sleep(5);
+      expect(client.getSnapshot().connectionState).toBe('ended');
+      expect(order).toEqual(['after tracks']);
+      await client.destroy();
+    }
   });
 
   test('MS-07: admitted lobby patient receives clinician audio + video with single-flight media init even when lobby.peerAdmitted + room.state arrive on the same tick and a new producer arrives mid-init', async () => {

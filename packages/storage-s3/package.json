@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-storage-s3",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "S3-compatible StorageAdapter (AWS S3, Garage, MinIO, Cloudflare R2) with presigned uploads, HEAD verification, and safe MIME validation.",
   "author": "Script Technical Solutions",
   "license": "MIT",

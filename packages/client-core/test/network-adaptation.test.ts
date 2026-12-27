@@ -4,6 +4,7 @@ import {
   deriveSessionAesKey,
   encryptEnvelope,
   generateEcdhKeyPair,
+  MeetProtocolError,
   type ChatReplyPreview,
   type ClientAction,
   type ParticipantSnapshot,
@@ -11,8 +12,10 @@ import {
   type ServerEventName,
 } from '@scriptechn/meet-protocol';
 import {
+  AUDIO_ONLY_CHANGED_EVENT,
   DEFAULT_AUDIO_CODEC_OPTIONS,
   DEFAULT_AUDIO_ENCODINGS,
+  DEFAULT_NETWORK_POLL_INTERVAL_MS,
   DEFAULT_SIMULCAST_ENCODINGS,
   DEFAULT_VIDEO_CODEC_OPTIONS,
   DEFAULT_VIDEO_CONSTRAINTS,
@@ -20,6 +23,7 @@ import {
   NetworkAdaptationController,
   classifyNetworkQuality,
   extractTransportStats,
+  type AudioOnlyChange,
   type MediaConsumerLike,
   type MediaDeviceLike,
   type MediaEngineAdapter,
@@ -116,6 +120,7 @@ class FakeProducer implements MediaProducerLike {
   readonly kind: 'audio' | 'video';
   readonly track: MediaTrackLike | null;
   readonly rtpSender: FakeRtpSender;
+  readonly rtpParameters: MediaProducerLike['rtpParameters'];
   readonly appData: Record<string, unknown>;
   readonly produceOptions: Record<string, unknown>;
   closed = false;
@@ -139,6 +144,7 @@ class FakeProducer implements MediaProducerLike {
         }))
       : [{ active: true }];
     this.rtpSender = new FakeRtpSender({ encodings: rawEncodings });
+    this.rtpParameters = { encodings: [{ ssrc: kind === 'audio' ? 1 : 2 }] }; // As in SimulatedLink
   }
 
   pause(): void {
@@ -161,6 +167,7 @@ class FakeConsumer implements MediaConsumerLike {
   readonly kind: 'audio' | 'video';
   readonly track: MediaTrackLike;
   readonly appData: Record<string, unknown>;
+  readonly rtpParameters?: MediaConsumerLike['rtpParameters'];
   closed = false;
   paused = false;
 
@@ -169,8 +176,10 @@ class FakeConsumer implements MediaConsumerLike {
     producerId: string;
     kind: 'audio' | 'video';
     appData?: Record<string, unknown>;
+    rtpParameters?: MediaConsumerLike['rtpParameters'];
   }) {
     this.id = opts.id;
+    this.rtpParameters = opts.rtpParameters;
     this.producerId = opts.producerId;
     this.kind = opts.kind;
     this.track = new FakeTrack(opts.kind, `remote_${opts.id}`);
@@ -250,6 +259,7 @@ class StatsTransport implements MediaTransportLike {
       producerId: String(options.producerId),
       kind: options.kind as 'audio' | 'video',
       appData: options.appData as Record<string, unknown>,
+      rtpParameters: options.rtpParameters as MediaConsumerLike['rtpParameters'],
     });
     this.consumed.push(consumer);
     return consumer;
@@ -413,7 +423,7 @@ function wireSignaling(
     id: `cons_${++consSeq}`,
     producerId: d.producerId,
     kind: String(d.producerId).includes('audio') ? 'audio' : 'video',
-    rtpParameters: { codecs: [] },
+    rtpParameters: { codecs: [], encodings: [{ ssrc: 9000 + consSeq }] },
     type: 'simulcast',
     producerPaused: false,
   }));
@@ -1145,6 +1155,386 @@ describe('Client-core rich chat (replyTo + chat.typing)', () => {
     await client.leave();
     expect(client.getSnapshot().typingPeers).toEqual({});
 
+    await client.destroy();
+  });
+});
+
+/**
+ * A link of a given capacity, reported the way Chrome does: the bandwidth estimate only grows while
+ * there is video to grow with, settles near 200 kbps without any, and the receiver's last loss
+ * report on a stopped stream stays in the stats.
+ */
+class SimulatedLink {
+  capacityKbps = 5_000;
+  /** The media server reports the worst loss of anyone listening as our microphone's. */
+  reportedMicLoss = 0;
+  private estimate = 2_000;
+  private packets = { audio: 0, video: 0 };
+  private videoLoss = 0;
+
+  constructor(
+    private readonly client: MeetClient,
+    private readonly media: MockTransportHarness,
+  ) {}
+
+  private activeLayers(): number {
+    const webcam = this.media.sendTransports[0]!.produced.find((p) => p.kind === 'video');
+    if (!webcam || webcam.closed || webcam.paused) return 0;
+    const { encodings = [] } = webcam.rtpSender!.getParameters!() as RtpSenderParametersLike;
+    return encodings.filter((e) => e.active !== false).length;
+  }
+
+  async tick(count = 1): Promise<void> {
+    for (let i = 0; i < count; i += 1) {
+      const layers = this.activeLayers();
+      const ceiling = layers === 0 ? 200 : layers === 1 ? 235 : 5_000;
+      this.estimate = Math.min(this.capacityKbps, ceiling, Math.max(this.estimate * 1.6, 60));
+      const wanted = 40 + (layers > 0 ? 100 : 0);
+      const congested = wanted > this.capacityKbps;
+      this.packets.audio += 125;
+      if (layers > 0) {
+        this.packets.video += 100;
+        this.videoLoss = congested ? 0.3 : 0;
+      }
+      this.media.sendTransports[0]!.statsMap = new Map<string, Record<string, unknown>>([
+        ['pair', { id: 'pair', type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: congested ? 0.9 : 0.05, availableOutgoingBitrate: this.estimate * 1000 }],
+        ['oa', { id: 'oa', type: 'outbound-rtp', kind: 'audio', ssrc: 1, packetsSent: this.packets.audio }],
+        ['ov', { id: 'ov', type: 'outbound-rtp', kind: 'video', ssrc: 2, packetsSent: this.packets.video }],
+        ['ra', { id: 'ra', type: 'remote-inbound-rtp', kind: 'audio', ssrc: 1, fractionLost: congested ? 0.2 : this.reportedMicLoss }],
+        ['rv', { id: 'rv', type: 'remote-inbound-rtp', kind: 'video', ssrc: 2, fractionLost: this.videoLoss }],
+      ]);
+      await this.client.pollNetworkStats();
+      await sleep(0);
+    }
+  }
+}
+
+describe('MS-04: audio only on a weak network', () => {
+  async function startCall(options: Partial<ConstructorParameters<typeof MeetClient>[0]> = {}) {
+    const signaling = new MockSignaling();
+    const media = new MockTransportHarness();
+    const remote = (producerId: string, kind: 'audio' | 'video', source: 'mic' | 'webcam') => ({
+      producerId,
+      peerId: PEER_A.peerId,
+      kind,
+      source,
+      paused: false,
+    });
+    wireSignaling(
+      signaling,
+      makeSnapshot({
+        producers: [
+          remote('remote_audio_a', 'audio', 'mic'),
+          remote('remote_video_a', 'video', 'webcam'),
+        ],
+      }),
+    );
+    const client = new MeetClient({
+      transport: signaling,
+      mediaAdapter: media.adapter,
+      heartbeatIntervalMs: 0,
+      networkAdaptationPollIntervalMs: 0,
+      enableEncryption: false,
+      ...options,
+    });
+    const changes: AudioOnlyChange[] = [];
+    client.on(AUDIO_ONLY_CHANGED_EVENT, (change) => changes.push(change as AudioOnlyChange));
+    await client.join({ roomId: 'room-adapt', token: 'tok', audio: true, video: true });
+    const stream = (producerId: string) =>
+      Object.values(client.getSnapshot().remoteStreams).find((s) => s.producerId === producerId)!;
+    const reports = () =>
+      signaling.requests.filter((r) => r.action === 'media.setAudioOnly').map((r) => r.data);
+    const webcamLayers = () =>
+      (
+        media.sendTransports[0]!.produced
+          .find((p) => p.kind === 'video' && !p.closed)!
+          .rtpSender!.getParameters!() as RtpSenderParametersLike
+      ).encodings!.map((e) => e.active !== false);
+    return {
+      client,
+      signaling,
+      media,
+      changes,
+      stream,
+      reports,
+      webcamLayers,
+      link: new SimulatedLink(client, media),
+    };
+  }
+
+  test('a call drops to audio only by itself, says why, and gets its video back when the network recovers', async () => {
+    const { client, signaling, changes, stream, reports, webcamLayers, link } = await startCall();
+    await link.tick(6);
+    expect(changes).toEqual([]);
+
+    link.capacityKbps = 90;
+    await link.tick(3);
+    // Weak for a moment is not enough: the lowest layer gets its chance first
+    expect(client.getSnapshot().networkQuality.level).toBe('poor');
+    expect(client.getSnapshot().audioOnly.active).toBe(false);
+    await link.tick(4);
+    expect(client.getSnapshot().audioOnly).toEqual({ active: true, reason: 'network' });
+    expect(changes).toEqual([{ audioOnly: true, reason: 'network' }]);
+    expect(reports()).toEqual([{ audioOnly: true, reason: 'network' }]);
+    expect(webcamLayers()).toEqual([false, false, false]);
+    expect(stream('remote_video_a').paused).toBe(true);
+    expect(stream('remote_audio_a').paused).toBe(false);
+    // Others see the camera as off, while the camera itself and its preview stay ready
+    expect(signaling.requests.some((r) => r.action === 'media.pauseProducer')).toBe(true);
+    expect(client.getSnapshot().camOff).toBe(false);
+    expect(client.getSnapshot().localTracks.webcam!.enabled).toBe(true);
+
+    // Audio alone fits, so the level looks fine, but video still doesn't: the screen never flickers
+    await link.tick(40);
+    expect(client.getSnapshot().networkQuality.level).toBe('good');
+    expect(changes).toHaveLength(1);
+    expect(stream('remote_video_a').paused).toBe(true);
+
+    link.capacityKbps = 5_000;
+    await link.tick(60);
+    expect(client.getSnapshot().audioOnly).toEqual({ active: false, reason: null });
+    expect(changes).toEqual([
+      { audioOnly: true, reason: 'network' },
+      { audioOnly: false, reason: 'network' },
+    ]);
+    expect(reports()).toHaveLength(2);
+    expect(stream('remote_video_a').paused).toBe(false);
+    expect(client.getSnapshot().networkQuality.level).toBe('good');
+    expect(webcamLayers()).toEqual([true, true, true]);
+    await client.destroy();
+  });
+
+  test('a network that recovers soon brings video back within about half a minute', async () => {
+    const { client, link } = await startCall();
+    link.capacityKbps = 90;
+    await link.tick(8);
+    expect(client.getSnapshot().audioOnly.active).toBe(true);
+    link.capacityKbps = 5_000;
+    let ticks = 0;
+    while (client.getSnapshot().audioOnly.active && ticks < 40) {
+      await link.tick();
+      ticks += 1;
+    }
+    expect(ticks * DEFAULT_NETWORK_POLL_INTERVAL_MS).toBeLessThanOrEqual(40_000);
+    await client.destroy();
+  });
+
+  test('a short dip does not leave a healthy call stuck on a low estimate and then without video', async () => {
+    const { client, changes, link } = await startCall();
+    await link.tick(4);
+    link.capacityKbps = 90;
+    await link.tick(3);
+    expect(client.getSnapshot().networkQuality.level).toBe('poor');
+    link.capacityKbps = 5_000;
+    await link.tick(20);
+    expect(client.getSnapshot().networkQuality.level).toBe('good');
+    expect(changes).toEqual([]);
+    await client.destroy();
+  });
+
+  test('with the camera off, a low estimate does not count as a weak network', async () => {
+    const { client, link } = await startCall();
+    link.capacityKbps = 90;
+    await link.tick(3);
+    expect(client.getSnapshot().networkQuality.level).toBe('poor');
+    await client.disableCam();
+    link.capacityKbps = 5_000;
+    await link.tick(6);
+    expect(client.getSnapshot().networkQuality.availableOutgoingBitrateKbps).toBe(200);
+    expect(client.getSnapshot().networkQuality.level).toBe('good');
+    await client.destroy();
+  });
+
+  test("the person's choice holds: video on for a minute, audio only until they end it", async () => {
+    const { client, changes, reports, webcamLayers, link } = await startCall();
+    link.capacityKbps = 90;
+    await link.tick(8);
+    await client.setAudioOnly(false);
+    await link.tick(20);
+    expect(client.getSnapshot().audioOnly.active).toBe(false);
+    await link.tick(10);
+    expect(client.getSnapshot().audioOnly).toEqual({ active: true, reason: 'network' });
+
+    link.capacityKbps = 5_000;
+    await client.setAudioOnly(true);
+    await link.tick(80);
+    expect(client.getSnapshot().audioOnly).toEqual({ active: true, reason: 'user' });
+
+    // A camera switched on meanwhile, or data saver, doesn't let video through
+    await client.disableCam();
+    await client.enableCam();
+    expect(webcamLayers()).toEqual([false, false, false]);
+    await client.setLowDataMode(true);
+    await client.setAudioOnly(false);
+    expect(Object.values(client.getSnapshot().remoteStreams).find((s) => s.kind === 'video')!.paused).toBe(true);
+    await client.setLowDataMode(false);
+    expect(Object.values(client.getSnapshot().remoteStreams).find((s) => s.kind === 'video')!.paused).toBe(false);
+    expect(webcamLayers()).toContain(true);
+    expect(changes.at(-1)).toEqual({ audioOnly: false, reason: 'user' });
+    expect(reports().at(-1)).toEqual({ audioOnly: false, reason: 'user' });
+    await client.destroy();
+  });
+
+  test('holding the call during audio only does not bring video back', async () => {
+    const { client, signaling, webcamLayers } = await startCall();
+    await client.setAudioOnly(true);
+    await client.setHeld(true);
+    signaling.requests.length = 0;
+    await client.setHeld(false);
+    const video = client.getSnapshot().localTracks.webcam!;
+    expect(video.enabled).toBe(true);
+    expect(webcamLayers()).toEqual([false, false, false]);
+    const resumed = signaling.requests.filter((r) => r.action === 'media.resumeProducer');
+    expect(resumed).toHaveLength(1);
+    await client.destroy();
+  });
+
+  /** Loss as the browser reports it: on what we receive from the other side, and on our own mic. */
+  async function lossyCall(
+    lossAtServer: ((producerIds: string[]) => unknown) | null,
+    seen: { received?: number; mic?: number },
+  ) {
+    const call = await startCall();
+    const { signaling, media, link } = call;
+    if (lossAtServer) {
+      signaling.onRequest('media.getProducerLoss', (d) => ({ loss: lossAtServer(d.producerIds) }));
+    }
+    const remote = media.recvTransports[0]!.consumed.find((c) => c.kind === 'audio')!;
+    const ssrc = remote.rtpParameters!.encodings![0]!.ssrc!;
+    link.reportedMicLoss = seen.mic ?? 0;
+    let received = 0;
+    let lost = 0;
+    const tick = async (count: number) => {
+      for (let i = 0; i < count; i += 1) {
+        received += 125 - (seen.received ?? 0);
+        lost += seen.received ?? 0;
+        media.recvTransports[0]!.statsMap = new Map([
+          ['ia', { id: 'ia', type: 'inbound-rtp', kind: 'audio', ssrc, packetsReceived: received, packetsLost: lost }],
+        ]);
+        await link.tick();
+      }
+    };
+    const asked = () => signaling.requests.filter((r) => r.action === 'media.getProducerLoss');
+    return { ...call, tick, asked };
+  }
+
+  test("the other side's weak uplink leaves gaps in what we receive: that isn't our network", async () => {
+    const call = await lossyCall(() => ({ remote_audio_a: 31 }), { received: 45 });
+    await call.tick(12);
+    expect(call.asked()[0]!.data).toEqual({ producerIds: ['remote_audio_a'] });
+    expect(call.client.getSnapshot().networkQuality.level).toBe('good');
+    expect(call.client.getSnapshot().audioOnly.active).toBe(false);
+    expect(call.reports()).toEqual([]);
+    await call.client.destroy();
+  });
+
+  test("the other side's weak downlink is reported on our microphone: that isn't our network", async () => {
+    const call = await lossyCall((ids) => Object.fromEntries(ids.map((id) => [id, 0])), { mic: 0.35 });
+    await call.tick(12);
+    expect(call.asked()[0]!.data).toEqual({ producerIds: ['prod_1'] });
+    expect(call.client.getSnapshot().networkQuality.level).toBe('good');
+    expect(call.client.getSnapshot().audioOnly.active).toBe(false);
+    await call.client.destroy();
+  });
+
+  test('loss on our own link counts, both ways, and also when the server cannot tell', async () => {
+    for (const [answer, seen] of [
+      [() => ({ remote_audio_a: 0 }), { received: 45 }],
+      [() => ({ prod_1: 33 }), { mic: 0.35 }],
+      [() => ({}), { received: 45 }],
+      [
+        () => {
+          throw new MeetProtocolError('INTERNAL_ERROR', 'no media worker');
+        },
+        { received: 45 },
+      ],
+    ] as const) {
+      const call = await lossyCall(answer, seen);
+      await call.tick(12);
+      expect(call.client.getSnapshot().networkQuality.level).toBe('poor');
+      expect(call.client.getSnapshot().audioOnly).toEqual({ active: true, reason: 'network' });
+      expect(call.asked().length).toBeGreaterThan(5);
+      await call.client.destroy();
+    }
+  });
+
+  test('a clean call asks the server nothing, and an older server is asked once', async () => {
+    const clean = await lossyCall(() => ({}), {});
+    await clean.tick(12);
+    expect(clean.asked()).toEqual([]);
+    await clean.client.destroy();
+
+    const old = await lossyCall(
+      () => {
+        throw new MeetProtocolError('UNKNOWN_ACTION', 'Unknown action');
+      },
+      { received: 45 },
+    );
+    await old.tick(12);
+    expect(old.asked()).toHaveLength(1);
+    expect(old.client.getSnapshot().audioOnly.active).toBe(true);
+    await old.client.destroy();
+  });
+
+  test('an answer that comes after the call ended changes nothing', async () => {
+    let answer: (loss: unknown) => void = () => {};
+    const call = await lossyCall(() => ({}), { received: 45 });
+    call.signaling.onRequest('media.getProducerLoss', () => new Promise((r) => (answer = r)));
+    const polling = call.tick(1);
+    await sleep(5);
+    expect(call.asked()).toHaveLength(1);
+    await call.client.leave();
+    answer({ loss: {} });
+    await polling;
+    expect(call.client.getSnapshot().networkQuality.packetLossPct).toBeNull();
+    await call.client.destroy();
+  });
+
+  test('the app can keep video off after a recovery, or turn the switch off altogether', async () => {
+    const manual = await startCall({ audioOnlyOnWeakNetwork: { recover: 'manual' } });
+    manual.link.capacityKbps = 90;
+    await manual.link.tick(8);
+    manual.link.capacityKbps = 5_000;
+    await manual.link.tick(60);
+    expect(manual.client.getSnapshot().audioOnly.active).toBe(true);
+    expect(manual.client.getSnapshot().networkQuality.level).toBe('good');
+    await manual.client.setAudioOnly(false);
+    expect(manual.client.getSnapshot().audioOnly.active).toBe(false);
+    await manual.client.destroy();
+
+    const off = await startCall({ audioOnlyOnWeakNetwork: false });
+    off.link.capacityKbps = 90;
+    await off.link.tick(40);
+    expect(off.changes).toEqual([]);
+    await off.client.destroy();
+  });
+
+  test('a switch while signaling is down reaches the server after the reconnect', async () => {
+    const { client, signaling, reports, link } = await startCall();
+    const internal = signaling as unknown as { _state: SignalingConnectionState };
+    const goTo = (state: SignalingConnectionState) => {
+      internal._state = state;
+      for (const h of (signaling as unknown as { stateHandlers: Set<SignalingStateHandler> }).stateHandlers) h(state);
+    };
+    signaling.onRequest('session.resume', () =>
+      makeSnapshot({
+        producers: [
+          { producerId: 'remote_audio_a', peerId: PEER_A.peerId, kind: 'audio', source: 'mic', paused: false },
+          { producerId: 'remote_video_a', peerId: PEER_A.peerId, kind: 'video', source: 'webcam', paused: false },
+        ],
+      }),
+    );
+    goTo('reconnecting');
+    link.capacityKbps = 90;
+    await link.tick(8);
+    expect(client.getSnapshot().audioOnly.active).toBe(true);
+    expect(reports()).toEqual([]);
+    signaling.requests.length = 0;
+    goTo('connected');
+    await sleep(20);
+    expect(reports()).toEqual([{ audioOnly: true, reason: 'network' }]);
+    expect(signaling.requests.map((r) => r.action)).toContain('media.pauseProducer');
+    expect(signaling.requests.map((r) => r.action)).toContain('media.pauseConsumer');
     await client.destroy();
   });
 });

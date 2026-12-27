@@ -113,6 +113,7 @@ export {
   shallowEqual,
   useActiveSpeaker,
   useAudioLevel,
+  useAudioOnly,
   useChat,
   useConsumerScore,
   useLocalMedia,
@@ -127,6 +128,7 @@ export {
   useRecording,
   useViewportLayer,
   type ChatTypingPeer,
+  type MeetFormatters,
   type MeetingPlugin,
   type MeetingPluginContext,
   type MeetingProviderProps,
@@ -139,7 +141,11 @@ export {
   type ToolbarItemDef,
 } from '@scriptechn/meet-react-core';
 
-export type {
-  NetworkQualityLevel,
-  NetworkQualitySnapshot,
+export {
+  AUDIO_ONLY_CHANGED_EVENT,
+  UploadRejectedError,
+  isMeetSdkError,
+  type AudioOnlyChange,
+  type NetworkQualityLevel,
+  type NetworkQualitySnapshot,
 } from '@scriptechn/meet-client-core';

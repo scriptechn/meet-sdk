@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-react-native",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Drop-in React Native Meeting UI with pluggable slots, Nitro WebRTC + DeepFilterNet3 noise suppression adapter, and CallKit integration.",
   "author": "Script Technical Solutions",
   "license": "MIT",
@@ -12,6 +12,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./encryption": {
+      "types": "./dist/encryption.d.ts",
+      "import": "./dist/encryption.js",
+      "default": "./dist/encryption.js"
     },
     "./app.plugin.js": "./app.plugin.js",
     "./package.json": "./package.json"
@@ -42,6 +47,9 @@
     "test": "bun test test/"
   },
   "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
     "@scriptechn/meet-client-core": "workspace:*",
     "@scriptechn/meet-protocol": "workspace:*",
     "@scriptechn/meet-react-core": "workspace:*"

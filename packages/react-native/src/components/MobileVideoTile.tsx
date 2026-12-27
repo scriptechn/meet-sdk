@@ -96,6 +96,12 @@ export interface MobileVideoTileProps {
   readonly isActiveSpeaker?: boolean;
   readonly isAudioMuted?: boolean;
   readonly isPinned?: boolean;
+  /** Incoming video is paused, for example by Data Saver: shows who it is instead of a still picture. */
+  readonly paused?: boolean;
+  /** This person's connection dropped and may come back: says so instead of a still picture. */
+  readonly away?: boolean;
+  /** Blurs the picture. Meant for a small self-view, such as in the waiting room. */
+  readonly blurred?: boolean;
   /** Mediasoup consumer score (0-10) for signal quality indicator. */
   readonly networkScore?: number;
   readonly mirror?: boolean;
@@ -145,6 +151,9 @@ function resolveNitroVideoView(
   cachedNitroVideoView = mod?.RTCVideoView ?? mod?.default ?? null;
   return cachedNitroVideoView;
 }
+
+/** How much smaller a blurred picture is drawn before it is enlarged. */
+const BLUR_SCALE = 14;
 
 const QUALITY_DOTS: Readonly<Record<TileSignalQualityLevel, number>> = {
   good: 3,
@@ -250,6 +259,9 @@ function MobileVideoTileInner({
   isActiveSpeaker = false,
   isAudioMuted = false,
   isPinned = false,
+  paused = false,
+  away = false,
+  blurred = false,
   networkScore,
   mirror,
   objectFit,
@@ -293,8 +305,9 @@ function MobileVideoTileInner({
   const effectiveObjectFit = objectFit ?? (isScreenShare ? 'contain' : 'cover');
   const zOrder = zOrderProp ?? (floating ? 1 : 0);
   const activeTrack = videoTrack ?? videoStream?.getVideoTracks()[0] ?? null;
-  const hasLiveVideo = Boolean(activeTrack && activeTrack.readyState !== 'ended');
-  const qualityLevel = computeNetworkQualityLevel(networkScore);
+  const hasLiveVideo =
+    Boolean(activeTrack && activeTrack.readyState !== 'ended') && !paused && !away;
+  const qualityLevel = away ? 'unknown' : computeNetworkQualityLevel(networkScore);
 
   const slotExtra = useMemo<MobileTileSlotExtra>(
     () => ({
@@ -322,6 +335,7 @@ function MobileVideoTileInner({
   );
 
   const NitroVideoView = resolveNitroVideoView(videoViewComponent);
+  const slateStatus = away ? labels.participantAway : paused ? labels.videoPaused : null;
 
   let videoSurface: ReactNode;
   if (hasLiveVideo && renderVideo) {
@@ -363,11 +377,35 @@ function MobileVideoTileInner({
         style={styles.slate}
         testID={`tile-avatar-${peer.peerId}`}
         accessible
-        accessibilityLabel={`${peer.displayName}, ${labels.cameraOff}`}
+        accessibilityLiveRegion={away ? 'polite' : 'none'}
+        accessibilityLabel={`${peer.displayName}, ${slateStatus ?? labels.cameraOff}`}
       >
         <Avatar name={peer.displayName} size={avatarSize} />
+        {slateStatus && (
+          <Text style={styles.slateStatus} numberOfLines={2}>
+            {slateStatus}
+          </Text>
+        )}
       </View>
     );
+  }
+  if (blurred && hasLiveVideo) {
+    // Drawn tiny and enlarged, which every phone does alike. Nothing until the size is known, so
+    // the sharp picture never shows.
+    videoSurface = layout ? (
+      <View
+        style={{
+          position: 'absolute',
+          width: layout.width / BLUR_SCALE,
+          height: layout.height / BLUR_SCALE,
+          start: (layout.width - layout.width / BLUR_SCALE) / 2,
+          top: (layout.height - layout.height / BLUR_SCALE) / 2,
+          transform: [{ scale: BLUR_SCALE }],
+        }}
+      >
+        {videoSurface}
+      </View>
+    ) : null;
   }
 
   const edge = variant === 'immersive' ? 16 : floating ? 6 : 10;
@@ -503,7 +541,7 @@ function MobileVideoTileInner({
         pointerEvents="none"
       >
         {floating ? (
-          isAudioMuted ? (
+          away ? null : isAudioMuted ? (
             <View
               style={styles.mutedDisc}
               testID={`tile-muted-${peer.peerId}`}
@@ -523,7 +561,7 @@ function MobileVideoTileInner({
             style={[styles.namePill, isActiveSpeaker && styles.namePillSpeaking]}
             testID={`tile-name-pill-${peer.peerId}`}
           >
-            {isAudioMuted && (
+            {isAudioMuted && !away && (
               <View testID={`tile-muted-${peer.peerId}`} accessibilityLabel={labels.muted}>
                 <MeetIcon name="mic-off" size={13} color={tokens.colors.mediaText} />
               </View>
@@ -532,7 +570,7 @@ function MobileVideoTileInner({
               {displayName}
               {isScreenShare ? ` · ${labels.screenShareSuffix}` : ''}
             </Text>
-            {!isScreenShare && (
+            {!isScreenShare && !away && (
               <MobileVoiceBars peerId={peer.peerId} muted={isAudioMuted} tone="media" size={13} />
             )}
             {qualityLevel !== 'unknown' && (
@@ -586,6 +624,13 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.stage,
+  },
+  slateStatus: {
+    ...typography.caption,
+    color: colors.text,
+    textAlign: 'center',
+    marginTop: 8,
+    paddingHorizontal: 6,
   },
   slateText: { ...typography.label, color: colors.text },
 

@@ -8,6 +8,7 @@
  *
  * Usage:
  *   bun run scripts/verify-webrtc-live.ts https://meet.example.com
+ *   bun run scripts/verify-webrtc-live.ts https://meet.example.com 3   # one phase only
  */
 import { spawn } from 'bun';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -38,6 +39,7 @@ const chromeBin = resolveChromeBinary();
 interface PeerHandle {
   readonly label: string;
   readonly evalJs: <T = unknown>(expr: string) => Promise<T>;
+  readonly send: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
   readonly errors: string[];
   readonly producers: number;
   readonly sentActions: string[];
@@ -207,6 +209,7 @@ async function openChromePeer(
     peer: {
       label,
       evalJs,
+      send,
       errors,
       sentActions,
       get producers() {
@@ -242,6 +245,14 @@ async function joinPeer(peer: PeerHandle, role: 'Doctor' | 'Patient', visitId?: 
     btn?.click();
   })()`);
 }
+
+/** Those who may end the call for everyone get a menu first. */
+const leaveCall = (peer: PeerHandle) =>
+  peer.evalJs(`(async () => {
+    document.querySelector('[data-control="leave-menu"]')?.click();
+    await new Promise((r) => setTimeout(r, 200));
+    document.querySelector('[data-control="leave"]')?.click();
+  })()`);
 
 async function inspectMediaStats(peer: PeerHandle) {
   return peer.evalJs<string>(`(async () => {
@@ -299,20 +310,17 @@ async function runDirectJoinCheck() {
     const patDecoded = statsB.inboundVideo.reduce((sum, s) => sum + (s.framesDecoded ?? 0), 0);
     const allErrors = [...a.peer.errors, ...b.peer.errors];
 
-    await Promise.all([
-      a.peer.evalJs(`document.querySelector('button[aria-label*="Leave"], button[aria-label*="End"]')?.click()`),
-      b.peer.evalJs(`document.querySelector('button[aria-label*="Leave"], button[aria-label*="End"]')?.click()`),
-    ]);
+    await Promise.all([leaveCall(a.peer), leaveCall(b.peer)]);
     await new Promise((r) => setTimeout(r, 800));
 
     console.log(`[Phase 1] Summary: docDecoded=${docDecoded}, patDecoded=${patDecoded}, errors=${allErrors.length}`);
     if (allErrors.length > 0) {
       console.error('[Phase 1] Errors:', allErrors);
-      process.exit(1);
+      throw new Error('The check failed, see above');
     }
     if (docDecoded <= 0 || patDecoded <= 0) {
       console.error('[Phase 1] FAILED: Both peers must decode real remote video frames!');
-      process.exit(1);
+      throw new Error('The check failed, see above');
     }
     console.log('[Phase 1] PASSED: Both peers encoded & decoded real bidirectional video with 0 errors!');
   } finally {
@@ -381,31 +389,28 @@ async function runLobbyAdmissionCheck() {
       `[Phase 2] Summary: patState=${statsB.meetingState}, patCapsCalls=${patCapsCalls}, patTransportCalls=${patTransportCalls}, patDecoded=${patDecoded}, patAudioPackets=${patAudioPackets}, patAudioElements=${statsB.audioElements}, docDecoded=${docDecoded}, errors=${allErrors.length}`,
     );
 
-    await Promise.all([
-      a.peer.evalJs(`document.querySelector('button[aria-label*="Leave"], button[aria-label*="End"]')?.click()`),
-      b.peer.evalJs(`document.querySelector('button[aria-label*="Leave"], button[aria-label*="End"]')?.click()`),
-    ]);
+    await Promise.all([leaveCall(a.peer), leaveCall(b.peer)]);
     await new Promise((r) => setTimeout(r, 800));
 
     if (allErrors.length > 0) {
       console.error('[Phase 2] Errors:', allErrors);
-      process.exit(1);
+      throw new Error('The check failed, see above');
     }
     if (statsB.meetingState !== 'connected') {
       console.error(`[Phase 2] FAILED: Expected patient meetingState="connected", got "${statsB.meetingState}"`);
-      process.exit(1);
+      throw new Error('The check failed, see above');
     }
     if (patCapsCalls !== 1 || patTransportCalls !== 2) {
       console.error(
         `[Phase 2] FAILED: Single-flight media init violated (getRouterRtpCapabilities=${patCapsCalls}, createTransport=${patTransportCalls})`,
       );
-      process.exit(1);
+      throw new Error('The check failed, see above');
     }
     if (patDecoded <= 0 || patAudioPackets <= 0 || docDecoded <= 0) {
       console.error(
         `[Phase 2] FAILED: Admitted lobby patient must decode clinician video (${patDecoded}) + audio (${patAudioPackets}), and doctor must decode patient video (${docDecoded})!`,
       );
-      process.exit(1);
+      throw new Error('The check failed, see above');
     }
     console.log('[Phase 2] PASSED: Admitted lobby patient initialized media once and decoded real clinician video + audio with 0 errors!');
   } finally {
@@ -418,9 +423,425 @@ async function runLobbyAdmissionCheck() {
   }
 }
 
+async function waitFor(peer: PeerHandle, what: string, expr: string, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await peer.evalJs<boolean>(`Boolean(${expr})`))) {
+    if (Date.now() > deadline) {
+      const text = await peer.evalJs<string>('document.body.innerText.slice(0, 600)');
+      throw new Error(`[${peer.label}] timed out waiting for ${what}. Page shows: ${text}`);
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+const meetingStateIs = (state: string) =>
+  `document.querySelector('[data-meeting-state="${state}"]')`;
+
+/** MS-14: the card must fit phone widths in both directions, without sideways scrolling. */
+async function checkCardFits(peer: PeerHandle, screen: string) {
+  const failures: string[] = [];
+  for (const width of [320, 390, 430]) {
+    await peer.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height: 844,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    for (const dir of ['ltr', 'rtl']) {
+      const box = JSON.parse(
+        await peer.evalJs<string>(`(async () => {
+          const root = document.querySelector('.meet-root');
+          root.setAttribute('dir', '${dir}');
+          await new Promise((r) => setTimeout(r, 50)); // Not a frame: headless Chrome may stop painting
+          const page = root.getBoundingClientRect();
+          const card = root.querySelector('.meet-card').getBoundingClientRect();
+          return JSON.stringify({
+            start: Math.round(card.left - page.left),
+            end: Math.round(page.right - card.right),
+            overflow: root.scrollWidth - root.clientWidth,
+          });
+        })()`),
+      ) as { start: number; end: number; overflow: number };
+      console.log(`[Phase 3] ${screen} card at ${width}px ${dir}: ${JSON.stringify(box)}`);
+      if (box.start < 0 || box.end < 0 || Math.abs(box.start - box.end) > 1 || box.overflow > 0) {
+        failures.push(`${screen} ${width}px ${dir} ${JSON.stringify(box)}`);
+      }
+    }
+  }
+  await peer.evalJs(`document.querySelector('.meet-root').removeAttribute('dir')`);
+  await peer.send('Emulation.clearDeviceMetricsOverride');
+  if (failures.length > 0) throw new Error(`Cards do not fit: ${failures.join('; ')}`);
+}
+
+async function runDeviceTakeoverCheck() {
+  console.log(`\n[Phase 3] Device takeover (MS-10), chat history (MS-09) and card widths (MS-14) against ${baseUrl}...`);
+  const doctor = await openChromePeer(9295, 'takeover-doctor');
+  const laptop = await openChromePeer(9296, 'takeover-laptop', `${baseUrl}/?lobby=1`);
+  const phone = await openChromePeer(9297, 'takeover-phone', `${baseUrl}/?lobby=1`);
+  const opened = [doctor, laptop, phone];
+  const message = `Take one tablet daily ${Date.now()}`;
+
+  try {
+    await joinPeer(doctor.peer, 'Doctor', 'visit-101');
+    await waitFor(doctor.peer, 'the doctor to connect', meetingStateIs('connected'));
+
+    await joinPeer(laptop.peer, 'Patient', 'visit-101');
+    await waitFor(laptop.peer, 'the laptop to wait in the lobby', meetingStateIs('lobby'));
+    await checkCardFits(laptop.peer, 'waiting room');
+
+    // The same patient joins from a second device: the first must say so and stay out
+    await joinPeer(phone.peer, 'Patient', 'visit-101');
+    await waitFor(phone.peer, 'the phone to wait in the lobby', meetingStateIs('lobby'));
+    await waitFor(laptop.peer, 'the laptop to end', meetingStateIs('ended'));
+    await waitFor(laptop.peer, 'the reason', `document.body.innerText.includes('from another device')`);
+    await checkCardFits(laptop.peer, 'session ended');
+
+    await doctor.peer.evalJs(`document.querySelector('[data-toolbar-item="participants"]').click()`);
+    await waitFor(doctor.peer, 'one waiting patient', `document.querySelectorAll('[data-action="lobby-admit"]').length === 1`);
+    await doctor.peer.evalJs(`document.querySelector('[data-action="lobby-admit"]').click()`);
+    await waitFor(phone.peer, 'the phone to be let in', meetingStateIs('connected'));
+
+    // The doctor writes, the patient's page reloads and joins again: the message must be there
+    await doctor.peer.evalJs(`document.querySelector('[data-toolbar-item="chat"]').click()`);
+    await waitFor(doctor.peer, 'the chat box', `document.querySelector('.meet-root textarea')`);
+    await doctor.peer.evalJs(`document.querySelector('.meet-root textarea').focus()`);
+    await doctor.peer.send('Input.insertText', { text: message });
+    for (const type of ['keyDown', 'keyUp']) {
+      await doctor.peer.send('Input.dispatchKeyEvent', {
+        type,
+        key: 'Enter',
+        code: 'Enter',
+        windowsVirtualKeyCode: 13,
+        ...(type === 'keyDown' ? { text: '\r' } : {}),
+      });
+    }
+    await waitFor(doctor.peer, 'the sent message', `document.body.innerText.includes('${message}')`);
+
+    await phone.peer.send('Page.navigate', { url: baseUrl });
+    await joinPeer(phone.peer, 'Patient', 'visit-101');
+    await waitFor(phone.peer, 'the patient to rejoin', meetingStateIs('connected'));
+    await phone.peer.evalJs(`document.querySelector('[data-toolbar-item="chat"]').click()`);
+    await waitFor(phone.peer, 'the earlier message', `document.body.innerText.includes('${message}')`);
+
+    // After the rejoin the doctor decodes the patient's new video, and sees one patient tile
+    await new Promise((r) => setTimeout(r, 3000));
+    const stats = JSON.parse(await inspectMediaStats(doctor.peer)) as ParsedMediaStats;
+    const decoded = stats.inboundVideo.reduce((sum, s) => sum + (s.framesDecoded ?? 0), 0);
+    const patientTiles = await doctor.peer.evalJs<number>(
+      `new Set([...document.querySelectorAll('[data-peer-id^="peer-patient"]')].map((el) => el.getAttribute('data-peer-id'))).size`,
+    );
+    const liveRemoteVideos = await doctor.peer.evalJs<number>(
+      `[...document.querySelectorAll('[data-peer-id^="peer-patient"] video')].filter((v) => v.videoWidth > 0 && !v.paused).length`,
+    );
+    const laptopState = await laptop.peer.evalJs<string>(
+      `document.querySelector('[data-meeting-state]').getAttribute('data-meeting-state')`,
+    );
+    const errors = opened.flatMap((p) => p.peer.errors);
+    console.log(
+      `[Phase 3] Summary: laptopState=${laptopState}, docDecoded=${decoded}, patientTiles=${patientTiles}, livePatientVideos=${liveRemoteVideos}, errors=${errors.length}`,
+    );
+    if (laptopState !== 'ended') throw new Error(`The replaced laptop came back: ${laptopState}`);
+    if (decoded <= 0) throw new Error('The doctor decoded no video after the patient rejoined');
+    if (patientTiles !== 1 || liveRemoteVideos !== 1) {
+      throw new Error(`Expected one live patient tile, got ${patientTiles} tiles, ${liveRemoteVideos} videos`);
+    }
+    if (errors.length > 0) throw new Error(`Page errors: ${errors.join('\n')}`);
+    console.log('[Phase 3] PASSED');
+  } finally {
+    for (const p of opened) {
+      p.peer.close();
+      p.proc.kill();
+    }
+    await Promise.all(opened.map((p) => p.proc.exited));
+    for (const p of opened) rmSync(p.dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+async function withPeers(
+  peers: ReadonlyArray<Awaited<ReturnType<typeof openChromePeer>>>,
+  run: () => Promise<void>,
+) {
+  try {
+    await run();
+    // After the room closed, the client's own goodbye is answered with NOT_JOINED
+    const errors = peers.flatMap((p) => p.peer.errors).filter((e) => !e.includes('NOT_JOINED'));
+    if (errors.length > 0) throw new Error(`Page errors: ${errors.join('\n')}`);
+  } finally {
+    for (const p of peers) {
+      p.peer.close();
+      p.proc.kill();
+    }
+    await Promise.all(peers.map((p) => p.proc.exited));
+    for (const p of peers) rmSync(p.dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+const click = (peer: PeerHandle, selector: string) =>
+  peer.evalJs(`document.querySelector('${selector}').click()`);
+
+/** What flows through a browser during `ms`. */
+async function measureFlow(peer: PeerHandle, ms: number) {
+  const read = async () => {
+    const stats = JSON.parse(await inspectMediaStats(peer)) as ParsedMediaStats;
+    return {
+      framesSent: stats.outboundVideo.reduce((sum, s) => sum + (s.framesEncoded ?? 0), 0),
+      framesShown: stats.inboundVideo.reduce((sum, s) => sum + (s.framesDecoded ?? 0), 0),
+      audioPackets: stats.inboundAudio.reduce((sum, s) => sum + (s.packetsReceived ?? 0), 0),
+    };
+  };
+  const before = await read();
+  await new Promise((r) => setTimeout(r, ms));
+  const after = await read();
+  return {
+    framesSent: after.framesSent - before.framesSent,
+    framesShown: after.framesShown - before.framesShown,
+    audioPackets: after.audioPackets - before.audioPackets,
+  };
+}
+
+async function runWeakNetworkCheck() {
+  console.log(`\n[Phase 4] Audio only on a weak network and back (MS-04) against ${baseUrl}...`);
+  const doctor = await openChromePeer(9298, 'weak-doctor');
+  const patient = await openChromePeer(9299, 'weak-patient');
+  // Chrome applies loss to WebRTC only next to a delay or speed limit set before the call
+  const network = (packetLoss: number) =>
+    patient.peer.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 1,
+      downloadThroughput: 10_000_000,
+      uploadThroughput: 10_000_000,
+      packetLoss,
+    });
+  await withPeers([doctor, patient], async () => {
+    await network(0);
+    await Promise.all([
+      joinPeer(doctor.peer, 'Doctor', 'visit-101'),
+      joinPeer(patient.peer, 'Patient', 'visit-101'),
+    ]);
+    await waitFor(doctor.peer, 'the doctor to connect', meetingStateIs('connected'));
+    await waitFor(patient.peer, 'the patient to connect', meetingStateIs('connected'));
+    await new Promise((r) => setTimeout(r, 4000));
+    const healthy = await measureFlow(patient.peer, 2000);
+    console.log(`[Phase 4] Healthy: ${JSON.stringify(healthy)}`);
+    if (!healthy.framesSent || !healthy.framesShown) throw new Error('No video before the test');
+
+    const started = Date.now();
+    await network(35);
+    const audioOnlyBanner = `document.querySelector('[data-audio-only-reason="network"]')`;
+    await waitFor(patient.peer, 'audio only', audioOnlyBanner, 45_000);
+    console.log(`[Phase 4] Audio only after ${Math.round((Date.now() - started) / 1000)} s`);
+    await new Promise((r) => setTimeout(r, 1500));
+    const weak = await measureFlow(patient.peer, 2000);
+    console.log(`[Phase 4] Weak: ${JSON.stringify(weak)}`);
+    if (weak.framesSent > 0 || weak.framesShown > 0) throw new Error('Video still flows');
+    if (weak.audioPackets === 0) throw new Error('Audio stopped too');
+    if (doctor.peer.sentActions.includes('media.setAudioOnly')) {
+      throw new Error("The doctor's side took the patient's weak network for its own");
+    }
+
+    const recovering = Date.now();
+    await network(0);
+    await waitFor(patient.peer, 'video to come back', `!${audioOnlyBanner}`, 90_000);
+    console.log(`[Phase 4] Video back after ${Math.round((Date.now() - recovering) / 1000)} s`);
+    await new Promise((r) => setTimeout(r, 3000));
+    const back = await measureFlow(patient.peer, 2000);
+    console.log(`[Phase 4] Recovered: ${JSON.stringify(back)}`);
+    if (!back.framesSent || !back.framesShown) throw new Error('Video did not come back');
+    if (doctor.peer.sentActions.includes('media.setAudioOnly')) {
+      throw new Error("The doctor's side took the patient's weak network for its own");
+    }
+    console.log('[Phase 4] PASSED');
+  });
+}
+
+async function admitPatient(doctor: PeerHandle, patient: PeerHandle, visitId: string) {
+  await joinPeer(doctor, 'Doctor', visitId);
+  await waitFor(doctor, 'the doctor to connect', meetingStateIs('connected'));
+  await joinPeer(patient, 'Patient', visitId);
+  await waitFor(patient, 'the patient to wait', meetingStateIs('lobby'));
+  await click(doctor, '[data-toolbar-item="participants"]');
+  await waitFor(doctor, 'the waiting patient', `document.querySelector('[data-action="lobby-admit"]')`);
+}
+
+async function endForEveryone(doctor: PeerHandle, patient: PeerHandle) {
+  if (await patient.evalJs<boolean>(`Boolean(document.querySelector('[data-control="leave-menu"]'))`)) {
+    throw new Error('The patient is offered to end the call for everyone');
+  }
+  await click(doctor, '[data-control="leave-menu"]');
+  await waitFor(doctor, 'the menu', `document.querySelector('[data-control="end-for-everyone"]')`);
+  await click(doctor, '[data-control="end-for-everyone"]');
+  await waitFor(doctor, 'the question', `document.querySelector('[data-confirm-dialog]')?.open`);
+  if (!(await patient.evalJs(`Boolean(${meetingStateIs('connected')})`))) {
+    throw new Error('The call ended before it was confirmed');
+  }
+  await click(doctor, '[data-confirm-dialog] [data-action="confirm"]');
+  await Promise.all([
+    waitFor(doctor, 'the doctor to end', meetingStateIs('ended')),
+    waitFor(patient, 'the patient to end', meetingStateIs('ended')),
+  ]);
+}
+
+async function runEndForEveryoneCheck() {
+  console.log(`\n[Phase 5] Waiting room (MS-13) and end for everyone (MS-08) against ${baseUrl}...`);
+  const doctor = await openChromePeer(9300, 'end-doctor');
+  const patient = await openChromePeer(9301, 'end-patient', `${baseUrl}/?lobby=1`);
+  await withPeers([doctor, patient], async () => {
+    await admitPatient(doctor.peer, patient.peer, 'visit-102');
+    // Closing the tab without a word: away first, never let in
+    await patient.peer.send('Page.navigate', { url: 'about:blank' });
+    await waitFor(doctor.peer, 'the patient to be away', `document.querySelector('[data-lobby-peer-id][data-away] [data-action="lobby-admit"]')?.disabled`);
+    // Back in the history: the browser either kept the page, which reconnects, or loads it anew
+    await patient.peer.evalJs('history.back()');
+    await new Promise((r) => setTimeout(r, 1500));
+    const kept = await patient.peer.evalJs<boolean>(`Boolean(document.querySelector('[data-meeting-state]'))`);
+    console.log(`[Phase 5] The browser ${kept ? 'kept' : 'reloaded'} the page the patient left`);
+    if (!kept) await joinPeer(patient.peer, 'Patient', 'visit-102');
+    await waitFor(patient.peer, 'the patient to wait again', meetingStateIs('lobby'));
+    await waitFor(doctor.peer, 'the patient to be back', `document.querySelectorAll('[data-lobby-peer-id]:not([data-away])').length === 1`);
+    // Leaving with the button: gone at once
+    await patient.peer.evalJs(`[...document.querySelectorAll('button')].find((b) => /leave waiting room/i.test(b.innerText)).click()`);
+    await waitFor(doctor.peer, 'an empty waiting room', `document.querySelectorAll('[data-lobby-peer-id]').length === 0`, 3000);
+
+    await patient.peer.send('Page.navigate', { url: `${baseUrl}/?lobby=1` });
+    await joinPeer(patient.peer, 'Patient', 'visit-102');
+    await waitFor(doctor.peer, 'the patient again', `document.querySelector('[data-action="lobby-admit"]')`);
+    await click(doctor.peer, '[data-action="lobby-admit"]');
+    await waitFor(patient.peer, 'the patient to be let in', meetingStateIs('connected'));
+    await endForEveryone(doctor.peer, patient.peer);
+    console.log('[Phase 5] PASSED');
+  });
+}
+
+/** Needs a server with a recorder and `AUTOMATIC_RECORDING=true`, so it only runs when asked for. */
+async function runAutomaticRecordingCheck() {
+  console.log(`\n[Phase 6] Automatic recording (MS-03) against ${baseUrl}...`);
+  const visitId = 'visit-101';
+  const doctor = await openChromePeer(9302, 'rec-doctor');
+  const patient = await openChromePeer(9303, 'rec-patient', `${baseUrl}/?lobby=1`);
+  const status = async () =>
+    ((await fetch(`${baseUrl}/api/visits/${visitId}`).then((r) => r.json())) as { recordingStatus: string })
+      .recordingStatus;
+  const waitForStatus = async (wanted: readonly string[], timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const now = await status();
+      if (wanted.includes(now)) return now;
+      if (Date.now() > deadline) throw new Error(`Recording is "${now}", expected ${wanted.join(' or ')}`);
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  };
+  await withPeers([doctor, patient], async () => {
+    await admitPatient(doctor.peer, patient.peer, visitId);
+    if ((await status()) !== 'idle') throw new Error('It records before anyone was let in');
+    await click(doctor.peer, '[data-action="lobby-admit"]');
+    await waitFor(patient.peer, 'the patient to be let in', meetingStateIs('connected'));
+    for (const { peer } of [doctor, patient]) {
+      await waitFor(peer, 'the consent question', `document.querySelector('[data-consent-action="accept"]')`);
+      await click(peer, '[data-consent-action="accept"]');
+    }
+    await waitForStatus(['recording'], 15_000);
+    await waitFor(patient.peer, 'the recording badge', `document.querySelector('[data-recording-badge="recording"]')`);
+    if (await doctor.peer.evalJs(`Boolean(document.querySelector('[data-toolbar-item="recording"]'))`)) {
+      throw new Error('The doctor is offered to stop an automatic recording');
+    }
+    console.log('[Phase 6] Recording by itself; filming 6 s');
+    await new Promise((r) => setTimeout(r, 6000));
+    await endForEveryone(doctor.peer, patient.peer);
+    console.log(`[Phase 6] After the end: ${await waitForStatus(['composing', 'transcribing', 'ready'], 20_000)}`);
+    console.log('[Phase 6] PASSED');
+  });
+}
+
+/** Stops or continues every process of a browser, as if its line went silent without closing. */
+function signalBrowser(proc: { readonly pid: number }, signal: 'SIGSTOP' | 'SIGCONT') {
+  const rows = Bun.spawnSync(['ps', '-A', '-o', 'pid=,ppid='])
+    .stdout.toString()
+    .trim()
+    .split('\n')
+    .map((row) => row.trim().split(/\s+/).map(Number));
+  const pids = new Set([proc.pid]);
+  for (let size = 0; size !== pids.size; ) {
+    size = pids.size;
+    for (const [pid, parent] of rows) if (pids.has(parent!)) pids.add(pid!);
+  }
+  for (const pid of pids) process.kill(pid, signal);
+}
+
+async function sendChat(peer: PeerHandle, text: string) {
+  await peer.evalJs(`(async () => {
+    const box = document.querySelector('.meet-chat__input');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, ${JSON.stringify(text)});
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 100));
+    box.closest('form').requestSubmit();
+  })()`);
+}
+
+async function runDroppedConnectionCheck() {
+  console.log(`\n[Phase 7] Dropped connections (MS-19, MS-20, MS-23) against ${baseUrl}...`);
+  const visitId = 'visit-101';
+  const doctor = await openChromePeer(9304, 'drop-doctor');
+  const patient = await openChromePeer(9305, 'drop-patient');
+  const away = `Boolean(document.querySelector('[data-away="true"]'))`;
+  const seen = `document.querySelectorAll('[data-peer-id]:not([data-away])').length >= 2`;
+  const timed = async (what: string, expr: string, limitMs: number) => {
+    const start = Date.now();
+    await waitFor(doctor.peer, what, expr, limitMs);
+    console.log(`[Phase 7] ${what} after ${((Date.now() - start) / 1000).toFixed(1)} s`);
+  };
+  await withPeers([doctor, patient], async () => {
+    await joinPeer(doctor.peer, 'Doctor', visitId);
+    await joinPeer(patient.peer, 'Patient', visitId);
+    await waitFor(doctor.peer, 'the patient in the call', seen);
+    for (const { peer } of [doctor, patient]) {
+      await click(peer, '[data-toolbar-item="chat"]');
+      await waitFor(peer, 'the chat', `document.querySelector('.meet-chat__input')`);
+    }
+
+    signalBrowser(patient.proc, 'SIGSTOP');
+    try {
+      await timed('A silent line shows as lost', away, 10_000);
+      for (const n of [1, 2, 3]) {
+        await sendChat(doctor.peer, `missed message ${n}`);
+        await waitFor(doctor.peer, `message ${n} to be sent`, `[...document.querySelectorAll('[data-message-id]')].some((m) => m.innerText.includes('missed message ${n}'))`, 5000);
+      }
+    } finally {
+      signalBrowser(patient.proc, 'SIGCONT');
+    }
+    await timed('The patient is back', `!${away} && ${seen}`, 20_000);
+    await waitFor(patient.peer, 'the missed messages', `[1, 2, 3].every((n) => document.body.innerText.includes('missed message ' + n))`);
+
+    for (const round of [1, 2, 3]) {
+      await patient.peer.send('Page.navigate', { url: 'about:blank' });
+      await timed(`A closed page shows as lost (${round})`, away, 5000);
+      await patient.peer.send('Page.navigate', { url: baseUrl });
+      await joinPeer(patient.peer, 'Patient', visitId);
+      await waitFor(patient.peer, 'the patient to connect', meetingStateIs('connected'));
+      await waitFor(doctor.peer, 'the patient again', `!${away} && ${seen}`);
+    }
+    const people = await doctor.peer.evalJs<number>(`new Set([...document.querySelectorAll('[data-peer-id]')].map((e) => e.dataset.peerId)).size`);
+    if (people !== 2) throw new Error(`${people} people in the call after three rejoins`);
+    const flow = await measureFlow(doctor.peer, 2000);
+    console.log(`[Phase 7] Doctor after the last rejoin: ${JSON.stringify(flow)}`);
+    if (flow.framesShown <= 0 || flow.audioPackets <= 0) throw new Error('No media after a rejoin');
+    console.log('[Phase 7] PASSED');
+  });
+}
+
 async function main() {
-  await runDirectJoinCheck();
-  await runLobbyAdmissionCheck();
+  const phases = [
+    runDirectJoinCheck,
+    runLobbyAdmissionCheck,
+    runDeviceTakeoverCheck,
+    runWeakNetworkCheck,
+    runEndForEveryoneCheck,
+    runAutomaticRecordingCheck,
+    runDroppedConnectionCheck,
+  ];
+  const only = process.argv[3];
+  for (const [index, run] of phases.entries()) {
+    if (only ? only === String(index + 1) : run !== runAutomaticRecordingCheck) await run();
+  }
 }
 
 main()

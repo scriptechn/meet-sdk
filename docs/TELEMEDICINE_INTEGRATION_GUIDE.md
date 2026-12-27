@@ -55,7 +55,7 @@ Install directly from npm (`npm install`, `pnpm add`, `yarn add`, or `bun add`) 
 ### Mobile App (Expo 58 / React Native 0.85+ / 0.88.2+ — Nitro `0.37.2` + Unistyles `3.9.1`)
 - `@scriptechn/meet-react-native` — Drop-in `<MobileMeetingScreen />` (renders with plain `View` + `safeAreaInsets` for zero RN 0.88 `SafeAreaView` warnings and full `react-native-unistyles@3.9.1` compatibility), themes, Nitro WebRTC adapter, `react-native-webrtc` fallback adapter, Expo CNG config plugin
 - `@scriptechn/meet-react-native-callkit` — CocoaPods-compatible native iOS CallKit/PushKit + Android Core Telecom incoming/outgoing calls + Expo CNG config plugin
-- `@scriptechn/react-native-nitro-webrtc` + `-view` + `-web-compat` + `-noise-suppression` (`>=0.1.0 <1.0.0`, powered by stable `react-native-nitro-modules@0.37.2`) — Native WebRTC & DeepFilterNet3 (from `scriptechn/react-native-nitro-webrtc`)
+- `@scriptechn/react-native-nitro-webrtc` + `-view` + `-web-compat` + `-noise-suppression` (`>=0.1.0 <1.0.0`, powered by stable `react-native-nitro-modules@0.37.2`; use `0.1.1+` of the first two to send several video sizes from Android) — Native WebRTC & DeepFilterNet3 (from `scriptechn/react-native-nitro-webrtc`)
 
 ---
 
@@ -131,6 +131,9 @@ import Redis from 'ioredis';
           transcription,
           encryption: { mode: 'optional' },
           recording: {
+            // Records every session: starts when the first participant is let in from the waiting
+            // room, and only the room's end stops it. Or a function, to decide per room.
+            automatic: true,
             requireConsentByDefault: true, // Server blocks recording until participants consent
             autoTranscribe: true,
           },
@@ -146,6 +149,9 @@ import Redis from 'ioredis';
 
               return {
                 participantId: access.userId,
+                // The same for this person on every join: a reload then takes the place of the
+                // earlier session instead of counting as another person
+                peerId: access.userId,
                 displayName: access.fullName,
                 role: access.role, // 'doctor' | 'patient'
                 permissions:
@@ -173,6 +179,7 @@ import Redis from 'ioredis';
           // 3. Persist chat messages in YOUR database (Option B)
           chat: {
             onMessage: (roomId, msg) => appointments.saveChatMessage(roomId, msg),
+            // `opts.participant` is the person it is loaded for, e.g. for an audit entry
             loadHistory: (roomId, opts) => appointments.loadChatMessages(roomId, opts),
           },
 
@@ -180,6 +187,22 @@ import Redis from 'ioredis';
           events: {
             onRecordingReady: (artifact) => clinicalNotes.attachRecording(artifact),
             onRecordingFailed: (artifact) => clinicalNotes.markRecordingFailed(artifact),
+            // The room is open but not being recorded. The call goes on, and an automatic recording
+            // is tried again; `onRecordingStarted` says when it runs. To stop the call instead, use
+            // `closeRoom()` (below).
+            onRecordingInterrupted: ({ roomId, recordingId, reason }) =>
+              clinicalNotes.recordingInterrupted(roomId, recordingId, reason),
+            // The recording runs, but this person's camera, microphone or screen isn't in it
+            onRecordingTrackMissing: ({ roomId, recordingId, participant, source }) =>
+              clinicalNotes.trackMissing(roomId, recordingId, participant?.participantId, source),
+            // The waiting room, for a list outside the call. `reason` says why someone left it.
+            onLobbyPeerWaiting: ({ roomId, participant }) =>
+              appointments.patientWaiting(roomId, participant.participantId),
+            onLobbyPeerLeft: ({ roomId, participant, reason }) =>
+              appointments.patientStoppedWaiting(roomId, participant.participantId, reason),
+            // Someone's call went to audio only on a weak network, or video came back
+            onAudioOnlyChanged: ({ roomId, participant, audioOnly }) =>
+              appointments.noteAudioOnly(roomId, participant.participantId, audioOnly),
             onTranscriptReady: (transcript) => clinicalNotes.generateSoapNote(transcript),
           },
         };
@@ -189,6 +212,24 @@ import Redis from 'ioredis';
 })
 export class TelemedicineMeetingModule {}
 ```
+
+**Ending a session from your application**, for example when its time is up:
+
+```ts
+import { InjectMeetingServer, type MeetingServer } from '@scriptechn/meet-nestjs';
+
+@Injectable()
+export class SessionClock {
+  constructor(@InjectMeetingServer() private readonly meetings: MeetingServer) {}
+
+  endSession(roomId: string) {
+    // Everyone gets `reason` as their `endedReason`. Nobody can join this room for five minutes.
+    return this.meetings.closeRoom(roomId, { reason: 'session_time_over' });
+  }
+}
+```
+
+A participant with the `room:close` permission can end the call for everyone from the end-call button, after a confirmation. Leave the permission out and the button only leaves.
 
 > **Reference implementation:** See [`apps/example-nestjs-api/src/app.module.ts`](../apps/example-nestjs-api/src/app.module.ts) and [`apps/example-nestjs-api/src/visits.service.ts`](../apps/example-nestjs-api/src/visits.service.ts).
 
@@ -250,6 +291,42 @@ export function ConsultationPage({ appointmentId, meetingToken, role }: Props) {
 }
 ```
 
+#### Your Words, Your Formats (Web & Mobile)
+
+The SDK's own failures always show a label, never its English messages. An error you throw (from `onJoin` or a plugin) and a reason you return from `authorizeJoin` are shown as you wrote them. `formatters`, on `<MeetingScreen />` and `<MobileMeetingScreen />`, writes the rest:
+
+```tsx
+const formatters: MeetFormatters = {
+  time: (timestamp) => clinicTime.format(timestamp),
+  fileSize: (bytes) => formatFileSize(bytes, locale),
+  // Your upload route's answer to a refused chat file. `undefined` shows the general upload label.
+  uploadError: ({ status, data }) => uploadMessages[(data as { code?: string })?.code ?? ''],
+};
+```
+
+#### What the Call Screen Shows
+
+```tsx
+<MeetingScreen
+  sessionStartedAt={appointment.startedAt} // The clock counts from here, also after a rejoin
+  showCallTimer={true}                     // `false`: no clock in the call, no length after it
+  keyboardShortcuts={false}                // Buttons then don't announce a key either
+/>
+
+<MobileMeetingScreen showLayoutToggle={false} showRecordingChip={false} />
+```
+
+A panel with `closable: false` has no close button. To decide the name shown for each person, in the call, the waiting room and the chat, pass your own `client`:
+
+```ts
+const client = new MeetClient({
+  // ...
+  participantName: (person) => names.get(person.participantId) ?? person.displayName,
+});
+```
+
+When someone's connection drops, the others see "Connection lost" on their tile (`participant.away`) until they are back.
+
 #### Writing a Custom Clinical Plugin (Same 13-Slot API as Built-in Chat/Participants)
 ```tsx
 import { useMeetSelector, type MeetingPlugin } from '@scriptechn/meet-web';
@@ -302,14 +379,14 @@ export const vitalsPlugin: MeetingPlugin = {
    ```tsx
    import {
      MobileMeetingScreen,
-     createNitroWebRtcMediaAdapter,
+     createNitroWebRTCMediaAdapter,
      createMobileMeetTheme,
      mobileClinicalLightTheme,
    } from '@scriptechn/meet-react-native';
 
-   const mediaAdapter = createNitroWebRtcMediaAdapter({
+   const mediaAdapter = createNitroWebRTCMediaAdapter({
      // Pass native Nitro modules explicitly so Metro bundles cleanly
-     webrtcModule,
+     nitroWebRTC,
      noiseSuppressionModule,
    });
 
@@ -323,7 +400,15 @@ export const vitalsPlugin: MeetingPlugin = {
      metadata={{ visitId: appointmentId, apiBaseUrl: 'https://api.yourclinic.com', authToken: meetingToken }}
    />
    ```
-3. **Incoming Doctor→Patient Calls (PushKit / CallKit / Android Telecom):**
+3. **Turn on chat encryption.** React Native has no WebCrypto, so without this step mobile chat works but its messages go without the SDK's message encryption (they are still inside TLS). Install `expo-crypto` and call this once, before the first join:
+   ```ts
+   import { getRandomValues } from 'expo-crypto';
+   import { setupMeetEncryption } from '@scriptechn/meet-react-native/encryption';
+
+   setupMeetEncryption({ getRandomValues });
+   ```
+   When every client does this, you can set `encryption: { mode: 'required' }` on the server.
+4. **Incoming Doctor→Patient Calls (PushKit / CallKit / Android Telecom):**
    - Backend sends an iOS VoIP push (`apns-push-type: voip`, `apns-expiration: 0`) or Android high-priority FCM data message with a **unique `callId` per ring attempt**.
    - If the doctor cancels before the patient picks up, send a cancellation push with the same `callId` — `@scriptechn/meet-react-native-callkit`'s `CancelledCallLedger` guarantees a killed iPhone immediately stops ringing and suppresses out-of-order invites.
 
@@ -364,18 +449,19 @@ Zero-code env config in `deploy/.env`:
 
 ### Weak-Internet Resilience (Built In)
 - **3-Layer Simulcast (`180p/150k`, `360p/500k`, `720p/1.5M`):** Mediasoup + WebRTC BWE automatically step down video resolution for weak-network participants without degrading other participants.
+- **Audio Only When It Stays Poor:** After about 10 seconds of a poor network the call stops sending and receiving video and keeps the audio, and says so. Video comes back by itself when the network can carry it. Set `audioOnlyOnWeakNetwork: { recover: 'manual' }` on `MeetClient` to bring it back only when asked, or `false` to turn this off. `useAudioOnly()` gives your UI the state, the reason and a switch.
 - **Offscreen Video Pause:** Hidden tiles drop to `0 kbps`.
 - **Opus FEC + DTX:** Voice stays clear under packet loss and drops to near-zero bandwidth during silence.
 - **Auto ICE Restart + TURN TCP/TLS:** Survives Wi-Fi ↔ 4G/5G handoffs and strict hospital NAT/firewalls.
 
 ### Recommended Production Topologies
 
-#### Prebuilt Versioned GHCR Container Images (`v0.1.1`)
+#### Prebuilt Versioned GHCR Container Images (`v0.2.0`)
 Instead of building the C++ mediasoup SFU worker inside your application deployment pipeline, pull the version-tagged GHCR images directly alongside your NestJS backend:
 
-- **SFU Media Worker:** `ghcr.io/scriptechn/meet-media-worker:<version>` (e.g. `ghcr.io/scriptechn/meet-media-worker:0.1.1`, or set `MEDIA_WORKER_IMAGE_TAG=0.1.1` in `deploy/.env`).
+- **SFU Media Worker:** `ghcr.io/scriptechn/meet-media-worker:<version>` (e.g. `ghcr.io/scriptechn/meet-media-worker:0.2.0`, or set `MEDIA_WORKER_IMAGE_TAG=0.2.0` in `deploy/.env`).
   - Supports optional `MEDIA_VIDEO_CODECS` env var (e.g. `MEDIA_VIDEO_CODECS=vp8,h264` or `MEDIA_VIDEO_CODECS=vp8`) to override video codec preference/allowlist while preserving `audio/opus` and `urn:3gpp:video-orientation`. Leave unset for the default production order (H.264 Constrained Baseline `42e01f`, VP8, H.264 High `640032`, VP9).
-- **Recording & Track Egress:** `ghcr.io/scriptechn/mediasoup-recorder:1` (use `1.1.2+` for full H.264 + VP8 + VP9 recording & composition support alongside the default `meet-media-worker` codec list).
+- **Recording & Track Egress:** `ghcr.io/scriptechn/mediasoup-recorder:1` (use `1.1.3+`: it supports H.264, VP8 and VP9, and keeps a phone's picture in the recording when its size changes).
 
 | Stage | Capacity | Recommended Setup |
 | --- | --- | --- |

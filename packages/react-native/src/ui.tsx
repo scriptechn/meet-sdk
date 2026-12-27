@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import type { BadgeValue } from '@scriptechn/meet-react-core';
+import { describeFailure, type BadgeValue } from '@scriptechn/meet-react-core';
 import { MeetIcon, isMeetIconName, type MeetIconName } from './icons.js';
 import { MotionView, useHardwareBack, useSheetMotion } from './motion.js';
 import {
@@ -84,6 +84,12 @@ export function formatBadge(value: BadgeValue): string | null {
   return String(value);
 }
 
+/** The name of a control with the count its badge shows, for screen readers. */
+export function withBadge(label: string, value: BadgeValue): string {
+  const text = formatBadge(value);
+  return text ? `${label}, ${text}` : label;
+}
+
 /** Count pill, or a plain dot when the badge value is `true`. */
 export function Badge({
   value,
@@ -145,7 +151,7 @@ export function ControlButton({
       disabled={disabled || busy}
       testID={testID}
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={withBadge(label, badge)}
       accessibilityState={{ disabled, busy, ...accessibilityState }}
       hitSlop={size < 44 ? (44 - size) / 2 : 2}
       style={({ pressed }) => [
@@ -354,10 +360,9 @@ export function SheetFrame({
   if (!motion.present && !persistent) return null;
 
   const Avoider = primitives.KeyboardAvoidingView ?? View;
-  const avoiderProps =
-    primitives.KeyboardAvoidingView && primitives.Platform?.OS === 'ios'
-      ? { behavior: 'padding' as const }
-      : {};
+  // On Android too: an edge-to-edge window doesn't resize for the keyboard. One that does leaves
+  // nothing to avoid, so no space is added twice.
+  const avoiderProps = primitives.KeyboardAvoidingView ? { behavior: 'padding' as const } : {};
 
   const body = (
     <View
@@ -433,6 +438,41 @@ export function SheetFrame({
   );
 }
 
+/** Asks before ending the call for everybody, which can't be undone. */
+export function EndForAllConfirmation({
+  busy,
+  onConfirm,
+  onCancel,
+}: {
+  readonly busy: boolean;
+  readonly onConfirm: () => void;
+  readonly onCancel: () => void;
+}): ReactNode {
+  const styles = useStyles();
+  const { labels } = useMobileMeetTheme();
+  return (
+    <View style={styles.confirmation} testID="mobile-end-for-all-confirmation">
+      <Text style={styles.confirmationText} accessibilityLiveRegion="polite">
+        {labels.endForAllMessage}
+      </Text>
+      <ActionButton
+        tone="danger"
+        label={labels.endForAll}
+        busy={busy}
+        onPress={onConfirm}
+        testID="mobile-end-for-all-confirm-btn"
+      />
+      <ActionButton
+        tone="secondary"
+        label={labels.cancel}
+        disabled={busy}
+        onPress={onCancel}
+        testID="mobile-end-for-all-cancel-btn"
+      />
+    </View>
+  );
+}
+
 /** Runs async UI actions one at a time and exposes the pending key and last error. */
 export function useAsyncAction(): {
   readonly pending: string | null;
@@ -456,7 +496,7 @@ export function useAsyncAction(): {
       try {
         await action();
       } catch (err) {
-        setError(err instanceof Error && err.message ? err.message : fallbackMessage);
+        setError(describeFailure(err, fallbackMessage));
       } finally {
         setPending(null);
       }
@@ -526,6 +566,9 @@ const useStyles = createThemedStyles(({ colors, radii, typography, shadows }) =>
     borderRadius: 11,
     backgroundColor: colors.switchThumb,
   },
+
+  confirmation: { gap: 10 },
+  confirmationText: { ...typography.body, color: colors.textMuted, marginBottom: 4 },
 
   notice: { borderRadius: radii.small, paddingHorizontal: 14, paddingVertical: 10 },
   noticeText: { ...typography.footnote, fontWeight: '500' },

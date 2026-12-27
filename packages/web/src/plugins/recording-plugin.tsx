@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { RecordingStatus } from '@scriptechn/meet-protocol';
 import {
-  PluginGuardRejectedError,
+  describeFailure,
   useRecording,
   type MeetingPlugin,
   type PluginComponentProps,
@@ -77,13 +77,7 @@ export function createRecordingPlugin(options: RecordingPluginOptions = {}): Mee
         await start({ requireConsent, audioOnly });
         setMenuOpen(false);
       } catch (err) {
-        const msg =
-          err instanceof PluginGuardRejectedError
-            ? err.reason
-            : err instanceof Error && err.message
-              ? err.message
-              : labels.actionFailed;
-        setErrorText(msg);
+        setErrorText(describeFailure(err, labels.actionFailed));
       } finally {
         setBusy(false);
       }
@@ -96,8 +90,8 @@ export function createRecordingPlugin(options: RecordingPluginOptions = {}): Mee
         setErrorText(null);
         try {
           await stop();
-        } catch (err) {
-          setErrorText(err instanceof Error && err.message ? err.message : labels.actionFailed);
+        } catch {
+          setErrorText(labels.actionFailed);
         } finally {
           setBusy(false);
         }
@@ -221,8 +215,8 @@ export function createRecordingPlugin(options: RecordingPluginOptions = {}): Mee
       setErrorText(null);
       try {
         await respondConsent(recordingId, decision);
-      } catch (err) {
-        setErrorText(err instanceof Error ? err.message : labels.consentFailed);
+      } catch {
+        setErrorText(labels.consentFailed);
       } finally {
         setSubmitting(null);
       }
@@ -331,7 +325,10 @@ export function createRecordingPlugin(options: RecordingPluginOptions = {}): Mee
         placement: 'primary',
         order,
         component: RecordingToolbarControl,
-        visible: (ctx) => Boolean(ctx.state.me?.permissions.includes('recording:control')),
+        // Nobody can stop a recording the server started, so there is nothing to press
+        visible: ({ state: { me, recording } }) =>
+          Boolean(me?.permissions.includes('recording:control')) &&
+          !(recording.automatic && isActiveRecording(recording.status)),
         active: (ctx) => isActiveRecording(ctx.state.recording.status),
         disabled: (ctx) =>
           ctx.state.recording.status === 'starting' || ctx.state.recording.status === 'stopping',

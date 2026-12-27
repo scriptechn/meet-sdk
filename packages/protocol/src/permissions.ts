@@ -50,6 +50,8 @@ export const ClientActionSchema = z.enum([
   'media.setConsumerPreferredLayers',
   'media.setConsumerPriority',
   'media.requestConsumerKeyFrame',
+  'media.setAudioOnly',
+  'media.getProducerLoss',
 
   // Chat, encryption, and S3 file attachments
   'chat.keyExchange',
@@ -112,6 +114,8 @@ export const ACTION_POLICY: Record<ClientAction, ActionPolicyRule> = {
   'media.setConsumerPreferredLayers': { kind: 'member' },
   'media.setConsumerPriority': { kind: 'member' },
   'media.requestConsumerKeyFrame': { kind: 'member' },
+  'media.setAudioOnly': { kind: 'member' },
+  'media.getProducerLoss': { kind: 'member' },
 
   'chat.keyExchange': { kind: 'member' },
   'chat.requestUpload': { kind: 'permission', permission: 'chat:file' },

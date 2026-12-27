@@ -1,4 +1,5 @@
 import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { asSdkOperation } from '@scriptechn/meet-client-core';
 import type {
   AudioRoute,
   AudioRouteKind,
@@ -150,7 +151,7 @@ export function AudioRouteSheet({
       if (onSelectRoute) {
         await onSelectRoute(route);
       } else if (callKit && callId) {
-        const next = await callKit.requestAudioRoute(callId, route.id);
+        const next = await asSdkOperation(() => callKit.requestAudioRoute(callId, route.id));
         setSessionState(next);
       }
       onClose();
@@ -162,7 +163,8 @@ export function AudioRouteSheet({
       if (onToggleNoiseSuppression) {
         await onToggleNoiseSuppression(next);
       } else if (meetingCtx) {
-        await meetingCtx.pluginContext.commands.setNoiseSuppression(next);
+        const { setNoiseSuppression } = meetingCtx.pluginContext.commands;
+        await asSdkOperation(() => setNoiseSuppression(next));
       }
     });
 
@@ -243,7 +245,7 @@ export function AudioRouteSheet({
               label={labels.moreAudioDevices}
               onPress={() => {
                 void run('picker', labels.mediaActionFailed, () =>
-                  callKit.presentAudioRoutePicker(),
+                  asSdkOperation(() => callKit.presentAudioRoutePicker()),
                 );
               }}
               testID="audio-route-system-picker"

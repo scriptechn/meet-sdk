@@ -108,7 +108,8 @@ export async function createRemoteMediaDriver(
     subRedis = config.subRedis;
   } else if (config.redisUrl) {
     const cmd = new Redis(config.redisUrl, { maxRetriesPerRequest: 3 });
-    const sub = new Redis(config.redisUrl, { maxRetriesPerRequest: null });
+    // The ready check would clash with subscribing right after connecting, and lose the subscription
+    const sub = new Redis(config.redisUrl, { maxRetriesPerRequest: null, enableReadyCheck: false });
     cmdRedis = cmd as unknown as RedisCommandClientLike;
     subRedis = sub as unknown as RedisSubClientLike;
     ownsCmdRedis = true;
@@ -434,6 +435,13 @@ export async function createRemoteMediaDriver(
       await rpc(params.nodeId, 'resumeProducer', { producerId: params.producerId });
     },
 
+    async getProducerLoss(params) {
+      const { loss } = await rpc<{ loss: number | null }>(params.nodeId, 'getProducerLoss', {
+        producerId: params.producerId,
+      });
+      return loss;
+    },
+
     async consume(params) {
       return rpc<CreatedConsumerInfo>(params.nodeId, 'consume', {
         routerId: params.routerId,
@@ -469,6 +477,13 @@ export async function createRemoteMediaDriver(
         consumerId: params.consumerId,
         priority: params.priority,
       });
+    },
+
+    async getConsumerActivity(params) {
+      const { activity } = await rpc<{
+        activity: { packets: number; producerPaused: boolean } | null;
+      }>(params.nodeId, 'getConsumerActivity', { consumerId: params.consumerId });
+      return activity;
     },
 
     async requestConsumerKeyFrame(params) {
@@ -619,19 +634,9 @@ export async function createRemoteMediaDriver(
       knownNodeIds.clear();
 
       removeRedisMessageListener(subRedis, onMessage);
-      try {
-        await subRedis.unsubscribe(replyChannel, audioLevelsChannel);
-      } catch {
-        // Ignore shutdown errors
-      }
-
-      if (ownsSubRedis) {
-        try {
-          await subRedis.quit?.();
-        } catch {
-          subRedis.disconnect?.();
-        }
-      }
+      // Never waits for the subscriber: without Redis, its last command would not finish
+      void subRedis.unsubscribe(replyChannel, audioLevelsChannel).catch(() => {});
+      if (ownsSubRedis) subRedis.disconnect?.();
       if (ownsCmdRedis) {
         try {
           await cmdRedis.quit?.();

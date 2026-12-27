@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { FileUploadEntry, UploadInput } from '@scriptechn/meet-client-core';
+import {
+  asSdkOperation,
+  type FileUploadEntry,
+  type UploadInput,
+} from '@scriptechn/meet-client-core';
 import type {
   AttachmentDescriptor,
   ChatMessage,
   ChatReplyPreview,
 } from '@scriptechn/meet-protocol';
 import {
+  describeFailure,
+  describeUploadFailure,
   useChat,
+  useMeeting,
   useParticipants,
   type ChatTypingPeer,
+  type MeetFormatters,
   type MeetingPlugin,
   type MeetingPluginContext,
   type PanelDef,
@@ -51,6 +59,11 @@ export type MobileUploadInput = UploadInput & {
   readonly uri?: string;
 };
 
+/** What the user tapped: a file, a picture that isn't showing yet, or Open in the picture view. */
+export interface MobileOpenUrlContext {
+  readonly source: 'file' | 'image' | 'viewer';
+}
+
 export interface MobileChatPluginOptions {
   readonly id?: string;
   readonly panelId?: string;
@@ -71,7 +84,13 @@ export interface MobileChatPluginOptions {
    * Injectable handler invoked with a short-lived presigned S3 download URL when a user
    * taps a chat attachment. Defaults to React Native `Linking.openURL(url)`.
    */
-  readonly openUrl?: (url: string, attachment: AttachmentDescriptor) => void | Promise<void>;
+  readonly openUrl?: (
+    url: string,
+    attachment: AttachmentDescriptor,
+    context: MobileOpenUrlContext,
+  ) => void | Promise<void>;
+  /** Load the messages sent earlier when the chat opens on a connected call (default: `true`). */
+  readonly autoLoadHistory?: boolean;
 }
 
 /**
@@ -228,11 +247,15 @@ function buildReplyPreview(message: ChatMessage): ChatReplyPreview {
     senderDisplayName: message.senderDisplayName.slice(0, 128),
     ...(textPreview ? { textPreview } : {}),
     ...(message.attachments.length > 0 ? { attachmentCount: message.attachments.length } : {}),
+    ...(message.attachments.length === 1 && message.attachments[0]!.fileName
+      ? { attachmentName: message.attachments[0]!.fileName.slice(0, 255) }
+      : {}),
   };
 }
 
 function describeReplySnippet(reply: ChatReplyPreview, labels: MobileMeetLabels): string {
   if (reply.textPreview?.trim()) return reply.textPreview.trim();
+  if (reply.attachmentName) return reply.attachmentName;
   if (reply.attachmentCount && reply.attachmentCount > 0) {
     return labels.chatAttachmentCount(reply.attachmentCount);
   }
@@ -381,7 +404,7 @@ function MessageRow({
   readonly onOpenLink: (href: string) => void;
 }): ReactNode {
   const styles = useStyles();
-  const { tokens, labels } = useMobileMeetTheme();
+  const { tokens, labels, formatters } = useMobileMeetTheme();
   const { colors } = tokens;
   const fileColor = isMine ? colors.bubbleMineText : colors.accentText;
   const hasBubbleContent = Boolean(message.text || message.replyTo);
@@ -400,7 +423,8 @@ function MessageRow({
         <View style={[styles.metaRow, isMine && styles.metaRowMine]}>
           {startsGroup && (
             <Text style={styles.meta}>
-              {isMine ? labels.you : message.senderDisplayName} · {formatTime(message.createdAt)}
+              {isMine ? labels.you : message.senderDisplayName} · {' '}
+              {(formatters.time ?? formatTime)(message.createdAt)}
             </Text>
           )}
           {canReply && (
@@ -447,7 +471,7 @@ function MessageRow({
 
         {message.attachments.map((attachment) => {
           const opening = openingFileId === attachment.fileId;
-          const detail = opening ? labels.attachmentOpening : formatBytes(attachment.size);
+          const detail = opening ? labels.attachmentOpening : (formatters.fileSize ?? formatBytes)(attachment.size);
           const isRasterImage = isSafeInlineImageMimeType(attachment.mimeType);
           const cachedImage = isRasterImage ? imageUrls[attachment.fileId] : undefined;
           const imageError = isRasterImage ? imageErrors[attachment.fileId] : undefined;
@@ -497,6 +521,7 @@ function MessageRow({
                   <Text
                     style={[styles.fileName, isMine && styles.messageTextMine]}
                     numberOfLines={1}
+                    ellipsizeMode="middle"
                   >
                     {attachment.fileName}
                   </Text>
@@ -525,7 +550,11 @@ function MessageRow({
                 <MeetIcon name="file" size={20} color={fileColor} />
               </View>
               <View style={styles.fileInfo}>
-                <Text style={[styles.fileName, isMine && styles.messageTextMine]} numberOfLines={1}>
+                <Text
+                  style={[styles.fileName, isMine && styles.messageTextMine]}
+                  numberOfLines={1}
+                  ellipsizeMode="middle"
+                >
                   {attachment.fileName}
                 </Text>
                 <Text style={[styles.fileMeta, isMine && styles.fileMetaMine]}>{detail}</Text>
@@ -550,7 +579,7 @@ function ImageLightboxModal({
   readonly onClose: () => void;
 }): ReactNode {
   const styles = useStyles();
-  const { tokens, labels, rtl } = useMobileMeetTheme();
+  const { tokens, labels, formatters, rtl } = useMobileMeetTheme();
 
   if (!lightbox) return null;
 
@@ -567,10 +596,12 @@ function ImageLightboxModal({
       <View style={[styles.lightboxBackdrop, directionStyle(rtl)]} testID="mobile-chat-lightbox">
         <View style={styles.lightboxHeader}>
           <View style={styles.lightboxMeta}>
-            <Text style={styles.lightboxTitle} numberOfLines={1}>
+            <Text style={styles.lightboxTitle} numberOfLines={1} ellipsizeMode="middle">
               {lightbox.attachment.fileName}
             </Text>
-            <Text style={styles.lightboxSubtitle}>{formatBytes(lightbox.attachment.size)}</Text>
+            <Text style={styles.lightboxSubtitle}>
+              {(formatters.fileSize ?? formatBytes)(lightbox.attachment.size)}
+            </Text>
           </View>
           <View style={styles.lightboxActions}>
             <Pressable
@@ -611,7 +642,11 @@ function ImageLightboxModal({
   );
 }
 
-function describeUpload(upload: FileUploadEntry, labels: MobileMeetLabels): string {
+function describeUpload(
+  upload: FileUploadEntry,
+  labels: MobileMeetLabels,
+  formatters: MeetFormatters,
+): string {
   switch (upload.status) {
     case 'uploading':
       return labels.uploadProgress(Math.round(upload.progress * 100));
@@ -620,15 +655,21 @@ function describeUpload(upload: FileUploadEntry, labels: MobileMeetLabels): stri
     case 'cancelled':
       return labels.uploadCancelled;
     case 'failed':
-      return upload.error ?? labels.uploadFailed;
+      return describeUploadFailure(upload.failure, labels.uploadFailed, labels.uploadRefused, formatters);
     case 'pending':
       return labels.uploadPreparing;
   }
 }
 
-function UploadCard({ upload }: { readonly upload: FileUploadEntry }): ReactNode {
+function UploadCard({
+  upload,
+  onDismiss,
+}: {
+  readonly upload: FileUploadEntry;
+  readonly onDismiss: (uploadId: string) => void;
+}): ReactNode {
   const styles = useStyles();
-  const { tokens, labels } = useMobileMeetTheme();
+  const { tokens, labels, formatters } = useMobileMeetTheme();
   const active = upload.status === 'pending' || upload.status === 'uploading';
   const failed = upload.status === 'failed';
   return (
@@ -637,11 +678,11 @@ function UploadCard({ upload }: { readonly upload: FileUploadEntry }): ReactNode
         <MeetIcon name="file" size={20} color={tokens.colors.accentText} />
       </View>
       <View style={styles.fileInfo}>
-        <Text style={styles.fileName} numberOfLines={1}>
+        <Text style={styles.fileName} numberOfLines={1} ellipsizeMode="middle">
           {upload.fileName}
         </Text>
         <Text style={[styles.fileMeta, failed && styles.uploadFailed]} numberOfLines={2}>
-          {describeUpload(upload, labels)}
+          {describeUpload(upload, labels, formatters)}
         </Text>
         {active && (
           <ProgressBar
@@ -662,6 +703,18 @@ function UploadCard({ upload }: { readonly upload: FileUploadEntry }): ReactNode
           onPress={upload.cancel}
           testID={`mobile-chat-upload-cancel-${upload.uploadId}`}
         />
+      )}
+      {failed && (
+        <Pressable
+          onPress={() => onDismiss(upload.uploadId)}
+          hitSlop={10}
+          accessibilityRole="button"
+          accessibilityLabel={labels.chatRemoveAttachment(upload.fileName)}
+          testID={`mobile-chat-upload-dismiss-${upload.uploadId}`}
+          style={({ pressed }) => [styles.stagedRemove, pressed && styles.pressed]}
+        >
+          <MeetIcon name="close" size={12} color={tokens.colors.textMuted} />
+        </Pressable>
       )}
     </View>
   );
@@ -688,6 +741,7 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
   const toolbarOrder = options.toolbarOrder ?? 10;
   const panelOrder = options.panelOrder ?? 10;
   const keepMounted = options.keepMounted ?? true;
+  const autoLoadHistory = options.autoLoadHistory ?? true;
 
   // Server timestamp of the newest message shown while the panel was open.
   let lastReadAt = 0;
@@ -702,7 +756,7 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
 
   function MobileChatPanel({ ctx }: PluginComponentProps): ReactNode {
     const styles = useStyles();
-    const { tokens, labels } = useMobileMeetTheme();
+    const { tokens, labels, formatters } = useMobileMeetTheme();
     const primitives = useRNPrimitives();
     const [draft, setDraft] = useState('');
     const [sending, setSending] = useState(false);
@@ -733,8 +787,12 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
       typingPeers,
       encryptionActive,
       sendTyping,
+      dismissUpload,
       getDownloadUrl,
+      loadHistory,
     } = useChat();
+    const { connectionState, roomId } = useMeeting();
+    const historyLoadedForRef = useRef<string | null>(null);
     const getDownloadUrlRef = useRef(getDownloadUrl);
     getDownloadUrlRef.current = getDownloadUrl;
     const { me } = useParticipants();
@@ -742,7 +800,9 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
     const canSend = permissions.includes('chat:send');
     const canUploadFile = Boolean(options.pickFile) && permissions.includes('chat:file');
     // Finished uploads already appear as attachments in the conversation.
-    const uploads = allUploads.filter((upload) => upload.status !== 'uploaded');
+    const uploads = allUploads.filter(
+      (upload) => upload.status !== 'uploaded' && upload.status !== 'cancelled',
+    );
     const isOpen = ctx.commands.activePanelId === panelId;
 
     const visibleTypingPeers = useMemo(
@@ -777,6 +837,25 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
         stopTyping();
       };
     }, [stopTyping]);
+
+    // Load earlier messages when the chat is first open, once per call. Messages already shown are
+    // merged by id. A hidden panel waits, so old messages never raise the unread badge. What was
+    // sent while the line was down is fetched by the client itself.
+    useEffect(() => {
+      if (!autoLoadHistory) return;
+      if (connectionState !== 'connected' || !roomId) {
+        if (connectionState !== 'held' && connectionState !== 'reconnecting') {
+          historyLoadedForRef.current = null;
+        }
+        return;
+      }
+      if (!isOpen || historyLoadedForRef.current === roomId) return;
+      historyLoadedForRef.current = roomId;
+      void loadHistory({ limit: 100 }).catch(() => {
+        // Non-fatal if history is unavailable; reopening the chat tries again
+        historyLoadedForRef.current = null;
+      });
+    }, [connectionState, roomId, isOpen, loadHistory]);
 
     // Lazily fetch & cache short-lived presigned download URLs for safe inline raster images.
     useEffect(() => {
@@ -814,10 +893,7 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
             })
             .catch((err) => {
               if (!mountedRef.current) return;
-              const reason =
-                err instanceof Error && err.message
-                  ? err.message
-                  : labelsRef.current.attachmentOpenFailed;
+              const reason = describeFailure(err, labelsRef.current.attachmentOpenFailed);
               setImageErrors((prev) => ({ ...prev, [fileId]: reason }));
             })
             .finally(() => {
@@ -875,7 +951,7 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
         });
         setStagedAttachments((prev) => [...prev, ...nextStaged]);
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : labels.uploadFailed);
+        setErrorMessage(describeFailure(err, labels.uploadFailed));
       }
     };
 
@@ -896,14 +972,21 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
       if (pendingFiles.length > 0) {
         setStagedAttachments([]);
       }
+      // This attempt replaces the ones that failed before it
+      for (const upload of uploads) {
+        if (upload.status === 'failed') dismissUpload(upload.uploadId);
+      }
 
+      let uploading: StagedAttachment | null = null;
       try {
         const uploadedIds: string[] = [];
         for (const item of pendingFiles) {
+          uploading = item;
           const handle = ctx.commands.uploadFile(item.file);
           const result = await handle.promise;
           uploadedIds.push(result.fileId);
         }
+        uploading = null;
 
         await ctx.commands.sendChatMessage({
           ...(text ? { text } : {}),
@@ -913,37 +996,39 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
         setDraft('');
         setReplyTo(null);
       } catch (err) {
-        if (err instanceof Error && err.name === 'UploadCancelledError') {
-          return;
+        const cancelled = err instanceof Error && err.name === 'UploadCancelledError';
+        // Only the file that was cancelled goes; the rest wait for the next try
+        const kept = cancelled ? pendingFiles.filter((item) => item !== uploading) : pendingFiles;
+        if (kept.length > 0) {
+          setStagedAttachments((prev) => [...kept, ...prev]);
         }
-        if (pendingFiles.length > 0) {
-          setStagedAttachments((prev) => [...pendingFiles, ...prev]);
-        }
+        if (cancelled) return;
         setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : pendingFiles.length > 0
-              ? labels.uploadFailed
-              : labels.chatSendFailed,
+          uploading
+            ? describeUploadFailure(err, labels.uploadFailed, labels.uploadRefused, formatters)
+            : labels.chatSendFailed,
         );
       } finally {
         setSending(false);
       }
     };
 
-    const handleOpenAttachment = async (attachment: AttachmentDescriptor) => {
+    const handleOpenAttachment = async (
+      attachment: AttachmentDescriptor,
+      source: MobileOpenUrlContext['source'],
+    ) => {
       setDownloadingId(attachment.fileId);
       setErrorMessage(null);
       try {
         const res = await ctx.commands.getAttachmentDownloadUrl(attachment.fileId);
         assertSafeDownloadUrl(res.downloadUrl, labels);
         if (options.openUrl) {
-          await options.openUrl(res.downloadUrl, attachment);
+          await options.openUrl(res.downloadUrl, attachment, { source });
         } else {
-          await openExternalUrl(res.downloadUrl, primitives.Linking);
+          await asSdkOperation(() => openExternalUrl(res.downloadUrl, primitives.Linking));
         }
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : labels.attachmentOpenFailed);
+        setErrorMessage(describeFailure(err, labels.attachmentOpenFailed));
       } finally {
         setDownloadingId(null);
       }
@@ -954,7 +1039,7 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
         assertSafeDownloadUrl(url, labels);
         setLightbox({ attachment, url });
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : labels.attachmentOpenFailed);
+        setErrorMessage(describeFailure(err, labels.attachmentOpenFailed));
       }
     };
 
@@ -1025,7 +1110,10 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
                   imageUrls={imageUrls}
                   imageErrors={imageErrors}
                   onOpenAttachment={(attachment) => {
-                    void handleOpenAttachment(attachment);
+                    void handleOpenAttachment(
+                      attachment,
+                      isSafeInlineImageMimeType(attachment.mimeType) ? 'image' : 'file',
+                    );
                   }}
                   onOpenLightbox={handleOpenLightbox}
                   onReply={(target) => setReplyTo(buildReplyPreview(target))}
@@ -1057,7 +1145,7 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
         {uploads.length > 0 && (
           <View style={styles.uploadTray} testID="mobile-chat-upload-tray">
             {uploads.map((upload) => (
-              <UploadCard key={upload.uploadId} upload={upload} />
+              <UploadCard key={upload.uploadId} upload={upload} onDismiss={dismissUpload} />
             ))}
           </View>
         )}
@@ -1094,10 +1182,10 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
                   </View>
                 )}
                 <View style={styles.stagedMeta}>
-                  <Text style={styles.stagedName} numberOfLines={1}>
+                  <Text style={styles.stagedName} numberOfLines={1} ellipsizeMode="middle">
                     {item.name}
                   </Text>
-                  <Text style={styles.stagedSize}>{formatBytes(item.size)}</Text>
+                  <Text style={styles.stagedSize}>{(formatters.fileSize ?? formatBytes)(item.size)}</Text>
                 </View>
                 <Pressable
                   onPress={() => handleRemoveStaged(item.id)}
@@ -1194,7 +1282,7 @@ export function createMobileChatPlugin(options: MobileChatPluginOptions = {}): M
           lightbox={lightbox}
           opening={lightbox !== null && downloadingId === lightbox.attachment.fileId}
           onOpenExternal={(attachment) => {
-            void handleOpenAttachment(attachment);
+            void handleOpenAttachment(attachment, 'viewer');
           }}
           onClose={() => setLightbox(null)}
         />

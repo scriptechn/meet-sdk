@@ -15,7 +15,19 @@ export type SignalingConnectionState =
   | 'closed';
 
 export type SignalingEventHandler = (event: ServerEventName, data: unknown) => void;
-export type SignalingStateHandler = (state: SignalingConnectionState) => void;
+/** Why the socket closed. Present only on transitions caused by a WebSocket close frame. */
+export interface SignalingCloseInfo {
+  readonly code: number;
+  readonly reason?: string;
+}
+
+/** Close code the meeting server sends when a newer join or resume took over this session. */
+export const SESSION_REPLACED_CLOSE_CODE = 4002;
+
+export type SignalingStateHandler = (
+  state: SignalingConnectionState,
+  closeInfo?: SignalingCloseInfo,
+) => void;
 
 export type SignalingErrorCode =
   | 'REQUEST_TIMEOUT'
@@ -100,6 +112,8 @@ interface PendingRequest {
 }
 
 const WS_OPEN = 1;
+/** A reconnect that has not opened by then is tried again: a dead network just stays silent. */
+const RECONNECT_OPEN_TIMEOUT_MS = 10_000;
 
 export function normalizeSignalingUrl(rawUrl: string, pathOverride?: string): string {
   const normalizedProtocol = rawUrl
@@ -178,6 +192,7 @@ export class WebSocketSignalingTransport implements SignalingTransport {
   private reconnectAttempt = 0;
   private reconnectStartedAt: number | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private messagesHeard = 0;
 
   constructor(options: WebSocketSignalingTransportOptions) {
     this.url = normalizeSignalingUrl(options.url, options.path);
@@ -203,19 +218,35 @@ export class WebSocketSignalingTransport implements SignalingTransport {
     return this._state;
   }
 
-  private setState(next: SignalingConnectionState): void {
+  private setState(next: SignalingConnectionState, closeInfo?: SignalingCloseInfo): void {
     if (this._state === next) {
       return;
     }
     this._state = next;
+    if (typeof globalThis.addEventListener === 'function') {
+      if (next === 'connected') {
+        globalThis.addEventListener('pagehide', this.onPageHide);
+      } else if (next === 'closed' || next === 'disconnected') {
+        globalThis.removeEventListener('pagehide', this.onPageHide);
+      }
+    }
     for (const listener of [...this.stateListeners]) {
       try {
-        listener(next);
+        listener(next, closeInfo);
       } catch {
         // Never allow a state subscriber error to break transport transitions
       }
     }
   }
+
+  /**
+   * A page left with the browser's back button may stay in memory with its socket open, so the server
+   * would go on counting its person as present. If they come back, the close event wakes with the
+   * page and it reconnects as after any drop.
+   */
+  private readonly onPageHide = (event: Event): void => {
+    if ((event as PageTransitionEvent).persisted) this.socket?.close(1000, 'page_hidden');
+  };
 
   connect(): Promise<void> {
     if (this._state === 'connected' && this.socket && this.socket.readyState === WS_OPEN) {
@@ -261,6 +292,12 @@ export class WebSocketSignalingTransport implements SignalingTransport {
     }
 
     this.socket = ws;
+    if (isReconnect) {
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.dropSilentSocket(ws);
+      }, RECONNECT_OPEN_TIMEOUT_MS);
+    }
 
     ws.onopen = () => {
       if (this.socket !== ws || this.manuallyClosed) {
@@ -310,7 +347,7 @@ export class WebSocketSignalingTransport implements SignalingTransport {
       // Treat application-level terminal close codes (kicked, room closed, lobby rejected, replaced, auth timeout) as terminal
       const code = event?.code ?? 1006;
       if (code >= 4000 && code <= 4099) {
-        this.setState('closed');
+        this.setState('closed', { code, ...(event?.reason ? { reason: event.reason } : {}) });
         return;
       }
 
@@ -330,6 +367,14 @@ export class WebSocketSignalingTransport implements SignalingTransport {
         this.setState('disconnected');
       }
     };
+  }
+
+  /** The network stopped without closing the socket, which may stay "open" for minutes. */
+  private dropSilentSocket(ws: WebSocketLike | null): void {
+    if (!ws || this.socket !== ws || this.manuallyClosed || !this.autoReconnect) return;
+    this.detachCurrentSocket(true, 1000, 'silent');
+    this.rejectAllPending(new SignalingError('TRANSPORT_CLOSED', 'The connection went silent'));
+    this.scheduleReconnect();
   }
 
   private failInitialConnect(err: Error): void {
@@ -390,6 +435,7 @@ export class WebSocketSignalingTransport implements SignalingTransport {
   }
 
   private handleRawMessage(raw: unknown): void {
+    this.messagesHeard += 1;
     const text = decodeMessageData(raw);
     if (!text) {
       return;
@@ -468,6 +514,9 @@ export class WebSocketSignalingTransport implements SignalingTransport {
     };
 
     const effectiveTimeout = timeoutMs ?? this.defaultRequestTimeoutMs;
+    const { socket, messagesHeard } = this;
+    // The server answers in order, so a slow request before this one also delays its answer
+    const provesSilence = action === 'session.heartbeat' && this.pending.size === 0;
 
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -478,6 +527,7 @@ export class WebSocketSignalingTransport implements SignalingTransport {
             `Signaling request "${action}" timed out after ${effectiveTimeout}ms`,
           ),
         );
+        if (provesSilence && this.messagesHeard === messagesHeard) this.dropSilentSocket(socket);
       }, effectiveTimeout);
 
       this.pending.set(id, {

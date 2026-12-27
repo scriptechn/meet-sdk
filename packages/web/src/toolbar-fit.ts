@@ -2,7 +2,7 @@ import type { ResolvedToolbarItem } from '@scriptechn/meet-react-core';
 
 const ICON_BUTTON = 44;
 const GAP = 6;
-const CHEVRON = 22;
+const CHEVRON = 24;
 const DOCK_PADDING = 16;
 const DIVIDER = 13;
 const STAGE_MARGIN = 24;

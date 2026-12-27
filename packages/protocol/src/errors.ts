@@ -10,6 +10,7 @@ export const MeetErrorCodeSchema = z.enum([
   'ROOM_FULL',
   'ROOM_CLOSED',
   'PEER_NOT_FOUND',
+  'PEER_AWAY',
   'TRANSPORT_NOT_FOUND',
   'PRODUCER_NOT_FOUND',
   'CONSUMER_NOT_FOUND',
@@ -26,6 +27,7 @@ export const MeetErrorCodeSchema = z.enum([
   'RECORDING_ALREADY_ACTIVE',
   'RECORDING_NOT_ACTIVE',
   'RECORDING_CONSENT_DENIED',
+  'RECORDING_AUTOMATIC',
   'RATE_LIMITED',
   'INTERNAL_ERROR',
 ]);

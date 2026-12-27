@@ -7,7 +7,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.Process
 import android.util.Log
 import androidx.core.app.ServiceCompat
@@ -50,6 +52,17 @@ internal class CallForegroundService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    try {
+      handleStart(intent, startId)
+    } finally {
+      // Only now has this start reached `startForeground`, so only now may the service be stopped.
+      onStartHandled()
+    }
+
+    return START_NOT_STICKY
+  }
+
+  private fun handleStart(intent: Intent?, startId: Int) {
     val callId = intent?.getStringExtra(EXTRA_CALL_ID) ?: foregroundCallId
     val record = callId?.let { CallRegistry.get(it) }
 
@@ -57,15 +70,13 @@ internal class CallForegroundService : Service() {
     // `startForegroundService`, even when the reason to start it has already
     // gone away, so the teardown path still has to post once before stopping.
     if (record == null || record.system.isTerminal) {
-      promoteToAnyLiveCallOrStop(this)
+      promoteToAnyLiveCallOrStop(this, startId)
 
-      return START_NOT_STICKY
+      return
     }
 
     foregroundCallId = record.callId
     startForegroundWithOngoing(this, record)
-
-    return START_NOT_STICKY
   }
 
   override fun onDestroy() {
@@ -126,6 +137,18 @@ internal class CallForegroundService : Service() {
     /** Whether this service has been (re)started from a resumed Activity yet. */
     @Volatile private var claimedOnScreen = false
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Guards [pendingStarts] together with the start or stop request it describes. */
+    private val startLock = Any()
+
+    /** `startForegroundService` requests whose `onStartCommand` has not finished yet. */
+    private var pendingStarts = 0
+
+    private fun onStartHandled() {
+      synchronized(startLock) { pendingStarts = (pendingStarts - 1).coerceAtLeast(0) }
+    }
+
     /**
      * Makes `callId`'s ongoing notification the foreground-service notification,
      * starting the service if it is not running. Re-entrant: an update for the
@@ -133,10 +156,13 @@ internal class CallForegroundService : Service() {
      */
     fun start(context: Context, callId: String): Boolean =
       runCatching {
-        ContextCompat.startForegroundService(
-          context,
-          Intent(context, CallForegroundService::class.java).putExtra(EXTRA_CALL_ID, callId),
-        )
+        synchronized(startLock) {
+          ContextCompat.startForegroundService(
+            context,
+            Intent(context, CallForegroundService::class.java).putExtra(EXTRA_CALL_ID, callId),
+          )
+          pendingStarts += 1
+        }
         true
       }.onFailure { error ->
         // Starting a foreground service can be refused when the app has no
@@ -149,11 +175,17 @@ internal class CallForegroundService : Service() {
     /**
      * Called when `callId` ends. The service moves to another live call if there
      * is one, and stops otherwise, so the notification never outlives the calls.
+     *
+     * Calls end on background threads, while `onStartCommand` runs on the main
+     * one. Running this there too means it never sees a start half done: with
+     * the owner already set but `startForeground` still to come, stopping the
+     * service made Android kill the app. That was the normal outcome of joining
+     * without the notification permission, where the call is refused at once.
      */
     fun onCallEnded(context: Context, callId: String) {
-      if (foregroundCallId != callId) return
-
-      promoteToAnyLiveCallOrStop(context)
+      mainHandler.post {
+        if (foregroundCallId == callId) promoteToAnyLiveCallOrStop(context)
+      }
     }
 
     /**
@@ -180,21 +212,28 @@ internal class CallForegroundService : Service() {
       claimedOnScreen = start(context, callId)
     }
 
-    fun stop(context: Context) {
-      foregroundCallId = null
-      heldTypes = 0
-      claimedOnScreen = false
-      runCatching { context.stopService(Intent(context, CallForegroundService::class.java)) }
+    private fun stop(context: Context) {
+      synchronized(startLock) {
+        // A start is on its way to `onStartCommand`. Stopping before it gets there
+        // kills the app, and it finds the call over and stops the service itself.
+        if (pendingStarts > 0) return
+
+        foregroundCallId = null
+        heldTypes = 0
+        claimedOnScreen = false
+        runCatching { context.stopService(Intent(context, CallForegroundService::class.java)) }
+      }
     }
 
-    private fun promoteToAnyLiveCallOrStop(context: Context) {
+    /** Main thread only. [startId] is the start being handled when called from the service. */
+    private fun promoteToAnyLiveCallOrStop(context: Context, startId: Int = 0) {
       // The active call first, so the rich notification follows the call the
       // user is on rather than whichever live call happens to come first.
       val next = CallRegistry.audioOwner()
         ?: CallRegistry.live().firstOrNull { it.system == SystemPhase.ACCEPTED || it.system == SystemPhase.DIALING }
 
       if (next == null) {
-        if (context is Service) stopFromWithin(context) else stop(context)
+        if (context is Service) stopFromWithin(context, startId) else stop(context)
 
         return
       }
@@ -221,14 +260,17 @@ internal class CallForegroundService : Service() {
      * start request, so this path is ordinary, not exotic: post a silent
      * placeholder, which is what makes the stop legal, and remove it in the same
      * breath.
+     *
+     * Stops for this start only: a newer one already on its way keeps the service
+     * running, because it has not called `startForeground` yet either.
      */
-    private fun stopFromWithin(service: Service) {
+    private fun stopFromWithin(service: Service, startId: Int) {
       foregroundCallId = null
       // No capture types: the call is over, and a refused type here would leave
       // the service without the `startForeground` this path exists to make.
       startForeground(service, TEARDOWN_NOTIFICATION_ID, CallNotificationPresenter.buildTeardownPlaceholder(service), phoneCallType, null)
       ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE)
-      service.stopSelf()
+      service.stopSelf(startId)
     }
 
     private fun startForegroundWithOngoing(service: Service, record: CallRecord) {

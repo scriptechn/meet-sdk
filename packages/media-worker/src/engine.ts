@@ -780,6 +780,30 @@ export class MediaWorkerEngine {
     await rec.consumer.setPriority(params.priority);
   }
 
+  async getProducerLoss(params: { producerId: string }): Promise<number | null> {
+    const rec = this.producers.get(params.producerId);
+    if (!rec || rec.producer.closed || typeof rec.producer.getStats !== 'function') return null;
+    const streams = await rec.producer.getStats();
+    const losses = streams
+      .filter((s) => typeof s.fractionLost === 'number' && (s.bitrate === undefined || s.bitrate > 0))
+      .map((s) => (s.fractionLost! / 256) * 100);
+    return losses.length > 0 ? Math.round(Math.max(...losses) * 10) / 10 : null;
+  }
+
+  async getConsumerActivity(params: {
+    consumerId: string;
+  }): Promise<{ packets: number; producerPaused: boolean } | null> {
+    const consumer = this.consumers.get(params.consumerId)?.consumer;
+    if (!consumer || consumer.closed || typeof consumer.getStats !== 'function') return null;
+    const stats = await consumer.getStats();
+    return {
+      packets: stats
+        .filter((s) => s.type === 'outbound-rtp')
+        .reduce((sum, s) => sum + (s.packetCount ?? 0), 0),
+      producerPaused: consumer.producerPaused,
+    };
+  }
+
   async requestConsumerKeyFrame(params: { consumerId: string }): Promise<void> {
     const rec = this.requireConsumer(params.consumerId);
     await rec.consumer.requestKeyFrame();
@@ -801,6 +825,9 @@ export class MediaWorkerEngine {
       rtcpMux: params.rtcpMux ?? false,
       comedia: params.comedia ?? false,
       enableSrtp: params.enableSrtp ?? false,
+      // It leads to a recorder in the same network. With the estimate on, mediasoup assumes 600 kbps
+      // and sends nothing above it, so a sender's only video size could never reach the recorder.
+      enableBwe: false,
     });
 
     this.registerTransport(routerRec, 'plain', transport);

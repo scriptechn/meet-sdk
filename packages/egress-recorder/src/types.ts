@@ -112,6 +112,11 @@ export interface RecorderEgressConfig {
   connectTimeoutMs?: number;
   /** Socket.IO request ack timeout in ms (default 8000ms) */
   ackTimeoutMs?: number;
+  /**
+   * How long a recorded track may stay without a single packet, while its producer isn't paused,
+   * before `onTrackSilent` reports it (default 10000ms, 0 turns the check off)
+   */
+  silentTrackAfterMs?: number;
   /** Optional injectable Socket.IO factory (defaults to `socket.io-client`) */
   socketFactory?: RecorderSocketFactory;
   logger?: RecorderLogger;

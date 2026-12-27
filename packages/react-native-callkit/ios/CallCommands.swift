@@ -57,7 +57,9 @@ final class CallCommands {
     let callId = try Self.requireCallId(descriptor)
 
     guard let existing = CallRegistry.shared.record(callId), !existing.system.isTerminal else {
-      return try await present(descriptor, direction: "outgoing", phase: .dialing)
+      // Nobody is being rung, so there is nothing to time out: the person may stay on the
+      // pre-join screen for as long as they like.
+      return try await present(descriptor, direction: "outgoing", phase: .dialing, timesOut: false)
     }
 
     if existing.system == .ringing, existing.isIncoming {
@@ -71,7 +73,8 @@ final class CallCommands {
   private func present(
     _ descriptor: [String: Any],
     direction: String,
-    phase: SystemPhase
+    phase: SystemPhase,
+    timesOut: Bool = true
   ) async throws -> CommandOutcome {
     let callId = try Self.requireCallId(descriptor)
 
@@ -116,7 +119,7 @@ final class CallCommands {
         return CommandOutcome(snapshot: terminal, changed: true)
       }
 
-      self.armRingingTimer(callId)
+      if timesOut { self.armRingingTimer(callId) }
       return CommandOutcome(snapshot: presented, changed: true)
     }
   }

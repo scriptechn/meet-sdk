@@ -1,6 +1,7 @@
 import { memo, useContext, useState, type ReactNode } from 'react';
 import {
   MeetingInternalContext,
+  useAudioOnly,
   useNetworkQuality,
   usePluginContext,
 } from '@scriptechn/meet-react-core';
@@ -24,16 +25,20 @@ export const NetworkQualityBadge = memo(function NetworkQualityBadge(): ReactNod
 const ConnectedNetworkQualityBadge = memo(function ConnectedNetworkQualityBadge(): ReactNode {
   const labels = useMeetLabels();
   const { level, rttMs, packetLossPct, activeSimulcastLayers, lowDataMode } = useNetworkQuality();
+  const { active: audioOnly } = useAudioOnly();
+  const noVideo = audioOnly || lowDataMode;
 
-  if (!lowDataMode && level === 'good') {
+  if (!noVideo && level === 'good') {
     return null;
   }
 
-  const text = lowDataMode
-    ? labels.lowDataMode
-    : level === 'poor'
-      ? labels.networkWeak
-      : labels.networkOptimizing;
+  const text = audioOnly
+    ? labels.audioOnly
+    : lowDataMode
+      ? labels.lowDataMode
+      : level === 'poor'
+        ? labels.networkWeak
+        : labels.networkOptimizing;
 
   const detailParts: string[] = [text];
   if (rttMs !== null) {
@@ -42,14 +47,14 @@ const ConnectedNetworkQualityBadge = memo(function ConnectedNetworkQualityBadge(
   if (packetLossPct !== null) {
     detailParts.push(formatMeetLabel(labels.networkLoss, { loss: packetLossPct }));
   }
-  if (!lowDataMode && activeSimulcastLayers > 0) {
+  if (!noVideo && activeSimulcastLayers > 0) {
     detailParts.push(
       formatMeetLabel(labels.networkLayers, { layers: activeSimulcastLayers }),
     );
   }
   const title = detailParts.join(' · ');
 
-  const toneClass = lowDataMode
+  const toneClass = noVideo
     ? 'meet-pill--accent'
     : level === 'poor'
       ? 'meet-pill--danger'
@@ -64,15 +69,17 @@ const ConnectedNetworkQualityBadge = memo(function ConnectedNetworkQualityBadge(
       data-network-quality-badge="true"
       data-network-level={level}
       data-low-data-mode={lowDataMode ? 'true' : 'false'}
+      data-audio-only={audioOnly ? 'true' : 'false'}
     >
-      {lowDataMode ? <VideoOffIcon size={13} /> : <SignalIcon size={13} />}
+      {noVideo ? <VideoOffIcon size={13} /> : <SignalIcon size={13} />}
       <span>{text}</span>
     </span>
   );
 });
 
 /**
- * Slim isolated banner shown over the stage while Low-Data Mode is active, with a 1-click resume button.
+ * Slim isolated banner shown over the stage while the call runs on audio only or Low-Data Mode is
+ * active, with a 1-click resume button.
  */
 export const LowDataModeBanner = memo(function LowDataModeBanner(): ReactNode {
   const internalCtx = useContext(MeetingInternalContext);
@@ -85,10 +92,11 @@ export const LowDataModeBanner = memo(function LowDataModeBanner(): ReactNode {
 const ConnectedLowDataModeBanner = memo(function ConnectedLowDataModeBanner(): ReactNode {
   const labels = useMeetLabels();
   const { lowDataMode } = useNetworkQuality();
+  const audioOnly = useAudioOnly();
   const { commands } = usePluginContext();
   const [resuming, setResuming] = useState(false);
 
-  if (!lowDataMode) {
+  if (!lowDataMode && !audioOnly.active) {
     return null;
   }
 
@@ -96,7 +104,8 @@ const ConnectedLowDataModeBanner = memo(function ConnectedLowDataModeBanner(): R
     if (resuming) return;
     setResuming(true);
     try {
-      await commands.setLowDataMode(false);
+      if (audioOnly.active) await audioOnly.setAudioOnly(false);
+      if (lowDataMode) await commands.setLowDataMode(false);
     } finally {
       setResuming(false);
     }
@@ -107,9 +116,16 @@ const ConnectedLowDataModeBanner = memo(function ConnectedLowDataModeBanner(): R
       className="meet-banner meet-banner--low-data"
       role="status"
       data-low-data-banner="true"
+      data-audio-only-reason={audioOnly.reason ?? undefined}
     >
       <VideoOffIcon size={16} />
-      <span>{labels.dataSaverBanner}</span>
+      <span>
+        {!audioOnly.active
+          ? labels.dataSaverBanner
+          : audioOnly.reason === 'network'
+            ? labels.audioOnlyBanner
+            : labels.audioOnly}
+      </span>
       <button
         type="button"
         className="meet-btn meet-btn--subtle meet-btn--xs"

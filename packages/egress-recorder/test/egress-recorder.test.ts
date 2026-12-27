@@ -772,4 +772,128 @@ describe('RecorderEgressDriver (mediasoup-recorder:1 protocol)', () => {
     unsub();
     await podBDriver.close();
   });
+
+  test('MS-03: a recorder that disconnects mid-recording is reported, and one lost track does not stop a start', async () => {
+    const { driver: mediaDriver } = createMockMediaDriver();
+    const consume = mediaDriver.consume.bind(mediaDriver);
+    mediaDriver.consume = async (params) => {
+      if (params.producerId === 'gone') throw new Error('producer closed');
+      return consume(params);
+    };
+    const sockets: MockRecorderSocket[] = [];
+    const egress = createRecorderEgressDriver({
+      clientId: 'meet-pod-1',
+      secret: 's3cret',
+      recorderUrl: 'http://recorder.internal:4000',
+      socketFactory: () => {
+        const socket = new MockRecorderSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const artifacts: RecordingArtifact[] = [];
+    egress.onArtifactEvent((a) => artifacts.push(a));
+    const base = {
+      roomId: 'visit-1',
+      mediaNodeId: 'n1',
+      routerId: 'r1',
+      prefix: 'meet/visit-1/recordings/rec_1',
+      audioOnly: false,
+      peers: [],
+    };
+    const mic = (producerId: string) =>
+      ({ producerId, peerId: 'p1', kind: 'audio', source: 'mic' }) as const;
+
+    await egress.startRecording(
+      { ...base, recordingId: 'rec_1', producers: [mic('gone'), mic('live')] },
+      mediaDriver,
+    );
+    // The same track asked for twice at once is only captured once
+    await Promise.all([
+      egress.attachProducer({ recordingId: 'rec_1', ...mic('late') }),
+      egress.attachProducer({ recordingId: 'rec_1', ...mic('late') }),
+    ]);
+    const allocated = sockets[0]!.requests
+      .filter((r) => r.method === 'capture.allocateTrack')
+      .map((r) => r.data.trackId);
+    expect(allocated).toEqual(['live', 'late']);
+
+    expect(artifacts).toEqual([]);
+    sockets[0]!.emit('disconnect', 'transport close');
+    expect(artifacts).toHaveLength(1);
+    expect(artifacts[0]).toMatchObject({
+      recordingId: 'rec_1',
+      roomId: 'visit-1',
+      status: 'failed',
+      stopReason: 'recorder_lost',
+    });
+
+    // Every track failing means the recorder, or the room, is the problem
+    await expect(
+      egress.startRecording({ ...base, recordingId: 'rec_2', producers: [mic('gone')] }, mediaDriver),
+    ).rejects.toThrow('producer closed');
+    await egress.close();
+  });
+
+  test('MS-17: a live track of which nothing arrives is reported once, a muted one is not', async () => {
+    const { driver: mediaDriver, keyFrameConsumers } = createMockMediaDriver();
+    const activity: Record<string, { packets: number; producerPaused: boolean } | null> = {};
+    const producerOf: Record<string, string> = {};
+    const consume = mediaDriver.consume.bind(mediaDriver);
+    mediaDriver.consume = async (params) => {
+      const consumer = await consume(params);
+      producerOf[consumer.id] = params.producerId;
+      return consumer;
+    };
+    mediaDriver.getConsumerActivity = async ({ consumerId }) => activity[producerOf[consumerId]!]!;
+    const egress = createRecorderEgressDriver({
+      clientId: 'meet-pod-1',
+      secret: 's3cret',
+      recorderUrl: 'http://recorder.internal:4000',
+      silentTrackAfterMs: 400,
+      socketFactory: () => new MockRecorderSocket(),
+    });
+    const silent: string[] = [];
+    egress.onTrackSilent!((track) => silent.push(`${track.roomId} ${track.peerId} ${track.source}`));
+
+    const live = { packets: 0, producerPaused: false };
+    activity.camera = live;
+    activity.ok = { packets: 7, producerPaused: false };
+    activity['audio-muted'] = { packets: 0, producerPaused: true };
+    activity.short = live;
+    const camera = (producerId: string, peerId: string) =>
+      ({ producerId, peerId, kind: 'video', source: 'webcam' }) as const;
+    await egress.startRecording(
+      {
+        recordingId: 'rec_1',
+        roomId: 'visit-1',
+        mediaNodeId: 'n1',
+        routerId: 'r1',
+        prefix: 'x',
+        audioOnly: false,
+        peers: [],
+        producers: [
+          camera('camera', 'phone'),
+          camera('ok', 'web'),
+          { producerId: 'audio-muted', peerId: 'quiet', kind: 'audio', source: 'mic' },
+        ],
+      },
+      mediaDriver,
+    );
+    await new Promise((r) => setTimeout(r, 250));
+    expect(silent).toEqual([]);
+    expect(keyFrameConsumers.length).toBeGreaterThan(2);
+    await new Promise((r) => setTimeout(r, 500));
+    expect(silent).toEqual(['visit-1 phone webcam']);
+
+    // Ends before the wait is over, without ever having had a packet
+    await egress.attachProducer({ recordingId: 'rec_1', ...camera('short', 'brief') });
+    await new Promise((r) => setTimeout(r, 280));
+    await egress.detachProducer({ recordingId: 'rec_1', producerId: 'short' });
+    expect(silent).toEqual(['visit-1 phone webcam', 'visit-1 brief webcam']);
+
+    await egress.stopRecording('rec_1', 'user');
+    expect(silent).toHaveLength(2);
+    await egress.close();
+  });
 });

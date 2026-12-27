@@ -9,19 +9,28 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  AUDIO_ONLY_CHANGED_EVENT,
   MeetClient,
+  UploadRejectedError,
   createInitialMeetState,
   type MeetClientState,
   type SignalingConnectionState,
   type SignalingTransport,
 } from '@scriptechn/meet-client-core';
-import type { ClientAction, ParticipantSnapshot } from '@scriptechn/meet-protocol';
+import {
+  MeetProtocolError,
+  type ClientAction,
+  type ParticipantSnapshot,
+} from '@scriptechn/meet-protocol';
 import {
   ALL_SLOT_IDS,
   PluginErrorBoundary,
   PluginGuardRejectedError,
   createInitialPanelState,
   createMeetingCommands,
+  describeFailure,
+  describeMeetingError,
+  describeUploadFailure,
   reducePanelState,
   resolvePanels,
   resolveSlotEntries,
@@ -563,4 +572,51 @@ describe('PluginErrorBoundary', () => {
     boundaryWithReset.componentDidUpdate({ pluginId: 'p-reset', resetKeys: ['k1'] });
     expect(boundaryWithReset.state.hasError).toBe(false);
   });
+});
+
+describe("Failures in the host's words", () => {
+  test("the SDK's own show the label; the host's keep their message", () => {
+    expect(describeFailure(new MeetProtocolError('FORBIDDEN', 'Missing permission'), 'تعذر')).toBe('تعذر');
+    expect(describeFailure(new Error('الموعد لم يبدأ بعد'), 'تعذر')).toBe('الموعد لم يبدأ بعد');
+    expect(describeFailure(new PluginGuardRejectedError('beforeJoin', 'p', 'أكمل النموذج أولا'), 'تعذر')).toBe(
+      'أكمل النموذج أولا',
+    );
+    expect(describeFailure(undefined, 'تعذر')).toBe('تعذر');
+    expect(describeMeetingError({ code: 'ROOM_FULL', message: 'Room is full' }, 'تعذر')).toBe('تعذر');
+    expect(
+      describeMeetingError(
+        { code: 'UNAUTHORIZED', message: 'انتهت الزيارة', details: { fromHost: true } },
+        'تعذر',
+      ),
+    ).toBe('انتهت الزيارة');
+  });
+
+  test('a refused file goes through the host, and never shows the raw answer', () => {
+    const refused = new UploadRejectedError(415, '{"message":"نوع غير مسموح"}');
+    const uploadError = (e: UploadRejectedError) => (e.data as { message?: string } | undefined)?.message;
+    expect(describeUploadFailure(refused, 'فشل الرفع', 'ملف مرفوض', { uploadError })).toBe('نوع غير مسموح');
+    expect(describeUploadFailure(refused, 'فشل الرفع', 'ملف مرفوض', {})).toBe('فشل الرفع');
+    expect(
+      describeUploadFailure(new UploadRejectedError(500, '<html>'), 'فشل الرفع', 'ملف مرفوض', { uploadError }),
+    ).toBe('فشل الرفع');
+
+    // The server's own upload policy: trying again won't help, so it gets a label of its own
+    const byPolicy = Object.assign(new Error('MIME type "x" is not permitted'), {
+      name: 'SignalingError',
+      code: 'FILE_POLICY_VIOLATION',
+    });
+    expect(describeUploadFailure(byPolicy, 'فشل الرفع', 'ملف مرفوض', {})).toBe('ملف مرفوض');
+  });
+});
+
+test('setAudioOnly reaches the client through the plugin commands', async () => {
+  const context = makePluginContext();
+  const changes: unknown[] = [];
+  context.events.on(AUDIO_ONLY_CHANGED_EVENT, (change) => changes.push(change));
+  await context.commands.setAudioOnly(true);
+  await context.commands.setAudioOnly(false);
+  expect(changes).toEqual([
+    { audioOnly: true, reason: 'user' },
+    { audioOnly: false, reason: 'user' },
+  ]);
 });

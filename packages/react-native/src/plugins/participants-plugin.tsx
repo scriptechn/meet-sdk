@@ -1,4 +1,4 @@
-import { type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { ParticipantSnapshot } from '@scriptechn/meet-protocol';
 import {
   useLocalMedia,
@@ -16,7 +16,14 @@ import { MobileVoiceBars } from '../components/MobileVoiceBars.js';
 import { MeetIcon } from '../icons.js';
 import { ScrollView, Text, View } from '../rn-primitives.js';
 import { DEFAULT_MOBILE_MEET_LABELS, createThemedStyles, useMobileMeetTheme } from '../theme.js';
-import { ActionButton, Avatar, ControlButton, Notice, useAsyncAction } from '../ui.js';
+import {
+  ActionButton,
+  Avatar,
+  ControlButton,
+  EndForAllConfirmation,
+  Notice,
+  useAsyncAction,
+} from '../ui.js';
 
 export interface MobileParticipantsPluginOptions {
   readonly id?: string;
@@ -142,6 +149,7 @@ export function createMobileParticipantsPlugin(
     const styles = useStyles();
     const { labels } = useMobileMeetTheme();
     const { pending, error, run } = useAsyncAction();
+    const [confirmingEnd, setConfirmingEnd] = useState(false);
 
     const { me, participants, lobbyPeers, activeSpeakerPeerId, remoteStreamsByPeer } =
       useParticipants();
@@ -181,7 +189,7 @@ export function createMobileParticipantsPlugin(
                   key={peer.peerId}
                   peer={peer}
                   name={peer.displayName}
-                  detail={roleOf(peer)}
+                  detail={peer.away ? labels.reconnecting : roleOf(peer)}
                   testID={`mobile-lobby-peer-${peer.peerId}`}
                 >
                   <View style={styles.actions}>
@@ -200,7 +208,7 @@ export function createMobileParticipantsPlugin(
                       compact
                       label={labels.admit}
                       accessibilityLabel={`${labels.admit}, ${peer.displayName}`}
-                      disabled={busy}
+                      disabled={busy || peer.away === true}
                       onPress={act(`admit:${peer.peerId}`, () =>
                         ctx.commands.admitLobbyPeer(peer.peerId),
                       )}
@@ -276,7 +284,19 @@ export function createMobileParticipantsPlugin(
           </View>
         </ScrollView>
 
-        {(canLockRoom || canCloseRoom) && (
+        {canCloseRoom && confirmingEnd && (
+          <EndForAllConfirmation
+            busy={pending === 'close-room'}
+            onConfirm={() => {
+              void run('close-room', labels.actionFailed, () => ctx.commands.closeRoom()).finally(
+                () => setConfirmingEnd(false),
+              );
+            }}
+            onCancel={() => setConfirmingEnd(false)}
+          />
+        )}
+
+        {(canLockRoom || canCloseRoom) && !(canCloseRoom && confirmingEnd) && (
           <View style={styles.roomActions}>
             {canLockRoom && (
               <ActionButton
@@ -298,7 +318,7 @@ export function createMobileParticipantsPlugin(
                 tone="danger-soft"
                 label={labels.endForAll}
                 disabled={busy}
-                onPress={act('close-room', () => ctx.commands.closeRoom())}
+                onPress={() => setConfirmingEnd(true)}
                 testID="mobile-participants-close-room-btn"
               />
             )}

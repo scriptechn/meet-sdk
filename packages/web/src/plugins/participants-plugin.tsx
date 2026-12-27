@@ -39,10 +39,12 @@ function Identity({
   peer,
   name,
   speaking = false,
+  status,
 }: {
   readonly peer: ParticipantSnapshot;
   readonly name: string;
   readonly speaking?: boolean;
+  readonly status?: string;
 }): ReactNode {
   const { roleLabels } = useMeetUi();
   return (
@@ -57,6 +59,7 @@ function Identity({
       <span className="meet-person__text">
         <bdi className="meet-person__name">{name}</bdi>
         {peer.role && <span className="meet-chip">{formatRole(peer.role, roleLabels)}</span>}
+        {status && <span className="meet-person__status">{status}</span>}
       </span>
     </div>
   );
@@ -110,8 +113,8 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
       setMenuPeerId(null);
       try {
         await fn();
-      } catch (err) {
-        setActionError(err instanceof Error ? err.message : labels.actionFailed);
+      } catch {
+        setActionError(labels.actionFailed);
       } finally {
         setBusyKey(null);
       }
@@ -142,8 +145,17 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
             </h3>
             <ul className="meet-person-list">
               {lobbyPeers.map((peer) => (
-                <li key={peer.peerId} className="meet-person" data-lobby-peer-id={peer.peerId}>
-                  <Identity peer={peer} name={peer.displayName} />
+                <li
+                  key={peer.peerId}
+                  className={cx('meet-person', peer.away && 'meet-person--away')}
+                  data-lobby-peer-id={peer.peerId}
+                  data-away={peer.away ? 'true' : undefined}
+                >
+                  <Identity
+                    peer={peer}
+                    name={peer.displayName}
+                    status={peer.away ? labels.reconnecting : undefined}
+                  />
                   <div className="meet-person__actions">
                     <button
                       type="button"
@@ -159,7 +171,7 @@ export function createParticipantsPlugin(options: ParticipantsPluginOptions = {}
                     <button
                       type="button"
                       className="meet-btn meet-btn--primary meet-btn--sm"
-                      disabled={busyKey !== null}
+                      disabled={busyKey !== null || peer.away === true}
                       data-action="lobby-admit"
                       onClick={() =>
                         void runAction(`admit:${peer.peerId}`, () => admitLobbyPeer(peer.peerId))

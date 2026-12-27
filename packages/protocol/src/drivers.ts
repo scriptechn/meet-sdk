@@ -91,6 +91,11 @@ export interface MediaPlaneDriver {
   closeProducer(params: { nodeId: string; producerId: string }): Promise<void>;
   pauseProducer(params: { nodeId: string; producerId: string }): Promise<void>;
   resumeProducer(params: { nodeId: string; producerId: string }): Promise<void>;
+  /**
+   * Percent of a producer's packets that got lost on their way to the media node, lately. Null when
+   * nothing arrives or the producer is gone. Tells a sender's weak uplink from a receiver's own link.
+   */
+  getProducerLoss?(params: { nodeId: string; producerId: string }): Promise<number | null>;
 
   consume(params: {
     nodeId: string;
@@ -119,6 +124,14 @@ export interface MediaPlaneDriver {
   }): Promise<void>;
 
   requestConsumerKeyFrame(params: { nodeId: string; consumerId: string }): Promise<void>;
+  /**
+   * How many packets a consumer was sent so far, and whether its producer is paused. Null when the
+   * consumer is gone. Tells a recorder that a track it records stays empty.
+   */
+  getConsumerActivity?(params: {
+    nodeId: string;
+    consumerId: string;
+  }): Promise<{ packets: number; producerPaused: boolean } | null>;
 
   createPlainTransport(params: {
     nodeId: string;
@@ -192,7 +205,18 @@ export interface RecorderEgressDriver {
   stopRecording(recordingId: string, reason: RecordingStopReason): Promise<void>;
   handleMediaNodeLost(mediaNodeId: string): Promise<string[]>;
   onArtifactEvent(handler: (artifact: RecordingArtifact) => void): () => void;
+  /** A track is being recorded but nothing of it arrives, though it isn't paused. Once per track. */
+  onTrackSilent?(handler: (track: SilentRecordingTrack) => void): () => void;
   close(): Promise<void>;
+}
+
+export interface SilentRecordingTrack {
+  readonly recordingId: string;
+  readonly roomId: string;
+  readonly peerId: string;
+  readonly producerId: string;
+  readonly kind: MediaKind;
+  readonly source: MediaSource;
 }
 
 export interface TranscriptionPipelineDriver {

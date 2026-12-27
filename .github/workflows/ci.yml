@@ -79,7 +79,7 @@ jobs:
       - name: Live Redis multi-pod + remote MediaWorker integration test
         env:
           REDIS_TEST_URL: redis://127.0.0.1:6379
-        run: bun test apps/example-nestjs-api/test/redis-multipod.integration.test.ts
+        run: bun test apps/example-nestjs-api/test/redis-multipod.integration.test.ts apps/example-nestjs-api/test/client-server-wire.integration.test.ts
 
       - name: Validate production Docker Compose stack
         run: |

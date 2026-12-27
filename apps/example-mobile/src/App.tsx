@@ -21,7 +21,7 @@ import {
   type MeetingPlugin,
   type NitroRTCVideoViewProps,
 } from '@scriptechn/meet-react-native';
-import { pulseCareBrand, pulseCareLabels, pulseCareThemes, type ThemeMode } from './branding.js';
+import { pulseCareBrand, pulseCareFormatters, pulseCareLabels, pulseCareThemes, type ThemeMode } from './branding.js';
 import { HomeScreen } from './HomeScreen.js';
 import { IncomingVisitCall } from './IncomingVisitCall.js';
 import {
@@ -120,6 +120,11 @@ export interface TelemedAppProps {
   readonly appointment?: ScheduledVisitAppointment;
   /** Optional injected `MeetCallKit` instance (defaults to native module when linked). */
   readonly callKit?: MeetCallKit | null;
+  /**
+   * Asks for `POST_NOTIFICATIONS` before the first system call. Android 13+ refuses the call
+   * without it, and the visit then goes on without lock-screen controls.
+   */
+  readonly requestCallNotifications?: () => Promise<unknown>;
   /** Optional `expo-document-picker` override. */
   readonly documentPicker?: ExpoDocumentPickerModule;
   /** Native WebRTC modules for the media adapter. Metro can't find them by name (see README). */
@@ -210,6 +215,7 @@ export function TelemedMobileApp({
   signalingUrl,
   appointment = DEMO_APPOINTMENT,
   callKit: injectedCallKit,
+  requestCallNotifications,
   documentPicker,
   mediaAdapterOptions,
   videoViewComponent,
@@ -402,14 +408,16 @@ export function TelemedMobileApp({
             ? creds.roomId
             : `${creds.roomId}-${uniqueId()}`;
         try {
-          await callKit.startScheduledCall({
+          await requestCallNotifications?.();
+          const { snapshot } = await callKit.startScheduledCall({
             callId: id,
             displayName: role === 'doctor' ? appointment.patientName : appointment.clinicianName,
             handle: creds.roomId,
             mediaType: 'video',
             opaqueContext: JSON.stringify({ roomId: creds.roomId, token: creds.token }),
           });
-          callId = id;
+          // A refused call comes back already ended. Bound to the visit, it would end that too.
+          if (snapshot && snapshot.system !== 'ended') callId = id;
         } catch {
           // The visit still works without system call integration
         }
@@ -424,7 +432,7 @@ export function TelemedMobileApp({
     } finally {
       setOpening(false);
     }
-  }, [appointment.clinicianName, appointment.patientName, callKit, openVisit, resolveLiveCredentials, role]);
+  }, [appointment.clinicianName, appointment.patientName, callKit, openVisit, requestCallNotifications, resolveLiveCredentials, role]);
 
   const startScheduledVisit = () => {
     prescriptions.clear();
@@ -520,6 +528,7 @@ export function TelemedMobileApp({
         theme={theme}
         brand={pulseCareBrand}
         labels={pulseCareLabels}
+        formatters={pulseCareFormatters}
         title={appointment.specialty}
         joinOptions={visit.joinOptions}
         callKit={callKitBinding}

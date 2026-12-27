@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Inject, Module, type OnModuleDestroy } from '@nestjs/common';
+import { Inject, Logger, Module, type OnModuleDestroy } from '@nestjs/common';
 import type {
   IceServer,
   RecorderEgressDriver,
@@ -300,6 +300,8 @@ class MediaPlaneModule implements OnModuleDestroy {
             mode: 'optional',
           },
           recording: {
+            // `AUTOMATIC_RECORDING=true` records every visit without anyone pressing a button
+            automatic: Boolean(recorder) && process.env.AUTOMATIC_RECORDING === 'true',
             requireConsentByDefault: true,
             autoTranscribe: true,
           },
@@ -325,6 +327,12 @@ class MediaPlaneModule implements OnModuleDestroy {
             },
             onRecordingFailed: (artifact) => {
               visitsService.onRecordingFailed(artifact);
+            },
+            onRecordingInterrupted: ({ roomId, recordingId, reason, error }) => {
+              Logger.warn(
+                `Visit ${roomId} is not being recorded (${recordingId}: ${error ?? reason})`,
+                'Recording',
+              );
             },
             onTranscriptReady: async (transcript) => {
               await visitsService.handleTranscriptReady(transcript);

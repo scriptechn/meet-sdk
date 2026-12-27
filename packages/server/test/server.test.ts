@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import WebSocket, { WebSocketServer } from 'ws';
 import {
   ALL_PERMISSIONS,
+  MeetProtocolError,
   decryptEnvelope,
   deriveSessionAesKey,
   encryptEnvelope,
@@ -20,6 +21,7 @@ import {
   type PlainTransportInfo,
   type RecorderEgressDriver,
   type RecordingArtifact,
+  type SilentRecordingTrack,
   type RecordingStopReason,
   type RoomStateSnapshot,
   type StorageAdapter,
@@ -34,6 +36,7 @@ import {
   type AuditEvent,
   type AuthorizeJoinContext,
   type AuthorizeJoinResult,
+  type RecordingTrackMissingInfo,
 } from '../src/index.js';
 import type { Redis } from 'ioredis';
 
@@ -310,6 +313,12 @@ class MockRecorderDriver implements RecorderEgressDriver {
 
   emitArtifact(artifact: RecordingArtifact): void {
     for (const h of this.artifactHandlers) h(artifact);
+  }
+
+  reportSilent: (track: SilentRecordingTrack) => void = () => {};
+  onTrackSilent(handler: (track: SilentRecordingTrack) => void): () => void {
+    this.reportSilent = handler;
+    return () => {};
   }
 
   async close(): Promise<void> {}
@@ -2436,5 +2445,948 @@ describe('MeetingServer (@scriptechn/meet-server)', () => {
 
     const storedRec = await sharedStore.getRecording('rec-fail-room');
     expect(storedRec?.status).toBe('failed');
+  });
+
+  // --- 0.2.0: automatic recording, ending a room from the application, waiting list, audio only ---
+
+  type Hooks = {
+    started: Array<{ recordingId: string; automatic: boolean }>;
+    interrupted: Array<{ recordingId: string; automatic: boolean; reason: string; error?: string }>;
+    failed: string[];
+    ended: string[];
+    audioOnly: Array<{ participantId: string; audioOnly: boolean; reason: string }>;
+  };
+
+  async function startPod(params: {
+    recorder?: MockRecorderDriver;
+    media?: MockMediaDriver;
+    stateStore?: MemoryRoomStateStore;
+    options?: Partial<ConstructorParameters<typeof MeetingServer>[0]>;
+    onRecordingTrackMissing?: (info: RecordingTrackMissingInfo) => void;
+  }) {
+    const hooks: Hooks = { started: [], interrupted: [], failed: [], ended: [], audioOnly: [] };
+    const media = params.media ?? new MockMediaDriver();
+    const base = createTokenAuthorizer();
+    const server = new MeetingServer({
+      media,
+      auth: {
+        authorizeJoin: async (ctx) =>
+          ctx.token === 'tok_guest_direct'
+            ? {
+                participantId: 'user_guest_1',
+                displayName: 'Waiting Guest',
+                permissions: ['media:audio', 'media:video', 'recording:control'],
+              }
+            : base.authorizeJoin(ctx),
+      },
+      ice: ICE_CONFIG,
+      ...(params.recorder ? { recorder: params.recorder } : {}),
+      ...(params.stateStore ? { stateStore: params.stateStore } : {}),
+      events: {
+        onRecordingStarted: (i) => void hooks.started.push(i),
+        onRecordingInterrupted: (i) => void hooks.interrupted.push(i),
+        ...(params.onRecordingTrackMissing
+          ? { onRecordingTrackMissing: params.onRecordingTrackMissing }
+          : {}),
+        onRecordingFailed: (a) => void hooks.failed.push(a.recordingId),
+        onRoomEnded: (i) => void hooks.ended.push(i.reason),
+        onAudioOnlyChanged: (i) =>
+          void hooks.audioOnly.push({
+            participantId: i.participant.participantId,
+            audioOnly: i.audioOnly,
+            reason: i.reason,
+          }),
+      },
+      ...params.options,
+    });
+    const { server: httpServer, port } = await startHttpServer();
+    server.attach(httpServer, { path: '/meet-ws' });
+    cleanups.push(async () => {
+      await server.close();
+      await closeHttpServer(httpServer);
+    });
+    const join = async (token: string, roomId = 'auto-room') => {
+      const ws = await TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+      cleanups.push(() => ws.close());
+      const snapshot = await ws.rpc<{ peerId: string; sessionId: string }>('session.join', {
+        roomId,
+        token,
+      });
+      return { ws, ...snapshot };
+    };
+    const connect = () => TestWsClient.connect(`ws://127.0.0.1:${port}/meet-ws`);
+    return { server, media, hooks, join, connect, port };
+  }
+
+  async function until(check: () => boolean, what: string): Promise<void> {
+    const deadline = Date.now() + 3000;
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
+
+  const AUTO = { requireConsentByDefault: false, automatic: true } as const;
+
+  test('MS-03: a room records itself from the first admission until it ends, and no participant can stop it', async () => {
+    const recorder = new MockRecorderDriver();
+    const { hooks, join } = await startPod({ recorder, options: { recording: AUTO } });
+    const doctor = await join('tok_doctor');
+    const guest = await join('tok_lobby');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(recorder.startCalls).toHaveLength(0);
+
+    await doctor.ws.rpc('lobby.admit', { peerId: guest.peerId });
+    const status = await doctor.ws.waitForEvent(
+      'recording.statusChanged',
+      (d) => (d as { status: string }).status === 'recording',
+    );
+    expect((status.data as { automatic?: boolean }).automatic).toBe(true);
+    expect(recorder.startCalls).toHaveLength(1);
+    const { recordingId } = recorder.startCalls[0]!;
+    expect(hooks.started).toEqual([{ roomId: 'auto-room', recordingId, automatic: true } as never]);
+    expect(guest.ws.events.some((e) => e.event === 'recording.consentRequired')).toBe(false);
+
+    expect((await doctor.ws.rpcExpectError('recording.stop')).code).toBe('RECORDING_AUTOMATIC');
+    // Declining a consent nobody asked for must not be a way to stop it
+    expect(
+      (
+        await guest.ws.rpcExpectError('recording.respondConsent', {
+          recordingId,
+          decision: 'declined',
+        })
+      ).code,
+    ).toBe('RECORDING_NOT_ACTIVE');
+    expect(recorder.stopCalls).toHaveLength(0);
+
+    await doctor.ws.rpc('moderator.closeRoom');
+    expect(recorder.stopCalls).toEqual([{ recordingId, reason: 'room_closed' }]);
+    recorder.emitArtifact({
+      recordingId,
+      roomId: 'auto-room',
+      status: 'captured',
+      prefix: 'x',
+      artifacts: [],
+      startedAt: 1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(hooks.interrupted).toEqual([]);
+    expect(hooks.ended).toEqual(['moderator_closed']);
+  });
+
+  test('MS-17: the application hears whose track is missing from the recording', async () => {
+    const recorder = new MockRecorderDriver();
+    const missing: RecordingTrackMissingInfo[] = [];
+    const { join } = await startPod({
+      recorder,
+      options: { recording: AUTO },
+      onRecordingTrackMissing: (info) => void missing.push(info),
+    });
+    const doctor = await join('tok_doctor');
+    const guest = await join('tok_lobby');
+    await doctor.ws.rpc('lobby.admit', { peerId: guest.peerId });
+    await until(() => recorder.startCalls.length === 1, 'the recorder start');
+    const { recordingId } = recorder.startCalls[0]!;
+    const track = { recordingId, roomId: 'auto-room', producerId: 'x', kind: 'video', source: 'webcam' } as const;
+    recorder.reportSilent({ ...track, peerId: guest.peerId });
+    recorder.reportSilent({ ...track, peerId: 'gone' });
+    await until(() => missing.length === 2, 'both reports');
+    expect(missing.find((m) => m.peerId === guest.peerId)).toMatchObject({
+      recordingId,
+      automatic: true,
+      kind: 'video',
+      source: 'webcam',
+      participant: { peerId: guest.peerId },
+    });
+    expect(missing.find((m) => m.peerId === 'gone')!.participant).toBeNull();
+  });
+
+  test('MS-03: tracks published while the recorder is still starting are recorded', async () => {
+    const recorder = new MockRecorderDriver();
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const start = recorder.startRecording.bind(recorder);
+    recorder.startRecording = async (params) => {
+      const result = await start(params);
+      await gate;
+      return result;
+    };
+    const { join } = await startPod({ recorder, options: { recording: AUTO } });
+    const doctor = await join('tok_doctor');
+    const guest = await join('tok_lobby');
+    await doctor.ws.rpc('lobby.admit', { peerId: guest.peerId });
+    await until(() => recorder.startCalls.length === 1, 'the recorder start');
+    const transport = await guest.ws.rpc<CreatedTransportInfo>('media.createTransport', {
+      direction: 'send',
+    });
+    const { producerId } = await guest.ws.rpc<{ producerId: string }>('media.produce', {
+      transportId: transport.id,
+      kind: 'audio',
+      source: 'mic',
+      rtpParameters: {},
+    });
+    expect(recorder.attachedProducers).toEqual([]);
+    release();
+    await until(() => recorder.attachedProducers.length === 1, 'the late track');
+    expect(recorder.attachedProducers[0]!.producerId).toBe(producerId);
+  });
+
+  test("MS-03: the recorder's own report that it runs may come before or after its answer", async () => {
+    const recorder = new MockRecorderDriver();
+    const report = (status: RecordingArtifact['status'], recordingId: string) =>
+      recorder.emitArtifact({
+        recordingId,
+        roomId: 'auto-room',
+        status,
+        prefix: '',
+        artifacts: [],
+        startedAt: Date.now(),
+      });
+    const start = recorder.startRecording.bind(recorder);
+    recorder.startRecording = async (params) => {
+      const result = await start(params);
+      report('recording', params.recordingId);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return result;
+    };
+    const stateStore = new MemoryRoomStateStore();
+    const { join, hooks } = await startPod({ recorder, stateStore, options: { recording: AUTO } });
+    const doctor = await join('tok_doctor');
+    const guest = await join('tok_lobby');
+    await doctor.ws.rpc('lobby.admit', { peerId: guest.peerId });
+    await until(() => hooks.started.length === 1, 'the recording');
+    expect(hooks.interrupted).toEqual([]);
+    expect(recorder.stopCalls).toEqual([]);
+
+    const record = (await stateStore.getRecording('auto-room'))!;
+    expect(record).toMatchObject({ status: 'recording', recorderId: 'recorder_1' });
+    expect(record.mediaNodeId).toBeTruthy();
+    await stateStore.setRecording({ ...record, status: 'stopping' });
+    report('starting', record.recordingId);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect((await stateStore.getRecording('auto-room'))!.status).toBe('stopping');
+  });
+
+  test('MS-03: a start overtaken by a move to another media worker is reported once', async () => {
+    const recorder = new MockRecorderDriver();
+    const stateStore = new MemoryRoomStateStore();
+    const start = recorder.startRecording.bind(recorder);
+    recorder.startRecording = async (params) => {
+      const result = await start(params);
+      if (recorder.startCalls.length === 1) {
+        const room = (await stateStore.getRoom('auto-room'))!;
+        await stateStore.setRoom({ ...room, routerId: 'router_elsewhere' });
+      }
+      return result;
+    };
+    recorder.stopRecording = async (recordingId, reason) => {
+      recorder.stopCalls.push({ recordingId, reason });
+      recorder.emitArtifact({
+        recordingId,
+        roomId: 'auto-room',
+        status: 'captured',
+        stopReason: reason,
+        prefix: '',
+        artifacts: [],
+        startedAt: Date.now(),
+      });
+    };
+    const { join, hooks } = await startPod({ recorder, stateStore, options: { recording: AUTO } });
+    const doctor = await join('tok_doctor');
+    const guest = await join('tok_lobby');
+    await doctor.ws.rpc('lobby.admit', { peerId: guest.peerId });
+    await until(() => hooks.interrupted.length > 0, 'the report');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(recorder.stopCalls.map((c) => c.reason)).toEqual(['media_node_lost']);
+    expect(hooks.interrupted).toHaveLength(1);
+    expect(hooks.interrupted[0]).toMatchObject({ reason: 'start_failed' });
+  });
+
+  test('MS-03: the application hears of a failed start and of an early stop, and the server records again by itself', async () => {
+    const recorder = new MockRecorderDriver();
+    const start = recorder.startRecording.bind(recorder);
+    let down = true;
+    recorder.startRecording = async (params) => {
+      if (down) {
+        recorder.startCalls.push(params);
+        throw new Error('recorder is down');
+      }
+      return start(params);
+    };
+    const { hooks, join, media } = await startPod({
+      recorder,
+      options: { recording: AUTO, staleParticipantSweepIntervalMs: 25 },
+    });
+    const doctor = await join('tok_doctor');
+    const guest = await join('tok_lobby');
+    await doctor.ws.rpc('lobby.admit', { peerId: guest.peerId });
+
+    // The call goes on, and the application hears once however many times the server retries
+    await until(() => recorder.startCalls.length >= 3, 'retries');
+    expect(hooks.interrupted).toEqual([
+      {
+        roomId: 'auto-room',
+        recordingId: recorder.startCalls[0]!.recordingId,
+        automatic: true,
+        reason: 'start_failed',
+        error: 'recorder is down',
+      } as never,
+    ]);
+    expect(hooks.failed).toHaveLength(1);
+    down = false;
+    await until(() => hooks.started.length === 1, 'the recording to start');
+
+    // Stops before the room ends
+    const first = hooks.started[0]!.recordingId;
+    recorder.emitArtifact({
+      recordingId: first,
+      roomId: 'auto-room',
+      status: 'captured',
+      stopReason: 'max_duration',
+      prefix: 'x',
+      artifacts: [],
+      startedAt: 1,
+    });
+    await until(() => hooks.started.length === 2, 'a new recording');
+    expect(hooks.interrupted[1]).toMatchObject({ recordingId: first, reason: 'max_duration' });
+
+    // The earlier recording finishing must not show the new one as over
+    const second = hooks.started[1]!.recordingId;
+    recorder.emitArtifact({
+      recordingId: first,
+      roomId: 'auto-room',
+      status: 'ready',
+      prefix: 'x',
+      artifacts: [],
+      startedAt: 1,
+    });
+
+    // A lost media worker also interrupts it
+    media.simulateNodeLost(media.createdRouters[0]!.nodeId);
+    await until(() => hooks.started.length === 3, 'a recording on the new worker');
+    expect(hooks.interrupted[2]).toMatchObject({ recordingId: second, reason: 'media_node_lost' });
+    expect(recorder.startCalls.at(-1)!.routerId).toBe(media.createdRouters[1]!.routerId);
+    expect(
+      doctor.ws.events.some(
+        (e) =>
+          e.event === 'recording.statusChanged' &&
+          (e.data as { recordingId: string; status: string }).recordingId === first &&
+          (e.data as { status: string }).status === 'ready',
+      ),
+    ).toBe(false);
+  });
+
+  test('MS-03: a recording that replaces a broken one asks only those who have not agreed in this call', async () => {
+    const recorder = new MockRecorderDriver();
+    const { hooks, join } = await startPod({
+      recorder,
+      options: { recording: { automatic: true, requireConsentByDefault: true } },
+    });
+    const doctor = await join('tok_doctor');
+    const guest = await join('tok_lobby');
+    await doctor.ws.rpc('lobby.admit', { peerId: guest.peerId });
+    const agree = async (who: typeof doctor, notAbout?: string) => {
+      const asked = await who.ws.waitForEvent(
+        'recording.consentRequired',
+        (d) => (d as { recordingId: string }).recordingId !== notAbout,
+      );
+      const { recordingId } = asked.data as { recordingId: string };
+      await who.ws.rpc('recording.respondConsent', { recordingId, decision: 'accepted' });
+    };
+    await Promise.all([agree(doctor), agree(guest)]);
+    await until(() => hooks.started.length === 1, 'the recording');
+    const breakIt = () =>
+      recorder.emitArtifact({
+        recordingId: hooks.started.at(-1)!.recordingId,
+        roomId: 'auto-room',
+        status: 'failed',
+        stopReason: 'recorder_lost',
+        prefix: 'x',
+        artifacts: [],
+        startedAt: 1,
+      });
+    const questions = (who: typeof doctor) =>
+      who.ws.events.filter((e) => e.event === 'recording.consentRequired').length;
+
+    breakIt();
+    await until(() => hooks.started.length === 2, 'the replacement');
+    expect([questions(doctor), questions(guest)]).toEqual([1, 1]);
+
+    const patient = await join('tok_patient');
+    // Asked on joining, but hasn't answered when the recording breaks
+    breakIt();
+    await agree(patient, hooks.started[1]!.recordingId);
+    await until(() => hooks.started.length === 3, 'the second replacement');
+    expect([questions(doctor), questions(guest)]).toEqual([1, 1]);
+  });
+
+  test('someone who joins a running recording is asked, whether they join directly or are admitted', async () => {
+    const recorder = new MockRecorderDriver();
+    const { hooks, join, connect } = await startPod({
+      recorder,
+      options: { recording: { automatic: true, requireConsentByDefault: true } },
+    });
+    type Seen = { recording: { status: string; recordingId: string } };
+    const doctor = await join('tok_doctor');
+    const patient = await join('tok_patient');
+    for (const who of [doctor, patient]) {
+      const asked = await who.ws.waitForEvent('recording.consentRequired');
+      const { recordingId } = asked.data as { recordingId: string };
+      await who.ws.rpc('recording.respondConsent', { recordingId, decision: 'accepted' });
+    }
+    await until(() => hooks.started.length === 1, 'the recording');
+    const { recordingId } = hooks.started[0]!;
+
+    // What they load after the question must not say that all is settled
+    const admitted = await join('tok_lobby');
+    const loaded = admitted.ws.waitForEvent('room.state');
+    await doctor.ws.rpc('lobby.admit', { peerId: admitted.peerId });
+    expect(((await loaded).data as Seen).recording).toMatchObject({ status: 'consent_pending', recordingId });
+    await admitted.ws.rpc('recording.respondConsent', { recordingId, decision: 'accepted' });
+
+    const direct = (await join('tok_guest_direct')) as unknown as Seen;
+    expect(direct.recording).toMatchObject({ status: 'consent_pending', recordingId });
+    // Those who agreed see a running recording when they reconnect
+    const back = await connect();
+    cleanups.push(() => back.close());
+    const again = await back.rpc<Seen>('session.resume', {
+      roomId: 'auto-room',
+      sessionId: patient.sessionId,
+      token: 'tok_patient',
+    });
+    expect(again.recording.status).toBe('recording');
+  });
+
+  test('MS-03: a recording whose pod goes away is noticed and taken up by another pod', async () => {
+    const stateStore = new MemoryRoomStateStore();
+    const media = new MockMediaDriver();
+    const recorderA = new MockRecorderDriver();
+    const recorderB = new MockRecorderDriver();
+    const options = {
+      recording: AUTO,
+      staleParticipantSweepIntervalMs: 25,
+      recordingOwnerTimeoutMs: 120,
+    };
+    const podA = await startPod({ recorder: recorderA, media, stateStore, options });
+    const podB = await startPod({ recorder: recorderB, media, stateStore, options });
+    const doctor = await podA.join('tok_doctor');
+    const guest = await podB.join('tok_lobby');
+    await doctor.ws.rpc('lobby.admit', { peerId: guest.peerId });
+    await until(() => podA.hooks.started.length === 1, 'pod A to record');
+    const { recordingId } = podA.hooks.started[0]!;
+
+    // While pod A lives it keeps its claim, however long the call goes on
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(recorderB.startCalls).toHaveLength(0);
+
+    // Pod A crashes: nothing is said, its claim just goes stale
+    (podA.server as unknown as { closing: boolean }).closing = true;
+    await until(() => podB.hooks.started.length === 1, 'pod B to take over');
+    expect(podB.hooks.interrupted).toEqual([
+      { roomId: 'auto-room', recordingId, automatic: true, reason: 'server_lost' } as never,
+    ]);
+    (podA.server as unknown as { closing: boolean }).closing = false;
+  });
+
+  test('MS-03: recorder commands reach the owning pod after its last participant has gone', async () => {
+    const stateStore = new MemoryRoomStateStore();
+    const media = new MockMediaDriver();
+    const recorderA = new MockRecorderDriver();
+    const podA = await startPod({ recorder: recorderA, media, stateStore, options: { recording: AUTO } });
+    const podB = await startPod({
+      recorder: new MockRecorderDriver(),
+      media,
+      stateStore,
+      options: { recording: AUTO },
+    });
+    const doctor = await podA.join('tok_doctor');
+    const guest = await podB.join('tok_lobby');
+    await doctor.ws.rpc('lobby.admit', { peerId: guest.peerId });
+    await until(() => podA.hooks.started.length === 1, 'pod A to record');
+    await doctor.ws.rpc('session.leave');
+
+    // The application ends the room from any pod
+    expect(await podB.server.closeRoom('auto-room', { reason: 'time_up' })).toEqual({ closed: true });
+    const closed = await guest.ws.waitForEvent('room.closed');
+    expect(closed.data).toEqual({ roomId: 'auto-room', reason: 'time_up' });
+    await until(() => recorderA.stopCalls.length === 1, 'pod A to stop the recorder');
+    expect(podB.hooks.ended).toEqual(['time_up']);
+    expect(podA.server.getStats().roomSubscriptions).toBe(0);
+
+    expect(await podB.server.closeRoom('auto-room')).toEqual({ closed: false });
+    expect(await podB.server.closeRoom('never-opened')).toEqual({ closed: false });
+    expect(podB.hooks.ended).toHaveLength(1);
+  });
+
+  test('MS-03: the moment and the choice of room: no waiting room, a deciding callback, and a manual recording taken over', async () => {
+    const recorder = new MockRecorderDriver();
+    const asked: string[] = [];
+    const { join, hooks } = await startPod({
+      recorder,
+      options: {
+        recording: {
+          requireConsentByDefault: false,
+          automatic: ({ roomId }) => {
+            asked.push(roomId);
+            return roomId === 'plain' ? false : { audioOnly: true, title: 'Visit' };
+          },
+        },
+      },
+    });
+
+    await join('tok_doctor', 'direct');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(asked).toEqual([]);
+    await join('tok_guest_direct', 'direct');
+    await until(() => hooks.started.length === 1, 'a room without a waiting room to record');
+    expect(recorder.startCalls[0]).toMatchObject({ roomId: 'direct', audioOnly: true, title: 'Visit' });
+
+    const plainDoctor = await join('tok_doctor', 'plain');
+    await join('tok_guest_direct', 'plain');
+    await until(() => asked.includes('plain'), 'the callback');
+    await plainDoctor.ws.rpc('recording.start');
+    await plainDoctor.ws.rpc('recording.stop');
+
+    const early = await join('tok_doctor', 'early');
+    const { recordingId } = await early.ws.rpc<{ recordingId: string }>('recording.start');
+    await join('tok_guest_direct', 'early');
+    await early.ws.waitForEvent(
+      'recording.statusChanged',
+      (d) => (d as { automatic?: boolean }).automatic === true,
+    );
+    expect(recorder.startCalls.filter((c) => c.roomId === 'early').map((c) => c.recordingId)).toEqual([
+      recordingId,
+    ]);
+    expect((await early.ws.rpcExpectError('recording.stop')).code).toBe('RECORDING_AUTOMATIC');
+  });
+
+  test("MS-03: the server's consent setting wins over what the client asks for, both ways", async () => {
+    for (const [requireConsentByDefault, clientAsks, expected] of [
+      [false, true, 'recording'],
+      [true, false, 'consent_pending'],
+      [undefined, false, 'recording'],
+      [undefined, undefined, 'consent_pending'],
+    ] as const) {
+      const recorder = new MockRecorderDriver();
+      const { join } = await startPod({
+        recorder,
+        options: { recording: { ...(requireConsentByDefault === undefined ? {} : { requireConsentByDefault }) } },
+      });
+      const doctor = await join('tok_doctor');
+      await join('tok_patient');
+      const res = await doctor.ws.rpc<{ status: string }>('recording.start', {
+        ...(clientAsks === undefined ? {} : { requireConsent: clientAsks }),
+      });
+      expect(res.status).toBe(expected);
+    }
+  });
+
+  test('MS-13: someone who leaves the waiting room leaves the list at once, and shows as away while reconnecting', async () => {
+    const { join, connect } = await startPod({ options: { disconnectGraceMs: 200 } });
+    const doctor = await join('tok_doctor');
+    const patient = await join('tok_patient');
+    const guest = await join('tok_lobby');
+    await doctor.ws.waitForEvent('lobby.peerWaiting');
+
+    // The connection drops: away, and can't be let in
+    guest.ws.ws.terminate();
+    await doctor.ws.waitForEvent(
+      'lobby.peerWaiting',
+      (d) => (d as { peer: { away?: boolean } }).peer.away === true,
+    );
+    expect((await doctor.ws.rpcExpectError('lobby.admit', { peerId: guest.peerId })).code).toBe(
+      'PEER_AWAY',
+    );
+
+    // Back again: no longer away, and leaving takes them off the list
+    const back = await connect();
+    cleanups.push(() => back.close());
+    doctor.ws.events.length = 0;
+    await back.rpc('session.resume', {
+      roomId: 'auto-room',
+      sessionId: guest.sessionId,
+      token: 'tok_lobby',
+    });
+    const waiting = await doctor.ws.waitForEvent('lobby.peerWaiting');
+    expect((waiting.data as { peer: { away?: boolean } }).peer.away).toBeUndefined();
+    await back.rpc('session.leave');
+    const left = await doctor.ws.waitForEvent('lobby.peerLeft');
+    expect(left.data).toEqual({ peerId: guest.peerId, reason: 'leave' });
+
+    // One who never comes back goes too
+    const second = await join('tok_lobby');
+    second.ws.ws.terminate();
+    await doctor.ws.waitForEvent(
+      'lobby.peerLeft',
+      (d) => (d as { peerId: string }).peerId === second.peerId,
+    );
+    expect(patient.ws.events.some((e) => e.event.startsWith('lobby.'))).toBe(false);
+  });
+
+  type AwayEvent = { peer: { peerId: string; away?: boolean } };
+  const isAway = (peerId: string, away: boolean) => (d: unknown) =>
+    (d as AwayEvent).peer?.peerId === peerId && ((d as AwayEvent).peer.away === true) === away;
+
+  test("MS-23: the others hear at once that someone's connection dropped, that it is back, and that they left", async () => {
+    const { join, connect } = await startPod({
+      options: { disconnectGraceMs: 400, connectionLostAfterMs: 60 },
+    });
+    const doctor = await join('tok_doctor');
+    const patient = await join('tok_patient');
+    patient.ws.ws.terminate();
+    await doctor.ws.waitForEvent('peer.updated', isAway(patient.peerId, true));
+
+    // Someone who joins meanwhile sees it too
+    const late = await join('tok_guest_direct');
+    const inRoom = (late as unknown as RoomStateSnapshot).participants;
+    expect(inRoom.find((p) => p.peerId === patient.peerId)?.away).toBe(true);
+
+    const back = await connect();
+    cleanups.push(() => back.close());
+    doctor.ws.events.length = 0;
+    const snapshot = await back.rpc<RoomStateSnapshot>('session.resume', {
+      roomId: 'auto-room',
+      sessionId: patient.sessionId,
+      token: 'tok_patient',
+    });
+    expect(snapshot.me.away).toBeUndefined();
+    await doctor.ws.waitForEvent('peer.updated', isAway(patient.peerId, false));
+
+    back.ws.terminate();
+    await doctor.ws.waitForEvent('peer.updated', isAway(patient.peerId, true));
+    await doctor.ws.waitForEvent(
+      'peer.left',
+      (d) => (d as { peerId: string }).peerId === patient.peerId,
+    );
+    expect(doctor.ws.events.filter((e) => e.event === 'peer.left')).toHaveLength(1);
+  });
+
+  test('MS-23: a reconnect faster than the mark is never shown, and a leave is not a lost connection', async () => {
+    const { join, connect } = await startPod({ options: { connectionLostAfterMs: 250 } });
+    const doctor = await join('tok_doctor');
+    const patient = await join('tok_patient');
+    patient.ws.ws.terminate();
+    const back = await connect();
+    cleanups.push(() => back.close());
+    await back.rpc('session.resume', {
+      roomId: 'auto-room',
+      sessionId: patient.sessionId,
+      token: 'tok_patient',
+    });
+    await back.rpc('session.leave');
+    back.close();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(doctor.ws.events.some((e) => e.event === 'peer.updated')).toBe(false);
+  });
+
+  test('MS-23: a line that goes silent is noticed while its socket is still open, and needs no reconnect', async () => {
+    const { join, port, server } = await startPod({ options: { connectionLostAfterMs: 210 } });
+    // A network that can stop carrying anything without closing the connection
+    let frozen = false;
+    const held: Array<() => void> = [];
+    const proxy = net.createServer((near) => {
+      const far = net.connect(port, '127.0.0.1');
+      const carry = (from: net.Socket, to: net.Socket) =>
+        from.on('data', (chunk) => {
+          if (frozen) held.push(() => to.write(chunk));
+          else to.write(chunk);
+        });
+      carry(near, far);
+      carry(far, near);
+      near.on('error', () => far.destroy());
+      far.on('error', () => near.destroy());
+      near.on('close', () => far.destroy());
+      far.on('close', () => near.destroy());
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    cleanups.push(async () => void proxy.close());
+
+    const doctor = await join('tok_doctor');
+    const ws = await TestWsClient.connect(
+      `ws://127.0.0.1:${(proxy.address() as AddressInfo).port}/meet-ws`,
+    );
+    cleanups.push(() => ws.close());
+    const patient = await ws.rpc<RoomStateSnapshot>('session.join', {
+      roomId: 'auto-room',
+      token: 'tok_patient',
+    });
+    // A quiet but healthy line isn't taken for a lost one
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(doctor.ws.events.some((e) => e.event === 'peer.updated')).toBe(false);
+
+    frozen = true;
+    await doctor.ws.waitForEvent('peer.updated', isAway(patient.peerId, true));
+    expect(server.getStats().connections).toBe(2);
+
+    frozen = false;
+    doctor.ws.events.length = 0;
+    for (const send of held.splice(0)) send();
+    await doctor.ws.waitForEvent('peer.updated', isAway(patient.peerId, false));
+  });
+
+  test('MS-21: a person can join again as often as they like, and nothing of the older sessions stays', async () => {
+    const stateStore = new MemoryRoomStateStore();
+    const base = createTokenAuthorizer();
+    const { join, media } = await startPod({
+      stateStore,
+      options: {
+        auth: {
+          // The same `peerId` each time is what makes it the same person
+          authorizeJoin: async (ctx) => {
+            const person = await base.authorizeJoin(ctx);
+            return 'participantId' in person ? { ...person, peerId: person.participantId } : person;
+          },
+        },
+      },
+    });
+    const doctor = await join('tok_doctor');
+    let last = '';
+    for (let visit = 0; visit < 10; visit += 1) {
+      const { ws, peerId } = await join('tok_patient');
+      const send = await ws.rpc<{ id: string }>('media.createTransport', { direction: 'send' });
+      await ws.rpc('media.createTransport', { direction: 'recv' });
+      const { producerId } = await ws.rpc<{ producerId: string }>('media.produce', {
+        transportId: send.id,
+        kind: 'video',
+        source: 'webcam',
+        rtpParameters: { codecs: [] },
+      });
+      if (last) {
+        const before = last;
+        await doctor.ws.waitForEvent(
+          'media.producerClosed',
+          (d) => (d as { producerId: string }).producerId === before,
+        );
+        expect(media.closedProducers).toContain(before);
+      }
+      last = producerId;
+      expect(await stateStore.listTransports('auto-room', peerId)).toHaveLength(2);
+      const producers = await stateStore.listProducers('auto-room', peerId);
+      expect(producers.map((p) => p.producerId)).toEqual([producerId]);
+    }
+  });
+
+  test('MS-24: the application hears who leaves the waiting room and why, and nothing about someone let in', async () => {
+    const waiting: Array<[string, boolean]> = [];
+    const left: Array<[string, string]> = [];
+    const joined: string[] = [];
+    const { join, connect } = await startPod({
+      options: {
+        disconnectGraceMs: 60,
+        events: {
+          onLobbyPeerWaiting: (i) => void waiting.push([i.participant.displayName, i.resumed]),
+          onLobbyPeerLeft: (i) => void left.push([i.roomId, i.reason]),
+          onParticipantJoined: (i) => void joined.push(i.participant.participantId),
+        },
+      },
+    });
+    const doctor = await join('tok_doctor');
+    const gone = (count: number) => until(() => left.length === count, `leave ${count}`);
+
+    const pressedLeave = await join('tok_lobby');
+    await pressedLeave.ws.rpc('session.leave');
+    pressedLeave.ws.close();
+    await gone(1);
+
+    const closedPage = await join('tok_lobby');
+    closedPage.ws.ws.close(1001);
+    await gone(2);
+
+    const lostLine = await join('tok_lobby');
+    lostLine.ws.ws.terminate();
+    await gone(3);
+
+    const turnedAway = await join('tok_lobby');
+    await doctor.ws.rpc('lobby.reject', { peerId: turnedAway.peerId });
+    await gone(4);
+    expect(left).toEqual([
+      ['auto-room', 'left'],
+      ['auto-room', 'closed'],
+      ['auto-room', 'connection_lost'],
+      ['auto-room', 'rejected'],
+    ]);
+
+    // Back in time, then on another device, then let in: still waiting all along
+    waiting.length = 0;
+    const patient = await join('tok_lobby');
+    patient.ws.ws.terminate();
+    const back = await connect();
+    cleanups.push(() => back.close());
+    await back.rpc('session.resume', {
+      roomId: 'auto-room',
+      sessionId: patient.sessionId,
+      token: 'tok_lobby',
+    });
+    const otherDevice = await join('tok_lobby');
+    expect(waiting.map(([, resumed]) => resumed)).toEqual([false, true, false]);
+    expect(joined).toEqual(['user_doctor_1']);
+    await doctor.ws.rpc('lobby.admit', { peerId: otherDevice.peerId });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(left).toHaveLength(4);
+    expect(joined).toHaveLength(2);
+  });
+
+  test('MS-25: nobody is let into a call while no media server is up, and they can join once one is', async () => {
+    let state: 'up' | 'down' | 'just-died' | 'restarted' = 'up';
+    class FailingMedia extends MockMediaDriver {
+      override async listHealthyNodes() {
+        return state === 'down' ? [] : super.listHealthyNodes();
+      }
+      override async createRouter(params: { roomId: string }) {
+        if (state === 'down') {
+          throw new MeetProtocolError('MEDIA_WORKER_UNAVAILABLE', 'No healthy media worker nodes available');
+        }
+        return super.createRouter(params);
+      }
+      override async getRouterRtpCapabilities() {
+        if (state === 'restarted') throw new MeetProtocolError('MEDIA_WORKER_ERROR', 'Unknown router');
+        if (state !== 'up') throw new MeetProtocolError('MEDIA_WORKER_TIMEOUT', 'timed out');
+        return super.getRouterRtpCapabilities();
+      }
+    }
+    const joined: string[] = [];
+    const media = new FailingMedia();
+    const { join, connect } = await startPod({
+      media,
+      options: { events: { onParticipantJoined: (i) => void joined.push(i.participant.participantId) } },
+    });
+    const doctor = await join('tok_doctor');
+    const guest = await join('tok_lobby');
+
+    for (const outage of ['down', 'just-died'] as const) {
+      state = outage;
+      const ws = await connect();
+      cleanups.push(() => ws.close());
+      const refused = await ws.rpcExpectError('session.join', { roomId: 'auto-room', token: 'tok_patient' });
+      expect(refused.code).toBe('MEDIA_WORKER_UNAVAILABLE');
+      expect((await doctor.ws.rpcExpectError('lobby.admit', { peerId: guest.peerId })).code).toBe(
+        'MEDIA_WORKER_UNAVAILABLE',
+      );
+    }
+    // A server that merely didn't answer may still carry the call: the room was not moved
+    expect(media.createdRouters).toHaveLength(1);
+    expect(joined).toEqual(['user_doctor_1']);
+    expect(doctor.ws.events.some((e) => e.event === 'peer.joined')).toBe(false);
+
+    state = 'up';
+    await join('tok_patient');
+    await doctor.ws.rpc('lobby.admit', { peerId: guest.peerId });
+    expect(joined).toHaveLength(3);
+
+    // It came back under the same name, without the room
+    state = 'restarted';
+    await join('tok_guest_direct', 'auto-room');
+    expect(media.createdRouters).toHaveLength(2);
+  });
+
+  test('MS-20: loading the chat history says who it is for, on every page', async () => {
+    const asked: Array<[string, string, number | undefined]> = [];
+    const { join } = await startPod({
+      options: {
+        chat: {
+          loadHistory: async (_room, { participant, before }) => {
+            asked.push([participant.participantId, participant.peerId, before]);
+            return [];
+          },
+        },
+      },
+    });
+    const doctor = await join('tok_doctor');
+    const patient = await join('tok_patient');
+    await doctor.ws.rpc('chat.getHistory', { limit: 10 });
+    await patient.ws.rpc('chat.getHistory', { limit: 10, before: 5 });
+    expect(asked).toEqual([
+      ['user_doctor_1', doctor.peerId, undefined],
+      ['user_patient_1', patient.peerId, 5],
+    ]);
+  });
+
+  test('MS-22: a recording started by hand is reported failed when its server is gone, and can start again', async () => {
+    const stateStore = new MemoryRoomStateStore();
+    const media = new MockMediaDriver();
+    const recorderB = new MockRecorderDriver();
+    const options = { recordingOwnerTimeoutMs: 120, recording: { requireConsentByDefault: false } };
+    const recorderA = new MockRecorderDriver();
+    const podA = await startPod({ recorder: recorderA, media, stateStore, options });
+    const podB = await startPod({ recorder: recorderB, media, stateStore, options });
+    const doctor = await podA.join('tok_doctor');
+    const other = await podB.join('tok_guest_direct');
+    const { recordingId } = await doctor.ws.rpc<{ recordingId: string }>('recording.start', {});
+
+    (podA.server as unknown as { closing: boolean }).closing = true;
+    const failed = await other.ws.waitForEvent(
+      'recording.statusChanged',
+      (d) => (d as { status: string }).status === 'failed',
+    );
+    expect(failed.data).toMatchObject({ recordingId, stopReason: 'server_lost' });
+    await other.ws.rpc('recording.start', {});
+    expect(recorderB.startCalls).toHaveLength(1);
+
+    // It was only cut off: it ends its own session and leaves the new one alone
+    (podA.server as unknown as { closing: boolean }).closing = false;
+    await until(() => recorderA.stopCalls.length === 1, 'pod A to let go');
+    expect(recorderA.stopCalls).toEqual([{ recordingId, reason: 'server_lost' }]);
+    expect(recorderB.stopCalls).toHaveLength(0);
+    expect((await stateStore.getRecording('auto-room'))?.status).toBe('recording');
+  });
+
+  test("MS-04: the server hears a side's switch to audio only and back, with the participant", async () => {
+    const { join, hooks } = await startPod({});
+    const doctor = await join('tok_doctor');
+    await doctor.ws.rpc('media.setAudioOnly', { audioOnly: true, reason: 'network' });
+    await doctor.ws.rpc('media.setAudioOnly', { audioOnly: false, reason: 'network' });
+    expect(hooks.audioOnly).toEqual([
+      { participantId: 'user_doctor_1', audioOnly: true, reason: 'network' },
+      { participantId: 'user_doctor_1', audioOnly: false, reason: 'network' },
+    ]);
+    const waiting = await join('tok_lobby');
+    expect(
+      (await waiting.ws.rpcExpectError('media.setAudioOnly', { audioOnly: true, reason: 'user' })).code,
+    ).toBe('FORBIDDEN');
+  });
+
+  test("MS-04: a client can ask where a stream's loss happened, for producers of its own room only", async () => {
+    const media = new MockMediaDriver();
+    const asked: Array<{ nodeId: string; producerId: string }> = [];
+    const withLoss = Object.assign(media, {
+      async getProducerLoss(params: { nodeId: string; producerId: string }) {
+        asked.push(params);
+        if (asked.length === 1) return 33.5;
+        if (asked.length === 2) return null;
+        throw new Error('Unknown RPC action'); // A media worker older than the server
+      },
+    });
+    const { join } = await startPod({ media: withLoss });
+    const mic = async (token: string, roomId: string, enter = join) => {
+      const { ws } = await enter(token, roomId);
+      const transport = await ws.rpc<{ id: string }>('media.createTransport', { direction: 'send' });
+      const { producerId } = await ws.rpc<{ producerId: string }>('media.produce', {
+        transportId: transport.id,
+        kind: 'audio',
+        source: 'mic',
+        rtpParameters: { codecs: [] },
+      });
+      return { ws, producerId };
+    };
+    const doctor = await mic('tok_doctor', 'auto-room');
+    const elsewhere = await mic('tok_doctor', 'other-room');
+
+    const ask = (producerIds: string[]) => doctor.ws.rpc('media.getProducerLoss', { producerIds });
+    expect(await ask([doctor.producerId, elsewhere.producerId, 'gone'])).toEqual({
+      loss: { [doctor.producerId]: 33.5 },
+    });
+    expect(asked).toEqual([{ nodeId: 'media-node-1', producerId: doctor.producerId }]);
+    expect(await ask([doctor.producerId])).toEqual({ loss: {} });
+    expect(await ask([doctor.producerId])).toEqual({ loss: {} });
+    expect((await doctor.ws.rpcExpectError('media.getProducerLoss', { producerIds: [] })).code).toBe(
+      'INVALID_PAYLOAD',
+    );
+
+    // A driver of the host's own may not know
+    const plain = await startPod({});
+    const own = await mic('tok_doctor', 'auto-room', plain.join);
+    expect(await own.ws.rpc('media.getProducerLoss', { producerIds: [own.producerId] })).toEqual({
+      loss: {},
+    });
   });
 });
