@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-protocol",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Typed wire protocol, default-deny authorization policy, storage & egress contracts, and client-server envelope crypto for Scriptech Meet SDK.",
   "author": "Script Technical Solutions",
   "license": "MIT",

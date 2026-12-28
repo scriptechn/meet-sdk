@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-web",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Drop-in Web Meeting UI with pluggable slots, built-in Chat + S3 Files, Participants, Recording Consent, and automatic viewport simulcast layer control.",
   "author": "Script Technical Solutions",
   "license": "MIT",

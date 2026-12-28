@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-28
+
 - `leaveControl`, `showEndForEveryone` and `showEncryption` on `<MeetingScreen />`.
 - The arrows beside the microphone and camera no longer lie 2 px under their button, so all of their 24 px can be pressed.
 
