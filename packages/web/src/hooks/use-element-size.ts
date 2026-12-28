@@ -6,7 +6,11 @@ export interface ElementSize {
 }
 
 /** Content-box size of an element, or `null` before the first measurement (and during SSR). */
-export function useElementSize(ref: RefObject<HTMLElement | null>): ElementSize | null {
+export function useElementSize(
+  ref: RefObject<HTMLElement | null>,
+  /** Whether the element is there now: it is looked up again when this changes. */
+  present = true,
+): ElementSize | null {
   const [size, setSize] = useState<ElementSize | null>(null);
 
   useEffect(() => {
@@ -23,7 +27,7 @@ export function useElementSize(ref: RefObject<HTMLElement | null>): ElementSize 
     });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [ref]);
+  }, [ref, present]);
 
   return size;
 }

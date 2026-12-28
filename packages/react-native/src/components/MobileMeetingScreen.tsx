@@ -117,6 +117,11 @@ export interface MobileMeetingScreenProps {
    */
   readonly showRecordingChip?: boolean;
   /**
+   * Shows the shield in the top bar while chat messages are encrypted (default: `true`). Turn it off
+   * to describe your encryption yourself: messages are encrypted to your server, not end to end.
+   */
+  readonly showEncryption?: boolean;
+  /**
    * Insets from `react-native-safe-area-context`'s `useSafeAreaInsets()` (or Unistyles `rt.insets`).
    * Applied as padding on a plain `View` (never React Native's deprecated `SafeAreaView`) so
    * React Native 0.88+ and `react-native-unistyles@3.9.1` render with zero deprecation warnings.
@@ -186,6 +191,7 @@ function MobileMeetingScreenInner({
   onLayoutModeChange,
   showLayoutToggle = true,
   showRecordingChip = true,
+  showEncryption = true,
   safeAreaInsets,
   previewMediaAdapter,
   joinOptions,
@@ -647,7 +653,7 @@ function MobileMeetingScreenInner({
               title={headerTitle}
               statusText={statusText}
               startedAt={clock?.startedAt ?? null}
-              encrypted={meeting.encryptionActive}
+              encrypted={showEncryption && meeting.encryptionActive}
               currentRoute={currentRoute}
               onOpenAudio={openAudioSheet}
               onOpenTools={openTools}

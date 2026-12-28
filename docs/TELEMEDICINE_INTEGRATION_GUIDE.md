@@ -311,9 +311,12 @@ const formatters: MeetFormatters = {
   sessionStartedAt={appointment.startedAt} // The clock counts from here, also after a rejoin
   showCallTimer={true}                     // `false`: no clock in the call, no length after it
   keyboardShortcuts={false}                // Buttons then don't announce a key either
+  showEncryption={false}                   // No shield in the header; messages stay encrypted
+  showEndForEveryone={false}               // The leave button only leaves
+  leaveControl={admitted ? <EndVisit /> : null} // Yours in its place; it has to offer leaving too
 />
 
-<MobileMeetingScreen showLayoutToggle={false} showRecordingChip={false} />
+<MobileMeetingScreen showLayoutToggle={false} showRecordingChip={false} showEncryption={false} />
 ```
 
 A panel with `closable: false` has no close button. To decide the name shown for each person, in the call, the waiting room and the chat, pass your own `client`:

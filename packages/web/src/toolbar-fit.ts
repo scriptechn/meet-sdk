@@ -23,6 +23,7 @@ export function fitToolbarItems(
   items: readonly ResolvedToolbarItem[],
   stageWidth: number | null,
   hasScreenShare: boolean,
+  leaveWidth: number = ICON_BUTTON,
 ): {
   readonly visible: readonly ResolvedToolbarItem[];
   readonly folded: readonly ResolvedToolbarItem[];
@@ -36,7 +37,8 @@ export function fitToolbarItems(
     STAGE_MARGIN -
     DOCK_PADDING -
     2 * DIVIDER -
-    4 * button - // mic, camera, more, leave
+    3 * button - // mic, camera, more
+    (leaveWidth + GAP) -
     (compact ? 0 : 2 * CHEVRON + (hasScreenShare ? button : 0));
 
   let count = 0;

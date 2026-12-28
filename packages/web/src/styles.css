@@ -1713,6 +1713,12 @@
   display: none;
 }
 
+.meet-dock__leave {
+  display: flex;
+  flex: none;
+  align-items: center;
+}
+
 .meet-dock__divider {
   width: 1px;
   height: 26px;
