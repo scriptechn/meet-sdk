@@ -311,9 +311,12 @@ const formatters: MeetFormatters = {
   sessionStartedAt={appointment.startedAt} // The clock counts from here, also after a rejoin
   showCallTimer={true}                     // `false`: no clock in the call, no length after it
   keyboardShortcuts={false}                // Buttons then don't announce a key either
+  showEncryption={false}                   // No shield in the header; messages stay encrypted
+  showEndForEveryone={false}               // The leave button only leaves
+  leaveControl={admitted ? <EndVisit /> : null} // Yours in its place; it has to offer leaving too
 />
 
-<MobileMeetingScreen showLayoutToggle={false} showRecordingChip={false} />
+<MobileMeetingScreen showLayoutToggle={false} showRecordingChip={false} showEncryption={false} />
 ```
 
 A panel with `closable: false` has no close button. To decide the name shown for each person, in the call, the waiting room and the chat, pass your own `client`:
@@ -456,10 +459,10 @@ Zero-code env config in `deploy/.env`:
 
 ### Recommended Production Topologies
 
-#### Prebuilt Versioned GHCR Container Images (`v0.2.0`)
+#### Prebuilt Versioned GHCR Container Images (`v0.2.1`)
 Instead of building the C++ mediasoup SFU worker inside your application deployment pipeline, pull the version-tagged GHCR images directly alongside your NestJS backend:
 
-- **SFU Media Worker:** `ghcr.io/scriptechn/meet-media-worker:<version>` (e.g. `ghcr.io/scriptechn/meet-media-worker:0.2.0`, or set `MEDIA_WORKER_IMAGE_TAG=0.2.0` in `deploy/.env`).
+- **SFU Media Worker:** `ghcr.io/scriptechn/meet-media-worker:<version>` (e.g. `ghcr.io/scriptechn/meet-media-worker:0.2.1`, or set `MEDIA_WORKER_IMAGE_TAG=0.2.1` in `deploy/.env`).
   - Supports optional `MEDIA_VIDEO_CODECS` env var (e.g. `MEDIA_VIDEO_CODECS=vp8,h264` or `MEDIA_VIDEO_CODECS=vp8`) to override video codec preference/allowlist while preserving `audio/opus` and `urn:3gpp:video-orientation`. Leave unset for the default production order (H.264 Constrained Baseline `42e01f`, VP8, H.264 High `640032`, VP9).
 - **Recording & Track Egress:** `ghcr.io/scriptechn/mediasoup-recorder:1` (use `1.1.3+`: it supports H.264, VP8 and VP9, and keeps a phone's picture in the recording when its size changes).
 

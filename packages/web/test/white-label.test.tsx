@@ -345,6 +345,10 @@ describe('controls', () => {
       }
     }
     expect(fitToolbarItems(items, 320, true).folded.length).toBeGreaterThan(0);
+    // A wider control in the leave button's place takes its room from the items
+    const shown = (leaveWidth?: number) => fitToolbarItems(items, 480, false, leaveWidth).visible.length;
+    expect(shown(44)).toBe(shown());
+    expect(shown(144)).toBe(shown() - 2);
   });
 });
 

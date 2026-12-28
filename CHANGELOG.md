@@ -2,6 +2,17 @@
 
 All notable changes to `@scriptechn/meet-sdk` packages are documented in this file.
 
+## [Unreleased]
+
+## [0.2.1] - 2026-12-28
+
+### Added
+- **The host's own way to end a call (`@scriptechn/meet-web`):** `leaveControl` puts your control in place of the leave button, always in the bar. `showEndForEveryone={false}` takes "End for everyone" away from the leave button.
+- **The encryption shield can be hidden (`@scriptechn/meet-web`, `@scriptechn/meet-react-native`):** `showEncryption={false}`. Encryption itself doesn't change.
+
+### Fixed
+- **Arrows beside the microphone and camera (`@scriptechn/meet-web`):** They no longer lie 2 px under their button, so all of their 24 px can be pressed.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

@@ -1753,6 +1753,62 @@ describe('MS-08: end for everyone', () => {
   });
 });
 
+describe("the host's own way to end a call", () => {
+  const inCall = (): Partial<MeetClientState> => {
+    const me = makePeer('p0', 'Alice', [...ALL_PERMISSIONS]);
+    return {
+      connectionState: 'connected',
+      roomId: 'room-1',
+      me,
+      participants: { p0: me },
+      encryptionActive: true,
+    };
+  };
+
+  test('without End for everyone, leaving is one press', async () => {
+    const { client, transport } = createClient(inCall());
+    let left = 0;
+    const props = { showEndForEveryone: false, onLeave: () => void (left += 1) };
+    await withMeetingScreen(client, props, async (ui) => {
+      expect(ui.has('data-control', 'leave-menu')).toBe(false);
+      await ui.press('data-control', 'leave');
+      expect(left).toBe(1);
+      expect(transport.requests.some((r) => r.action === 'moderator.closeRoom')).toBe(false);
+    });
+  });
+
+  test("the host's control takes the leave button's place, and null gives it back", async () => {
+    const { client } = createClient(inCall());
+    let ended = 0;
+    const control = (
+      <button type="button" data-host="end" onClick={() => void (ended += 1)}>
+        End visit
+      </button>
+    );
+    await withMeetingScreen(client, { leaveControl: control }, async (ui) => {
+      expect(ui.has('data-control', 'host-leave')).toBe(true);
+      expect(ui.has('data-control', 'leave-menu')).toBe(false);
+      expect(ui.has('data-control', 'leave')).toBe(false);
+      await ui.press('data-host', 'end');
+      expect(ended).toBe(1);
+    });
+    const { client: other } = createClient(inCall());
+    await withMeetingScreen(other, { leaveControl: null }, async (ui) => {
+      expect(ui.has('data-control', 'host-leave')).toBe(false);
+      expect(ui.has('data-control', 'leave-menu')).toBe(true);
+    });
+  });
+
+  test('the shield shows unless the host turns it off', async () => {
+    for (const hidden of [false, true]) {
+      const { client } = createClient(inCall());
+      await withMeetingScreen(client, hidden ? { showEncryption: false } : {}, async (ui) => {
+        expect(ui.has('className', 'meet-header__shield')).toBe(!hidden);
+      });
+    }
+  });
+});
+
 describe("MS-13: failures in the host's words", () => {
   const labels = {
     joinFailed: 'تعذر الانضمام',

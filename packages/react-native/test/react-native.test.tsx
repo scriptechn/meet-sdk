@@ -2351,6 +2351,9 @@ describe('Meeting stage & chrome', () => {
     expect(has('mobile-encryption-pill')).toBe(true);
     expect(has('mobile-recording-fallback-pill')).toBe(true);
 
+    renderer.rerender(<MobileMeetingScreen client={client} title="Check-up" showEncryption={false} />);
+    expect(has('mobile-encryption-pill')).toBe(false);
+
     client.store.setState({ connectionState: 'reconnecting' });
     expect(has('mobile-reconnecting-banner')).toBe(true);
 

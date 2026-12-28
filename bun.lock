@@ -67,7 +67,7 @@
     },
     "packages/client-core": {
       "name": "@scriptechn/meet-client-core",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@scriptechn/meet-protocol": "workspace:*",
         "mediasoup-client": "^3.11.0",
@@ -76,7 +76,7 @@
     },
     "packages/egress-recorder": {
       "name": "@scriptechn/meet-egress-recorder",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@scriptechn/meet-protocol": "workspace:*",
         "ioredis": "^5.6.0",
@@ -85,7 +85,7 @@
     },
     "packages/egress-transcription": {
       "name": "@scriptechn/meet-egress-transcription",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@scriptechn/meet-protocol": "workspace:*",
         "ioredis": "^5.6.0",
@@ -93,7 +93,7 @@
     },
     "packages/media-worker": {
       "name": "@scriptechn/meet-media-worker",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "bin": {
         "meet-media-worker": "./dist/cli.js",
       },
@@ -105,7 +105,7 @@
     },
     "packages/nestjs": {
       "name": "@scriptechn/meet-nestjs",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@scriptechn/meet-protocol": "workspace:*",
         "@scriptechn/meet-server": "workspace:*",
@@ -125,14 +125,14 @@
     },
     "packages/protocol": {
       "name": "@scriptechn/meet-protocol",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "zod": "^3.24.2",
       },
     },
     "packages/react-core": {
       "name": "@scriptechn/meet-react-core",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@scriptechn/meet-client-core": "workspace:*",
         "@scriptechn/meet-protocol": "workspace:*",
@@ -147,7 +147,7 @@
     },
     "packages/react-native": {
       "name": "@scriptechn/meet-react-native",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@noble/ciphers": "^2.5.0",
         "@noble/curves": "^2.5.2",
@@ -179,7 +179,7 @@
     },
     "packages/react-native-callkit": {
       "name": "@scriptechn/meet-react-native-callkit",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "peerDependencies": {
         "expo": ">=52.0.0",
         "react-native": "*",
@@ -191,7 +191,7 @@
     },
     "packages/server": {
       "name": "@scriptechn/meet-server",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@scriptechn/meet-protocol": "workspace:*",
         "ioredis": "^5.6.0",
@@ -204,7 +204,7 @@
     },
     "packages/storage-s3": {
       "name": "@scriptechn/meet-storage-s3",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@aws-sdk/client-s3": "^3.758.0",
         "@aws-sdk/s3-request-presigner": "^3.758.0",
@@ -213,7 +213,7 @@
     },
     "packages/web": {
       "name": "@scriptechn/meet-web",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@scriptechn/meet-client-core": "workspace:*",
         "@scriptechn/meet-protocol": "workspace:*",

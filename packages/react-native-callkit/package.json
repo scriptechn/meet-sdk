@@ -1,6 +1,6 @@
 {
   "name": "@scriptechn/meet-react-native-callkit",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "CallKit (iOS) and Core Telecom (Android) integration for Scriptech Meet telemedicine apps: scheduled-visit and ringing-call flows, VoIP push with native cancellation, and engine-agnostic WebRTC audio-session handoff.",
   "author": "Script Technical Solutions",
   "license": "MIT",

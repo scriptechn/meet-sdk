@@ -97,6 +97,21 @@ export interface MeetingScreenProps extends MeetUiOptions {
   readonly sessionStartedAt?: number | Date | null;
   /** Shows the running time in the call and the length after it (default: `true`). */
   readonly showCallTimer?: boolean;
+  /**
+   * Shows the shield while chat messages are encrypted (default: `true`). Turn it off to describe
+   * your encryption yourself: messages are encrypted to your server, not end to end.
+   */
+  readonly showEncryption?: boolean;
+  /**
+   * Offers "End for everyone" beside leaving to those with `room:close` (default: `true`). Turn it
+   * off when your app ends the call its own way, with `closeRoom()`.
+   */
+  readonly showEndForEveryone?: boolean;
+  /**
+   * Your own control in place of the leave button, always in the bar and last in it. It then has to
+   * offer leaving itself, with `leave()`. Leave it out, or pass `null`, for the built-in button.
+   */
+  readonly leaveControl?: ReactNode;
   /** Initial stage layout mode: `'auto'`, `'gallery'`, or `'speaker'` (default: `'auto'`). */
   readonly initialLayoutMode?: StageLayoutMode;
   readonly className?: string;
@@ -114,6 +129,9 @@ type InnerMeetingScreenProps = Pick<
   | 'keyboardShortcuts'
   | 'sessionStartedAt'
   | 'showCallTimer'
+  | 'showEncryption'
+  | 'showEndForEveryone'
+  | 'leaveControl'
   | 'initialLayoutMode'
   | 'className'
   | 'style'
@@ -189,6 +207,9 @@ function MeetingScreenInner({
   keyboardShortcuts = true,
   sessionStartedAt = null,
   showCallTimer = true,
+  showEncryption = true,
+  showEndForEveryone = true,
+  leaveControl = null,
   initialLayoutMode = 'auto',
   className,
   style,
@@ -377,7 +398,7 @@ function MeetingScreenInner({
   const canAudio = permissions.length === 0 || permissions.includes('media:audio');
   const canVideo = permissions.length === 0 || permissions.includes('media:video');
   const canScreen = permissions.includes('media:screen');
-  const canCloseRoom = permissions.includes('room:close');
+  const canCloseRoom = showEndForEveryone && permissions.includes('room:close');
 
   const handleToggleMic = () =>
     void runAction(
@@ -581,7 +602,7 @@ function MeetingScreenInner({
           connectedAt={startedAt}
           showTimer={showCallTimer}
           locked={locked}
-          encryptionActive={encryptionActive}
+          encryptionActive={showEncryption && encryptionActive}
           layoutMode={layoutMode}
           onLayoutModeChange={handleLayoutModeChange}
         />
@@ -639,6 +660,7 @@ function MeetingScreenInner({
           onPressItem={handlePressItem}
           onLeave={() => void handleLeave()}
           onEndForEveryone={canCloseRoom ? () => setConfirmingEnd(true) : undefined}
+          leaveControl={leaveControl}
           fullscreen={fullscreen}
           onPluginError={onPluginError}
         />

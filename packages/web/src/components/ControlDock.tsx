@@ -15,6 +15,7 @@ import {
   type ResolvedToolbarItem,
 } from '@scriptechn/meet-react-core';
 import { useDismissable } from '../hooks/use-dismissable.js';
+import { useElementSize } from '../hooks/use-element-size.js';
 import type { MeetLabels } from '../theme.js';
 import { COMPACT_DOCK_WIDTH, fitToolbarItems } from '../toolbar-fit.js';
 import { cx } from '../utils.js';
@@ -158,6 +159,8 @@ export interface ControlDockProps {
   readonly onLeave: () => void;
   /** Given to those who may end the call for everyone: the leave button then offers both. */
   readonly onEndForEveryone?: () => void;
+  /** The host's own control in place of the leave button. */
+  readonly leaveControl?: ReactNode;
   readonly fullscreen: { readonly supported: boolean; readonly active: boolean; toggle(): void };
   readonly onPluginError?: PluginErrorHandler;
 }
@@ -181,12 +184,14 @@ export function ControlDock({
   onPressItem,
   onLeave,
   onEndForEveryone,
+  leaveControl = null,
   fullscreen,
   onPluginError,
 }: ControlDockProps): ReactNode {
   const labels = useMeetLabels();
   const { toolbar } = usePluginRegistry();
   const dockRef = useRef<HTMLElement | null>(null);
+  const leaveControlRef = useRef<HTMLDivElement | null>(null);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
 
   const close = useCallback(() => setOpenMenu(null), []);
@@ -195,7 +200,14 @@ export function ControlDock({
   useDismissable(dockRef, openMenu, close);
 
   const compact = stageWidth !== null && stageWidth < COMPACT_DOCK_WIDTH;
-  const { visible, folded } = fitToolbarItems(toolbar.primary, stageWidth, canScreen);
+  const hasLeaveControl = leaveControl !== null && leaveControl !== undefined && leaveControl !== false;
+  const leaveControlSize = useElementSize(leaveControlRef, hasLeaveControl);
+  const { visible, folded } = fitToolbarItems(
+    toolbar.primary,
+    stageWidth,
+    canScreen,
+    hasLeaveControl ? leaveControlSize?.width : undefined,
+  );
   const menuItems = [...folded, ...toolbar.overflow];
   const foldedBadge = folded.some((item) => Boolean(item.badgeValue) && item.pluginId === 'builtin:chat');
   const showScreenInMenu = compact && canScreen;
@@ -421,58 +433,64 @@ export function ControlDock({
 
       <span className="meet-dock__divider" aria-hidden="true" />
 
-      <div className="meet-split">
-        <button
-          type="button"
-          className="meet-round-btn meet-round-btn--leave"
-          aria-label={labels.leave}
-          {...(onEndForEveryone
-            ? {
-                'aria-haspopup': 'menu' as const,
-                'aria-expanded': openMenu === 'leave',
-                'data-popover-trigger': true,
-                'data-control': 'leave-menu',
-                onClick: () => toggleMenu('leave'),
-              }
-            : { 'data-control': 'leave', onClick: onLeave })}
-        >
-          <PhoneOffIcon size={22} />
-          <Tooltip text={labels.leave} />
-        </button>
-        {onEndForEveryone && openMenu === 'leave' && (
-          <div
-            className="meet-popover meet-popover--end"
-            role="menu"
+      {hasLeaveControl ? (
+        <div ref={leaveControlRef} className="meet-dock__leave" data-control="host-leave">
+          {leaveControl}
+        </div>
+      ) : (
+        <div className="meet-split">
+          <button
+            type="button"
+            className="meet-round-btn meet-round-btn--leave"
             aria-label={labels.leave}
-            data-popover="leave"
+            {...(onEndForEveryone
+              ? {
+                  'aria-haspopup': 'menu' as const,
+                  'aria-expanded': openMenu === 'leave',
+                  'data-popover-trigger': true,
+                  'data-control': 'leave-menu',
+                  onClick: () => toggleMenu('leave'),
+                }
+              : { 'data-control': 'leave', onClick: onLeave })}
           >
-            <button
-              type="button"
-              role="menuitem"
-              className="meet-menu-item"
-              data-control="leave"
-              onClick={() => {
-                close();
-                onLeave();
-              }}
+            <PhoneOffIcon size={22} />
+            <Tooltip text={labels.leave} />
+          </button>
+          {onEndForEveryone && openMenu === 'leave' && (
+            <div
+              className="meet-popover meet-popover--end"
+              role="menu"
+              aria-label={labels.leave}
+              data-popover="leave"
             >
-              <span className="meet-menu-item__label">{labels.leave}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="meet-menu-item meet-menu-item--danger"
-              data-control="end-for-everyone"
-              onClick={() => {
-                close();
-                onEndForEveryone();
-              }}
-            >
-              <span className="meet-menu-item__label">{labels.endForEveryone}</span>
-            </button>
-          </div>
-        )}
-      </div>
+              <button
+                type="button"
+                role="menuitem"
+                className="meet-menu-item"
+                data-control="leave"
+                onClick={() => {
+                  close();
+                  onLeave();
+                }}
+              >
+                <span className="meet-menu-item__label">{labels.leave}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="meet-menu-item meet-menu-item--danger"
+                data-control="end-for-everyone"
+                onClick={() => {
+                  close();
+                  onEndForEveryone();
+                }}
+              >
+                <span className="meet-menu-item__label">{labels.endForEveryone}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </footer>
   );
 }

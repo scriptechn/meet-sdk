@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.2.1] - 2026-12-28
+
+- `showEncryption` on `<MobileMeetingScreen />`.
+
 ## [0.2.0] - 2026-12-27
 
 - `formatters` prop: chat times, file sizes and refused files in the app's language and digits.
